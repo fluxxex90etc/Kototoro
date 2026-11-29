@@ -129,7 +129,6 @@ fun ComposeSceneHorizontalReader(
     resolveErrorStringId: (Throwable) -> Int = ExceptionResolver::getResolveStringId,
     isAnimationEnabled: Boolean = true,
     isReaderOptimizationEnabled: Boolean = false,
-    isAnimatedImagesStatic: Boolean = false,
     isPreloadReductionEnabled: Boolean = false,
     isCropEnabled: Boolean = false,
     bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
@@ -178,9 +177,7 @@ fun ComposeSceneHorizontalReader(
         0
     }
 
-    val adapter = remember(
-        imagePipeline, imageLoader, isCropEnabled, bitmapConfig, isReaderOptimizationEnabled, isAnimatedImagesStatic,
-    ) {
+    val adapter = remember(imagePipeline, imageLoader, isCropEnabled, bitmapConfig, isReaderOptimizationEnabled) {
         KototoroImagePipelineAdapter(
             context = context,
             composePipeline = imagePipeline,
@@ -190,7 +187,6 @@ fun ComposeSceneHorizontalReader(
             isCropEnabled = isCropEnabled,
             bitmapConfig = bitmapConfig,
             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
-            isAnimatedImagesStatic = isAnimatedImagesStatic,
             viewportSizeProvider = {
                 IntSize(
                     viewportWidthPx.toInt().coerceAtLeast(100),

@@ -167,7 +167,6 @@ internal fun rememberReaderOptionsStrings() = ReaderOptionsStrings(
     sectionPerformance = stringResource(R.string.reader_panel_section_performance),
     optimize = stringResource(R.string.reader_optimize),
     reducePagePreloading = stringResource(R.string.reader_reduce_page_preloading),
-    animatedImagesStatic = stringResource(R.string.reader_animated_images_static),
     background = stringResource(R.string.background),
     backgrounds = stringArrayResource(R.array.reader_backgrounds).toList(),
     save = stringResource(R.string.save),
