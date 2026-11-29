@@ -34,7 +34,6 @@ data class ReaderSettings(
     val colorFilter: ReaderColorFilter?,
     val isReaderOptimizationEnabled: Boolean,
     val isReaderPreloadReductionEnabled: Boolean,
-    val isReaderAnimatedImagesStatic: Boolean,
     val isExperimentalSceneReaderEnabled: Boolean = false,
     val isExperimentalPagedSceneReaderEnabled: Boolean = false,
     val isContinuousHorizontalReversed: Boolean = false,
@@ -92,7 +91,6 @@ data class ReaderSettings(
         colorFilter = colorFilterOverride?.takeUnless { it.isEmpty } ?: settings.readerColorFilter,
         isReaderOptimizationEnabled = settings.isReaderOptimizationEnabled,
         isReaderPreloadReductionEnabled = settings.isReaderPreloadReductionEnabled,
-        isReaderAnimatedImagesStatic = settings.isReaderAnimatedImagesStatic,
         isExperimentalSceneReaderEnabled = settings.isExperimentalSceneReaderEnabled,
         isExperimentalPagedSceneReaderEnabled = settings.isExperimentalPagedSceneReaderEnabled,
         isContinuousHorizontalReversed = settings.isContinuousHorizontalReversed,
@@ -322,7 +320,6 @@ data class ReaderSettings(
             AppSettings.KEY_32BIT_COLOR,
             AppSettings.KEY_READER_OPTIMIZE,
             AppSettings.KEY_READER_REDUCE_PRELOAD,
-            AppSettings.KEY_READER_ANIMATED_IMAGES_STATIC,
             AppSettings.KEY_READER_EXPERIMENTAL_SCENE_ENGINE,
             AppSettings.KEY_READER_EXPERIMENTAL_PAGED_SCENE_ENGINE,
             // The continuous-horizontal direction switch: without this key the producer never
