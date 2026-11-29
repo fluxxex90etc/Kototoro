@@ -55,6 +55,8 @@ import org.skepsun.kototoro.reader.ui.compose.ComposeReaderImageState
 import org.skepsun.kototoro.reader.ui.compose.ComposeReaderPageTransformation
 import org.skepsun.kototoro.reader.ui.pager.ReaderPage
 import org.skepsun.kototoro.reader.ui.pager.ReaderPageSplit
+import org.skepsun.kototoro.video.performance.DevicePerformanceClassifier
+import org.skepsun.kototoro.video.performance.DevicePerformanceTier
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -76,7 +78,7 @@ class KototoroImagePipelineAdapter(
     private val isAnimatedImagesStatic: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     regionDecoderFactory: RegionDecoderFactory? = null,
-    private val decodePlanner: DecodePlanner = DecodePlanner(),
+    private val decodePlanner: DecodePlanner = DecodePlanner(tilePolicy = lowEndAwareTilePolicy(context)),
     tileManager: ReaderTileManager? = null,
     private val viewportSizeProvider: () -> IntSize = { IntSize(1080, 2400) },
     private val pageLookup: (PageId) -> ReaderPage? = { null },
@@ -952,4 +954,17 @@ internal fun shouldAttemptZoomReacquire(
     val targetWidthPx = viewportWidthPx * scale
     val previous = lastAttemptWidthPx ?: return true
     return targetWidthPx > previous * 1.1f
+}
+
+/**
+ * Tier-aware decode policy for the reader pipeline: LOW/MID devices decode with
+ * the low-end [TilePolicy] (4096 px safety limit, 32 MB working-set budget) so a
+ * long strip cannot allocate a 64 MB single bitmap on a 4 GB device. Falls back
+ * to the default policy when the device cannot be classified.
+ */
+private fun lowEndAwareTilePolicy(context: Context): TilePolicy {
+    val isLowEnd = runCatching {
+        DevicePerformanceClassifier.classify(context).tier != DevicePerformanceTier.HIGH
+    }.getOrDefault(false)
+    return if (isLowEnd) TilePolicy.lowEnd() else TilePolicy()
 }
