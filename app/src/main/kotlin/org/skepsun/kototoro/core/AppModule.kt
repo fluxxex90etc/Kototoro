@@ -16,7 +16,6 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
-import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowRgb565
 import coil3.svg.SvgDecoder
@@ -217,14 +216,6 @@ interface AppModule {
                 .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(8))
                 .decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
                 .diskCache(diskCacheFactory)
-                // Coil's default memory cache is 25% of the memory class and was
-                // previously uncapped here; on low-end devices cap it at 15% so
-                // cover/thumbnail bitmaps cannot crowd out reader pages.
-                .memoryCache(
-                    MemoryCache.Builder()
-                        .maxSizePercent(context, if (settings.isLowEndDevice) 0.15 else 0.25)
-                        .build(),
-                )
                 .logger(if (BuildConfig.DEBUG) SuppressingCoilLogger() else null)
                 .allowRgb565(context.isLowRamDevice())
                 .eventListener(captchaHandler)
