@@ -125,8 +125,6 @@ data class ComposeReaderOptionsState(
     val cropPages: Boolean = false,
     val optimization: Boolean = false,
     val preloadReduction: Boolean = false,
-    /** Animated pages (GIF / animated WebP / AVIF) are shown as a still first frame. */
-    val animatedImagesStatic: Boolean = false,
     val chapterTitleAtBottom: Boolean = false,
     /** Keeps the floating column on screen while the rest of the chrome hides (issue #683). */
     val floatingControlsPinned: Boolean = false,
@@ -163,7 +161,6 @@ data class ComposeReaderOptionsCallbacks(
     val onCropPagesChanged: (Boolean) -> Unit = {},
     val onOptimizationChanged: (Boolean) -> Unit = {},
     val onPreloadReductionChanged: (Boolean) -> Unit = {},
-    val onAnimatedImagesStaticChanged: (Boolean) -> Unit = {},
     val onChapterTitleAtBottomChanged: (Boolean) -> Unit = {},
     val onSuperResolutionChanged: (Boolean) -> Unit = {},
     val onBackgroundChanged: (ReaderBackground) -> Unit = {},
@@ -209,8 +206,6 @@ data class ReaderOptionsFeatures(
     val optimization: Boolean = true,
     /** Android's "reduce page preloading": a host that keeps no offscreen pages either can leave the row out. */
     val preloadReduction: Boolean = true,
-    /** Android's "show animated images as still": a host that never animates pages can leave the row out. */
-    val animatedImagesStatic: Boolean = true,
     /** Hosts that apply colour correction permanently right away have no save row. */
     val saveColorFilter: Boolean = true,
     val saveColorFilterForManga: Boolean = true,
@@ -261,7 +256,6 @@ data class ReaderOptionsStrings(
     val automatic: String,
     val colorCorrection: ReaderColorCorrectionLabels,
     val chaptersReversed: String = "",
-    val animatedImagesStatic: String = "",
 ) {
     fun mode(mode: ReaderMode): String = when (mode) {
         ReaderMode.STANDARD -> modeStandard
@@ -620,7 +614,7 @@ fun ReaderLayoutOptionsPage(
                 }
             }
         }
-        if (features.optimization || features.preloadReduction || features.animatedImagesStatic) {
+        if (features.optimization || features.preloadReduction) {
             item {
                 ReaderOptionGroup(title = strings.sectionPerformance) {
                     if (features.optimization) {
@@ -637,17 +631,6 @@ fun ReaderLayoutOptionsPage(
                             checked = state.preloadReduction,
                             onCheckedChange = callbacks.onPreloadReductionChanged,
                             modifier = Modifier.testTag("reader-options-preload-reduction"),
-                        )
-                    }
-                    if ((features.optimization || features.preloadReduction) && features.animatedImagesStatic) {
-                        ReaderOptionDivider()
-                    }
-                    if (features.animatedImagesStatic) {
-                        ReaderOptionSwitchRow(
-                            label = strings.animatedImagesStatic,
-                            checked = state.animatedImagesStatic,
-                            onCheckedChange = callbacks.onAnimatedImagesStaticChanged,
-                            modifier = Modifier.testTag("reader-options-animated-images-static"),
                         )
                     }
                 }
