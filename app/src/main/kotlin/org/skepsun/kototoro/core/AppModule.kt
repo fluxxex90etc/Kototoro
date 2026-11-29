@@ -218,11 +218,11 @@ interface AppModule {
                 .decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
                 .diskCache(diskCacheFactory)
                 // Coil's default memory cache is 25% of the memory class and was
-                // previously uncapped here; on low-end devices cap it at 15% so
+                // previously uncapped here; on low-end devices cap it at 8% so
                 // cover/thumbnail bitmaps cannot crowd out reader pages.
                 .memoryCache(
                     MemoryCache.Builder()
-                        .maxSizePercent(context, if (settings.isLowEndDevice) 0.15 else 0.25)
+                        .maxSizePercent(context, if (settings.isLowEndDevice) 0.08 else 0.25)
                         .build(),
                 )
                 .logger(if (BuildConfig.DEBUG) SuppressingCoilLogger() else null)
