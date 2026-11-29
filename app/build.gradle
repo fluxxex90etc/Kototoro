@@ -62,7 +62,7 @@ android {
 	}
 
 	defaultConfig {
-		applicationId 'org.skepsun.kototoro'
+		applicationId 'org.skepsun.kototoro.lite'
 		minSdk = 26
 		// Phase E: targetSdk 37. Large-screen orientation locks are skipped in
 		// ScreenOrientationHelper to match Android 17 behavior.
