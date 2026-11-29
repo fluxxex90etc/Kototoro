@@ -35,10 +35,6 @@ object DevicePerformanceClassifier {
         var score = 0
         if (isLowRamDevice) score += 3
         if (totalRamMb in 1..3072) score += 2
-        // 4 GB is still a low-end amount for a media-heavy reader: a 4 GB / 8-core /
-        // 64-bit device (e.g. Galaxy A05s) scores 0 on every other signal, so without
-        // this band it lands in HIGH and no low-end default ever applies to it.
-        if (totalRamMb in 3073..4096) score += 2
         if (cpuCores <= 4) score += 1
         if (is32Bit) score += 1
         if (isTv) score += 1
