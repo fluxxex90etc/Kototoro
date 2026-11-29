@@ -372,6 +372,7 @@ fun ComposeReaderScreenRoot(
                 onInternalScrollChanged = { page, scroll ->
                     onReaderInternalScrollChanged(page.readerKey, scroll)
                 },
+                onScrollStateChanged = viewModel::onWebtoonScrollingChanged,
                 requestedPage = requestedPage,
                 requestedPageSmooth = requestedPageSmooth,
                 webtoonScrollRequest = webtoonScrollRequest,
