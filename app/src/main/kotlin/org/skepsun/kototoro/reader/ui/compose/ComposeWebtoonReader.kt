@@ -82,7 +82,6 @@ import coil3.DrawableImage
 import coil3.compose.AsyncImage
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
-import coil3.size.Dimension
 import coil3.size.Precision
 import coil3.size.Size
 import coil3.request.allowConversionToBitmap
@@ -1242,10 +1241,11 @@ private fun WebtoonImage(
                 .data(uri)
                 .apply {
                     if (isSingleBitmap) {
-                        // Width-only: keep the full height so a tall strip is
-                        // decoded at viewport width instead of being squashed
-                        // to viewport height (which would blur it badly).
-                        size(Size(Dimension.Pixels(decodeWidthPx), Dimension.Original))
+                        // Full decode: fitsSingleBitmapBudget already guarantees
+                        // the decoded bitmap is within budget, so decode the
+                        // whole strip instead of squashing it to viewport
+                        // height (which would blur it badly).
+                        size(Size.ORIGINAL)
                         .precision(Precision.INEXACT)
                     } else if (useSampledDecode || useCappedDecode) {
                         // Keep the full aspect ratio while allowing Coil's decoder to sample large strips.
