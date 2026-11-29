@@ -181,6 +181,19 @@ class ReaderViewModel @Inject constructor(
     private var stateChangeJob: Job? = null
     @Volatile
     private var readerWindowGeneration = 0L
+
+    @Volatile
+    private var webtoonScrolling = false
+
+    /**
+     * Called by the webtoon reader when its scroll state changes. While the
+     * list is flinging, prefetch is paused (see onCurrentPageChanged):
+     * downloads are cheap, but every finished download feeds a decode, and
+     * decode is the bottleneck on low-end devices.
+     */
+    fun onWebtoonScrollingChanged(scrolling: Boolean) {
+        webtoonScrolling = scrolling
+    }
     private data class ReaderAdjacentLoadRequest(
         val chapterId: Long,
         val isNext: Boolean,
@@ -1013,7 +1026,10 @@ class ReaderViewModel @Inject constructor(
                     }
                 }
             }
-            if (pageLoader.isPrefetchApplicable()) {
+            // Lite v4: pause prefetch while the webtoon list is flinging —
+            // refilling the prefetch queue on every window move only feeds
+            // more decodes into the bottleneck.
+            if (pageLoader.isPrefetchApplicable() && !webtoonScrolling) {
                 pageLoader.prefetch(pages.trySublist(upperPos + 1, upperPos + PREFETCH_LIMIT).filterNot { it.isChapterBreak })
             }
         }
