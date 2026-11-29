@@ -1428,7 +1428,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         set(value) = prefs.edit { putBoolean(KEY_VIDEO_LAST_ORIENTATION_LANDSCAPE, value) }
 
     var videoCacheSizeMb: Int
-        get() = prefs.getSafeInt(KEY_VIDEO_CACHE_MB, 1024)
+        get() = prefs.getSafeInt(KEY_VIDEO_CACHE_MB, if (isLowEndDevice) 512 else 1024)
         set(value) = prefs.edit { putInt(KEY_VIDEO_CACHE_MB, value) }
 
     var thumbsCacheSizeMb: Int
@@ -1456,7 +1456,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         set(value) = prefs.edit { putInt(KEY_HTTP_CACHE_MB_LIMIT, value.coerceIn(32, 2048)) }
 
     var videoProxyCacheSizeMb: Int
-        get() = prefs.getSafeInt(KEY_VIDEO_PROXY_CACHE_MB, 1024)
+        get() = prefs.getSafeInt(KEY_VIDEO_PROXY_CACHE_MB, if (isLowEndDevice) 512 else 1024)
         set(value) = prefs.edit { putInt(KEY_VIDEO_PROXY_CACHE_MB, value.coerceIn(128, 4096)) }
 
     var torrentCacheSizeMb: Int
