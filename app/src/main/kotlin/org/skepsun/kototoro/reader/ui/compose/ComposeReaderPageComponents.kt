@@ -59,6 +59,7 @@ import coil3.compose.AsyncImage
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
+import coil3.request.bitmapConfig
 import coil3.request.transformations
 import coil3.toBitmap
 import me.saket.telephoto.zoomable.EnabledZoomGestures
@@ -448,16 +449,25 @@ internal fun ReaderPreviewImage(
     colorFilter: ColorFilter?,
     isCropEnabled: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isLowEndDevice: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val request = remember(page.readerKey, previewUrl, isCropEnabled, isReaderOptimizationEnabled) {
+    val request = remember(
+        page.readerKey,
+        previewUrl,
+        isCropEnabled,
+        isReaderOptimizationEnabled,
+        isLowEndDevice,
+    ) {
         ImageRequest.Builder(context)
             .data(previewUrl)
             .mangaSourceExtra(page.source)
             .transformations(ComposeReaderPageTransformation(isCropEnabled, page.split))
             .apply {
                 if (isReaderOptimizationEnabled) memoryCachePolicy(CachePolicy.READ_ONLY)
+                // v4: RGB_565 halves the preview decode cost on LOW/MID.
+                if (isLowEndDevice) bitmapConfig(Bitmap.Config.RGB_565)
             }
             .build()
     }

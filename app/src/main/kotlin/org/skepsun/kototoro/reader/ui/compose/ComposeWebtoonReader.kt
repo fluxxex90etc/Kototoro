@@ -85,6 +85,7 @@ import coil3.request.ImageRequest
 import coil3.size.Precision
 import coil3.size.Size
 import coil3.request.allowHardware
+import coil3.request.bitmapConfig
 import coil3.request.transformations
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -98,8 +99,21 @@ import kotlin.math.abs
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.image.AvifAnimatedDrawable
 import org.skepsun.kototoro.core.ui.chapters.ChapterBreakCard
+import org.skepsun.kototoro.core.util.ext.ramAvailable
 import org.skepsun.kototoro.reader.ui.pager.ReaderPage
 import org.skepsun.kototoro.reader.ui.pager.ReaderPageSplit
+
+/**
+ * v4: guard rails for heavy decode on the scroll path. A fling across
+ * unloaded pages used to start one Telephoto setup plus one Coil placeholder
+ * decode per page at once, and a native decode already running cannot be
+ * cancelled — 50-150 MB of bitmaps piled up in 1-2 s and the process was
+ * killed. A single heavy decode may use at most a quarter of the currently
+ * free RAM and never starts below 256 MB of free RAM.
+ */
+private const val HEAVY_DECODE_BYTES_PER_PIXEL = 4L // conservative ARGB_8888
+private const val HEAVY_DECODE_MIN_FREE_RAM_BYTES = 256L * 1024L * 1024L // 256 MB
+private const val HEAVY_DECODE_MAX_RAM_FRACTION = 4L // at most a quarter of free RAM
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -111,6 +125,7 @@ fun ComposeWebtoonReader(
     imagePipeline: ComposeReaderImagePipeline,
     onPagesChanged: (lowerPageKey: Long, upperPageKey: Long, activePageKey: Long) -> Unit,
     onInternalScrollChanged: (ReaderPage, Int) -> Unit,
+    onScrollStateChanged: (Boolean) -> Unit = {},
     requestedPage: Int? = null,
     requestedPageSmooth: Boolean = false,
     webtoonScrollRequest: ComposeReaderScrollRequest? = null,
@@ -134,6 +149,7 @@ fun ComposeWebtoonReader(
     imageColorFilter: ColorFilter? = null,
     bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
     isReaderOptimizationEnabled: Boolean = false,
+    isLowEndDevice: Boolean = false,
     isPreloadReductionEnabled: Boolean = false,
     isCropEnabled: Boolean = false,
     modifier: Modifier = Modifier,
@@ -141,7 +157,10 @@ fun ComposeWebtoonReader(
     val initialPosition = initialPage.coerceIn(pages.indices)
     val listState = rememberLazyListState(
         cacheWindow = LazyLayoutCacheWindow(
-            aheadFraction = resolveWebtoonAheadCacheFraction(isPreloadReductionEnabled),
+            // v4: on LOW/MID devices keep the composition window minimal
+            // even when page preloading is not reduced — every composed item
+            // holds a Telephoto state plus tiles and a placeholder bitmap.
+            aheadFraction = if (isLowEndDevice) 0f else resolveWebtoonAheadCacheFraction(isPreloadReductionEnabled),
             behindFraction = 0f,
         ),
         initialFirstVisibleItemIndex = initialPosition,
@@ -151,6 +170,12 @@ fun ComposeWebtoonReader(
             val visibleItems = listState.layoutInfo.visibleItemsInfo
             if (visibleItems.isEmpty()) IntRange.EMPTY else visibleItems.first().index..visibleItems.last().index
         }
+    }
+    // v4: report the scroll state so the ViewModel can pause prefetch
+    // while the list is flinging (V4-6). Prefetch downloads are cheap, but
+    // every finished download feeds a decode, and decode is the bottleneck.
+    LaunchedEffect(listState.isScrollInProgress) {
+        onScrollStateChanged(listState.isScrollInProgress)
     }
     val pageKeys = remember(pages) { pages.map(ReaderPage::readerKey) }
     val configuration = LocalConfiguration.current
@@ -880,7 +905,10 @@ fun ComposeWebtoonReader(
                             imageColorFilter = imageColorFilter,
                             isCropEnabled = isCropEnabled,
                             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                            isLowEndDevice = isLowEndDevice,
+                            knownImageSize = imageSizes[currentPage.readerKey],
                             isPageVisible = position in visiblePageRange,
+                            isScrollInProgress = listState.isScrollInProgress,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         if (hasBreakAfter && chapterTitleAt != null) {
@@ -934,10 +962,13 @@ private fun ComposeWebtoonPage(
     imageColorFilter: ColorFilter?,
     isCropEnabled: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isLowEndDevice: Boolean = false,
+    knownImageSize: WebtoonImageSize? = null,
     decodeWidthPx: Int,
     decodeHeightPx: Int,
     bitmapConfig: Bitmap.Config,
     isPageVisible: Boolean,
+    isScrollInProgress: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var retryKey by remember(page.readerKey) { mutableIntStateOf(0) }
@@ -967,6 +998,23 @@ private fun ComposeWebtoonPage(
     }
     val itemHeight = with(LocalDensity.current) { measurement.itemHeightPx.toDp() }
     val canUseSubsampling = !forceCoil
+    // v4: hold back heavy decode (Telephoto tiles or a full Coil bitmap)
+    // while this page is not visible and the list is flinging (V4-1), and
+    // whenever the free RAM cannot afford this page's decoded cost (V4-4).
+    // A native decode already running cannot be cancelled, so mounting N of
+    // them at once during a fling is what used to kill the process. Download
+    // keeps running (produceState above); only the decode is held back, and
+    // the cheap sampled placeholder shows instead.
+    val context = LocalContext.current
+    val heavyDecodeCostBytes = knownImageSize?.let {
+        it.width.toLong() * it.height * HEAVY_DECODE_BYTES_PER_PIXEL
+    }
+    val heavyDecodeFitsRam = heavyDecodeCostBytes == null ||
+        (context.ramAvailable >= HEAVY_DECODE_MIN_FREE_RAM_BYTES &&
+            heavyDecodeCostBytes * HEAVY_DECODE_MAX_RAM_FRACTION <= context.ramAvailable)
+    val deferHeavyDecode = isLowEndDevice && (
+        (!isPageVisible && isScrollInProgress) || !heavyDecodeFitsRam
+    )
 
     Box(
         modifier = modifier
@@ -984,6 +1032,26 @@ private fun ComposeWebtoonPage(
                 resolveStringId = resolveErrorStringId(renderError!!),
                 onShowDetails = { onShowErrorDetails(renderError!!, page.url) },
             )
+        } else if (deferHeavyDecode) {
+            // v4 (V4-1/V4-3/V4-4): show the cheap sampled placeholder
+            // while heavy decode is held back; a spinner while the file is
+            // still downloading. The placeholder decode is small (~2 MB
+            // RGB_565) and serialized by the single Coil decoder (V4-5).
+            val deferredUri = displayUri
+            if (deferredUri != null) {
+                WebtoonTelephotoPlaceholder(
+                    uri = deferredUri,
+                    pageKey = page.readerKey,
+                    decodeWidthPx = decodeWidthPx,
+                    decodeHeightPx = decodeHeightPx,
+                    imageLoader = imageLoader,
+                    colorFilter = imageColorFilter,
+                    isLowEndDevice = isLowEndDevice,
+                    isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                )
+            } else {
+                ReaderPageLoading(progress = null)
+            }
         } else when (val value = state) {
             ComposeReaderImageState.LoadingOriginal -> ReaderPageLoading(progress = null)
             is ComposeReaderImageState.Downloading -> ReaderPageLoading(progress = value.progress)
@@ -994,6 +1062,7 @@ private fun ComposeWebtoonPage(
                 colorFilter = imageColorFilter,
                 isCropEnabled = isCropEnabled,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isLowEndDevice = isLowEndDevice,
                 contentScale = ContentScale.FillWidth,
                 modifier = Modifier.fillMaxWidth().wrapContentHeight(unbounded = true),
             )
@@ -1018,6 +1087,8 @@ private fun ComposeWebtoonPage(
                                 decodeHeightPx = decodeHeightPx,
                                 imageLoader = imageLoader,
                                 colorFilter = imageColorFilter,
+                                isLowEndDevice = isLowEndDevice,
+                                isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                             )
                         }
                     },
@@ -1039,6 +1110,7 @@ private fun ComposeWebtoonPage(
                 isAnimated = value.isAnimated,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isLowEndDevice = isLowEndDevice,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Enhancing -> if (canUseSubsampling) {
@@ -1062,6 +1134,8 @@ private fun ComposeWebtoonPage(
                                 decodeHeightPx = decodeHeightPx,
                                 imageLoader = imageLoader,
                                 colorFilter = imageColorFilter,
+                                isLowEndDevice = isLowEndDevice,
+                                isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                             )
                         }
                     },
@@ -1083,6 +1157,7 @@ private fun ComposeWebtoonPage(
                 isAnimated = false,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isLowEndDevice = isLowEndDevice,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.EnhancedReady -> if (canUseSubsampling) {
@@ -1103,6 +1178,8 @@ private fun ComposeWebtoonPage(
                                 decodeHeightPx = decodeHeightPx,
                                 imageLoader = imageLoader,
                                 colorFilter = imageColorFilter,
+                                isLowEndDevice = isLowEndDevice,
+                                isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                             )
                         }
                     },
@@ -1121,6 +1198,7 @@ private fun ComposeWebtoonPage(
                 isAnimated = false,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isLowEndDevice = isLowEndDevice,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Failed -> ReaderPageError(
@@ -1147,6 +1225,7 @@ private fun WebtoonImage(
     isAnimated: Boolean,
     isPageVisible: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isLowEndDevice: Boolean = false,
     onImageError: (Throwable) -> Unit,
 ) {
     if (isAnimated) {
@@ -1198,6 +1277,9 @@ private fun WebtoonImage(
                 .apply {
                     if (!isAnimated) transformations(ComposeReaderPageTransformation(isCropEnabled, split))
                     if (isReaderOptimizationEnabled) memoryCachePolicy(CachePolicy.DISABLED)
+                    // v4: RGB_565 halves the decode cost (memory and time) on
+                    // LOW/MID devices.
+                    if (isLowEndDevice) bitmapConfig(Bitmap.Config.RGB_565)
                 }
                 .build()
         },
@@ -1225,10 +1307,19 @@ private fun WebtoonTelephotoPlaceholder(
     decodeHeightPx: Int,
     imageLoader: ImageLoader,
     colorFilter: ColorFilter?,
+    isLowEndDevice: Boolean = false,
+    isReaderOptimizationEnabled: Boolean = false,
 ) {
     val context = LocalContext.current
     AsyncImage(
-        model = remember(uri, pageKey, decodeWidthPx, decodeHeightPx) {
+        model = remember(
+            uri,
+            pageKey,
+            decodeWidthPx,
+            decodeHeightPx,
+            isLowEndDevice,
+            isReaderOptimizationEnabled,
+        ) {
             ImageRequest.Builder(context)
                 .data(uri)
                 .apply {
@@ -1236,6 +1327,11 @@ private fun WebtoonTelephotoPlaceholder(
                         size(Size(decodeWidthPx, decodeHeightPx))
                         precision(Precision.INEXACT)
                     }
+                    // v4: RGB_565 halves the placeholder decode cost, and
+                    // the placeholder bitmap is not held in the memory cache —
+                    // it used to sit there at ~4 MB ARGB_8888 per page.
+                    if (isLowEndDevice) bitmapConfig(Bitmap.Config.RGB_565)
+                    if (isReaderOptimizationEnabled) memoryCachePolicy(CachePolicy.DISABLED)
                 }
                 .allowHardware(true)
                 .build()

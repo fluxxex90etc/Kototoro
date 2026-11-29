@@ -369,6 +369,7 @@ fun ComposeReaderScreenRoot(
                 onInternalScrollChanged = { page, scroll ->
                     onReaderInternalScrollChanged(page.readerKey, scroll)
                 },
+                onScrollStateChanged = viewModel::onWebtoonScrollingChanged,
                 requestedPage = requestedPage,
                 requestedPageSmooth = requestedPageSmooth,
                 webtoonScrollRequest = webtoonScrollRequest,
@@ -392,6 +393,7 @@ fun ComposeReaderScreenRoot(
                 imageColorFilter = readerImageColorFilter,
                 bitmapConfig = readerSettings.bitmapConfig,
                 isReaderOptimizationEnabled = readerSettings.isReaderOptimizationEnabled,
+                isLowEndDevice = readerSettings.isLowEndDevice,
                 isPreloadReductionEnabled = readerSettings.isReaderPreloadReductionEnabled,
                 isCropEnabled = readerSettings.isPagesCropEnabledWebtoon,
                 modifier = readerModifier,
