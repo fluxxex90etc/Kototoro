@@ -1602,6 +1602,8 @@
     <string name="reader_optimize_summary">Disable memory caching for animated, cropped, split, and other fallback images. Telephoto tile loading is always active and is not controlled by this option</string>
     <string name="reader_reduce_page_preloading">Reduce page preloading (beta)</string>
     <string name="reader_reduce_page_preloading_summary">Keep fewer pages outside the viewport. This does not reduce visible image quality, but adjacent pages may take longer to appear</string>
+    <string name="reader_animated_images_static">Show animated images as still images</string>
+    <string name="reader_animated_images_static_summary">Animated pages (GIF, animated WebP, AVIF) show only their first frame instead of playing. Saves CPU and memory on low-end devices</string>
     <string name="reader_experimental_scene_engine">Modern Webtoon renderer (ADR 0002)</string>
     <string name="reader_experimental_scene_engine_summary">Use high-performance Scene engine with zero-CLS layout and tiled rendering for continuous webtoon reading</string>
     <string name="reader_experimental_paged_scene_engine">Modern Paged/Double-page renderer (Experimental)</string>
