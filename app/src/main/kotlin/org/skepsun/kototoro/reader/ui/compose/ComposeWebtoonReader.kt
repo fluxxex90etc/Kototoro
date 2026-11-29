@@ -84,6 +84,7 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import coil3.size.Size
+import coil3.request.allowConversionToBitmap
 import coil3.request.allowHardware
 import coil3.request.transformations
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -134,6 +135,7 @@ fun ComposeWebtoonReader(
     imageColorFilter: ColorFilter? = null,
     bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
     isReaderOptimizationEnabled: Boolean = false,
+    isAnimatedImagesStatic: Boolean = false,
     isPreloadReductionEnabled: Boolean = false,
     isCropEnabled: Boolean = false,
     modifier: Modifier = Modifier,
@@ -880,6 +882,7 @@ fun ComposeWebtoonReader(
                             imageColorFilter = imageColorFilter,
                             isCropEnabled = isCropEnabled,
                             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                            isAnimatedImagesStatic = isAnimatedImagesStatic,
                             isPageVisible = position in visiblePageRange,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -934,6 +937,7 @@ private fun ComposeWebtoonPage(
     imageColorFilter: ColorFilter?,
     isCropEnabled: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isAnimatedImagesStatic: Boolean = false,
     decodeWidthPx: Int,
     decodeHeightPx: Int,
     bitmapConfig: Bitmap.Config,
@@ -967,6 +971,10 @@ private fun ComposeWebtoonPage(
     }
     val itemHeight = with(LocalDensity.current) { measurement.itemHeightPx.toDp() }
     val canUseSubsampling = !forceCoil
+    // An animated page counts as animated only while the still-images policy is
+    // off; with the policy on it is rendered as a still first frame.
+    val isAnimatedPage = (state as? ComposeReaderImageState.OriginalReady)?.isAnimated == true &&
+        !isAnimatedImagesStatic
 
     Box(
         modifier = modifier
@@ -997,7 +1005,7 @@ private fun ComposeWebtoonPage(
                 contentScale = ContentScale.FillWidth,
                 modifier = Modifier.fillMaxWidth().wrapContentHeight(unbounded = true),
             )
-            is ComposeReaderImageState.OriginalReady -> if (canUseSubsampling && !value.isAnimated) {
+            is ComposeReaderImageState.OriginalReady -> if (canUseSubsampling && !isAnimatedPage) {
                 ComposeWebtoonStaticSubsamplingImage(
                     uri = value.original,
                     split = page.split,
@@ -1036,9 +1044,10 @@ private fun ComposeWebtoonPage(
                 },
                 colorFilter = imageColorFilter,
                 isCropEnabled = isCropEnabled,
-                isAnimated = value.isAnimated,
+                isAnimated = isAnimatedPage,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isAnimatedImagesStatic = isAnimatedImagesStatic,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Enhancing -> if (canUseSubsampling) {
@@ -1147,6 +1156,7 @@ private fun WebtoonImage(
     isAnimated: Boolean,
     isPageVisible: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isAnimatedImagesStatic: Boolean = false,
     onImageError: (Throwable) -> Unit,
 ) {
     if (isAnimated) {
@@ -1198,6 +1208,9 @@ private fun WebtoonImage(
                 .apply {
                     if (!isAnimated) transformations(ComposeReaderPageTransformation(isCropEnabled, split))
                     if (isReaderOptimizationEnabled) memoryCachePolicy(CachePolicy.DISABLED)
+                    // Still-images policy: decode an animated page to its first frame
+                    // instead of playing it.
+                    if (isAnimatedImagesStatic) allowConversionToBitmap(true)
                 }
                 .build()
         },

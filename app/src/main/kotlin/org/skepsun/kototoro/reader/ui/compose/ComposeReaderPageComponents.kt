@@ -58,6 +58,7 @@ import coil3.request.SuccessResult
 import coil3.compose.AsyncImage
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.request.allowConversionToBitmap
 import coil3.request.allowHardware
 import coil3.request.transformations
 import coil3.toBitmap
@@ -108,6 +109,7 @@ internal fun ComposeReaderPage(
     zoomMode: ZoomMode = ZoomMode.FIT_CENTER,
     isPageVisible: Boolean = true,
     isReaderOptimizationEnabled: Boolean = false,
+    isAnimatedImagesStatic: Boolean = false,
     applyPageBackground: Boolean = true,
     pageBackgroundColorOverride: Int? = null,
     onAutoBackgroundResolved: (Int) -> Unit = {},
@@ -239,9 +241,10 @@ internal fun ComposeReaderPage(
                 cropBounds = cropBounds,
                 isCropEnabled = isCropEnabled,
                 zoomMode = zoomMode,
-                isAnimated = value.isAnimated,
+                isAnimated = value.isAnimated && !isAnimatedImagesStatic,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isAnimatedImagesStatic = isAnimatedImagesStatic,
                 forceCoil = forceCoil,
                 onZoomedChanged = onZoomedChanged,
                 onSubsamplingError = { forceCoil = true },
@@ -488,6 +491,7 @@ private fun PagedReaderImage(
     isAnimated: Boolean,
     isPageVisible: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isAnimatedImagesStatic: Boolean = false,
     zoomMode: ZoomMode,
     forceCoil: Boolean,
     onZoomedChanged: (Boolean) -> Unit,
@@ -547,6 +551,7 @@ private fun PagedReaderImage(
             isAnimated = isAnimated,
             isPageVisible = isPageVisible,
             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+            isAnimatedImagesStatic = isAnimatedImagesStatic,
             zoomMode = zoomMode,
             onImageError = onImageError,
             onZoomedChanged = onZoomedChanged,
@@ -686,6 +691,7 @@ private fun ZoomableReaderImage(
     isAnimated: Boolean,
     isPageVisible: Boolean,
     isReaderOptimizationEnabled: Boolean,
+    isAnimatedImagesStatic: Boolean = false,
     zoomMode: ZoomMode,
     onImageError: (Throwable) -> Unit,
     onZoomedChanged: (Boolean) -> Unit,
@@ -750,13 +756,18 @@ private fun ZoomableReaderImage(
     }
 
     AsyncImage(
-        model = remember(uri, pageKey, split, isCropEnabled, isAnimated, isReaderOptimizationEnabled) {
+        model = remember(
+            uri, pageKey, split, isCropEnabled, isAnimated, isReaderOptimizationEnabled, isAnimatedImagesStatic,
+        ) {
             ImageRequest.Builder(context)
                 .data(uri)
                 .allowHardware(!isAnimated)
                 .apply {
                     if (!isAnimated) transformations(ComposeReaderPageTransformation(isCropEnabled, split))
                     if (isReaderOptimizationEnabled) memoryCachePolicy(CachePolicy.DISABLED)
+                    // Still-images policy: decode an animated page to its first frame
+                    // instead of playing it.
+                    if (isAnimatedImagesStatic) allowConversionToBitmap(true)
                 }
                 .build()
         },

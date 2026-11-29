@@ -211,6 +211,7 @@ fun ComposeScenePagedReader(
     bookBackgroundTint: Int? = null,
     zoomMode: ZoomMode = ZoomMode.FIT_CENTER,
     isReaderOptimizationEnabled: Boolean = false,
+    isAnimatedImagesStatic: Boolean = false,
     isPreloadReductionEnabled: Boolean = false,
     isCropEnabled: Boolean = false,
     bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
@@ -232,7 +233,9 @@ fun ComposeScenePagedReader(
         { id -> currentPageMap.value[id.value]?.takeUnless { it.isChapterBreak } }
     }
 
-    val adapter = remember(imagePipeline, imageLoader, isCropEnabled, bitmapConfig, isReaderOptimizationEnabled) {
+    val adapter = remember(
+        imagePipeline, imageLoader, isCropEnabled, bitmapConfig, isReaderOptimizationEnabled, isAnimatedImagesStatic,
+    ) {
         KototoroImagePipelineAdapter(
             context = context,
             composePipeline = imagePipeline,
@@ -242,6 +245,7 @@ fun ComposeScenePagedReader(
             isCropEnabled = isCropEnabled,
             bitmapConfig = bitmapConfig,
             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+            isAnimatedImagesStatic = isAnimatedImagesStatic,
             viewportSizeProvider = {
                 IntSize(
                     viewportWidthPx.toInt().coerceAtLeast(100),
