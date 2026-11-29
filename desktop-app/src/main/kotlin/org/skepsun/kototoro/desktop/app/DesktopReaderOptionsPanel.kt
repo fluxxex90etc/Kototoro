@@ -52,8 +52,6 @@ internal val DesktopReaderOptionsFeatures = ReaderOptionsFeatures(
     // The Windows image pipeline keeps no page bitmap cache, but it does keep pages loaded around the viewport.
     optimization = false,
     preloadReduction = true,
-    // The Windows reader has no still-animated-images policy; hide the row there.
-    animatedImagesStatic = false,
     // Colour correction applies to every work and is saved as it changes.
     saveColorFilter = false,
     saveColorFilterForManga = false,
