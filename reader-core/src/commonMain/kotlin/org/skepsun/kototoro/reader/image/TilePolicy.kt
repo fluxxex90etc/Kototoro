@@ -46,21 +46,19 @@ data class TilePolicy(
         const val DEFAULT_SAFETY_DIMENSION_LIMIT_PX = 8192
         const val DEFAULT_WORKING_SET_COST_BUDGET_BYTES = 64L * 1024L * 1024L // 64 MB
 
-        /**
-         * Low-end ceiling: long strips exceed this sooner, so they are tiled
-         * or downsampled instead of decoded as one huge bitmap.
-         */
-        const val LOW_END_SAFETY_DIMENSION_LIMIT_PX = 4096
         /** Low-end single-page working-set budget: halves the resident cost one page may hold. */
         const val LOW_END_WORKING_SET_COST_BUDGET_BYTES = 32L * 1024L * 1024L // 32 MB
 
         /**
-         * Policy for LOW/MID devices: a 4096 px safety limit and a 32 MB working-set
-         * budget, so a long strip cannot allocate a 64 MB single bitmap on a 4 GB device.
+         * Policy for LOW/MID devices: keeps the default 8192 px safety limit and
+         * only halves the working-set budget to 32 MB. A 4096 px limit backfired:
+         * strips just above it (e.g. 720x4115 px, ~6 MB decoded) were forced into
+         * the tiled path although they fit a single bitmap; the 32 MB budget
+         * already binds the sampled case on its own.
          */
         fun lowEnd(): TilePolicy {
             return TilePolicy(
-                safetyDimensionLimitPx = LOW_END_SAFETY_DIMENSION_LIMIT_PX,
+                safetyDimensionLimitPx = DEFAULT_SAFETY_DIMENSION_LIMIT_PX,
                 defaultWorkingSetCostBudgetBytes = LOW_END_WORKING_SET_COST_BUDGET_BYTES,
             )
         }
