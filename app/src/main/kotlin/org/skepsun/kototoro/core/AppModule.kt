@@ -215,7 +215,13 @@ interface AppModule {
             return ImageLoader.Builder(context)
                 .interceptorCoroutineContext(Dispatchers.Default)
                 .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(8))
-                .decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
+                .decoderCoroutineContext(
+                    // Lite v4: serialize Coil decodes on LOW/MID devices so
+                    // the visible page's decode is never queued behind
+                    // background decodes — and concurrent decodes cannot pile
+                    // up mid-fling.
+                    Dispatchers.IO.limitedParallelism(if (settings.isLowEndDevice) 1 else 3),
+                )
                 .diskCache(diskCacheFactory)
                 // Coil's default memory cache is 25% of the memory class and was
                 // previously uncapped here; on low-end devices cap it at 8% so
