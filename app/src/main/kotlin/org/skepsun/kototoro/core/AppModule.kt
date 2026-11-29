@@ -16,6 +16,7 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.allowRgb565
 import coil3.svg.SvgDecoder
@@ -214,7 +215,21 @@ interface AppModule {
             return ImageLoader.Builder(context)
                 .interceptorCoroutineContext(Dispatchers.Default)
                 .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(8))
-                .decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
+                .decoderCoroutineContext(
+                    // v4: serialize Coil decodes on LOW/MID devices so
+                    // the visible page's decode is never queued behind
+                    // background decodes — and concurrent decodes cannot pile
+                    // up mid-fling.
+                    Dispatchers.IO.limitedParallelism(if (settings.isLowEndDevice) 1 else 3),
+                )
+                // Coil's default memory cache is 25% of the memory class and was
+                // previously uncapped here; on low-end devices cap it at 8% so
+                // cover/thumbnail bitmaps cannot crowd out reader pages.
+                .memoryCache(
+                    MemoryCache.Builder()
+                        .maxSizePercent(context, if (settings.isLowEndDevice) 0.08 else 0.25)
+                        .build(),
+                )
                 .diskCache(diskCacheFactory)
                 .logger(if (BuildConfig.DEBUG) SuppressingCoilLogger() else null)
                 .allowRgb565(context.isLowRamDevice())
