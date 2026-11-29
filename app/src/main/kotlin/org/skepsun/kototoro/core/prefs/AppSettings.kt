@@ -65,6 +65,8 @@ import org.skepsun.kototoro.core.util.ext.takeIfReadable
 import org.skepsun.kototoro.core.util.ext.toUriOrNull
 import org.skepsun.kototoro.reader.domain.ReaderColorFilter
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerService
+import org.skepsun.kototoro.video.performance.DevicePerformanceClassifier
+import org.skepsun.kototoro.video.performance.DevicePerformanceTier
 import java.io.File
 import java.net.Proxy
 import java.util.EnumSet
@@ -1088,12 +1090,32 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         set(value) = prefs.edit { putBoolean(KEY_READER_FULLSCREEN, value) }
 
     var isReaderOptimizationEnabled: Boolean
-        get() = prefs.getBoolean(KEY_READER_OPTIMIZE, false)
+        get() = prefs.getBoolean(KEY_READER_OPTIMIZE, isLowEndDevice)
         set(value) = prefs.edit { putBoolean(KEY_READER_OPTIMIZE, value) }
 
     var isReaderPreloadReductionEnabled: Boolean
-        get() = prefs.getBoolean(KEY_READER_REDUCE_PRELOAD, false)
+        get() = prefs.getBoolean(KEY_READER_REDUCE_PRELOAD, isLowEndDevice)
         set(value) = prefs.edit { putBoolean(KEY_READER_REDUCE_PRELOAD, value) }
+
+    /**
+     * When true, animated pages (GIF / animated WebP / AVIF) are shown as a still
+     * first frame in the reader instead of playing. On by default for low-end
+     * devices, where decoding animation frames costs CPU and RAM on every scroll.
+     */
+    var isReaderAnimatedImagesStatic: Boolean
+        get() = prefs.getBoolean(KEY_READER_ANIMATED_IMAGES_STATIC, isLowEndDevice)
+        set(value) = prefs.edit { putBoolean(KEY_READER_ANIMATED_IMAGES_STATIC, value) }
+
+    /**
+     * True when the device lands in the LOW or MID performance tier. The lighter
+     * reader/video defaults are gated on this so a 4 GB device such as the Galaxy
+     * A05s is treated as weak instead of HIGH. Classified once and cached.
+     */
+    val isLowEndDevice: Boolean by lazy {
+        runCatching {
+            DevicePerformanceClassifier.classify(context).tier != DevicePerformanceTier.HIGH
+        }.getOrDefault(false)
+    }
 
     val avifAnimationDeviceProfile: AvifAnimationDeviceProfile by lazy {
         val manager = context.activityManager
@@ -1253,7 +1275,10 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         set(value) = prefs.edit { putEnumValue(KEY_VIDEO_DECODER_MODE, value) }
 
     var videoSuperResolutionMode: VideoSuperResolutionMode
-        get() = prefs.getEnumValue(KEY_VIDEO_SUPER_RES_MODE, VideoSuperResolutionMode.BALANCED)
+        get() = prefs.getEnumValue(
+            KEY_VIDEO_SUPER_RES_MODE,
+            if (isLowEndDevice) VideoSuperResolutionMode.OFF else VideoSuperResolutionMode.BALANCED,
+        )
         set(value) = prefs.edit { putEnumValue(KEY_VIDEO_SUPER_RES_MODE, value) }
 
     var videoSuperResolutionShader: VideoSuperResolutionShader
@@ -2157,11 +2182,11 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     }
 
     var readerThreads: Int
-        get() = prefs.getSafeInt(KEY_READER_THREADS, 3)
+        get() = prefs.getSafeInt(KEY_READER_THREADS, if (isLowEndDevice) 2 else 3)
         set(value) = prefs.edit { putInt(KEY_READER_THREADS, value.coerceIn(1, 10)) }
 
     var readerPrefetchLimit: Int
-        get() = prefs.getSafeInt(KEY_READER_PREFETCH_LIMIT, 6)
+        get() = prefs.getSafeInt(KEY_READER_PREFETCH_LIMIT, if (isLowEndDevice) 3 else 6)
         set(value) = prefs.edit { putInt(KEY_READER_PREFETCH_LIMIT, value.coerceIn(1, 20)) }
 
     var pagesSaveMangaTitleLength: Int
@@ -3493,6 +3518,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_READER_TAP_ACTIONS = "reader_tap_actions"
         const val KEY_READER_OPTIMIZE = "reader_optimize"
         const val KEY_READER_REDUCE_PRELOAD = "reader_reduce_offscreen_quality"
+        const val KEY_READER_ANIMATED_IMAGES_STATIC = "reader_animated_images_static"
         const val KEY_AVIF_ANIMATION_MEMORY_LIMIT = "avif_animation_memory_limit_mb"
         const val KEY_AVIF_ANIMATION_DOWNSAMPLING = "avif_animation_downsampling"
         const val KEY_READER_EXPERIMENTAL_SCENE_ENGINE = "reader_experimental_scene_engine"
