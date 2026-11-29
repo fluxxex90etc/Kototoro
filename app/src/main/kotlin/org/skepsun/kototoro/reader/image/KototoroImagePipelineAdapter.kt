@@ -73,7 +73,6 @@ class KototoroImagePipelineAdapter(
     private val isCropEnabled: Boolean = false,
     private val bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
     private val isReaderOptimizationEnabled: Boolean = false,
-    private val isAnimatedImagesStatic: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     regionDecoderFactory: RegionDecoderFactory? = null,
     private val decodePlanner: DecodePlanner = DecodePlanner(),
@@ -508,9 +507,7 @@ class KototoroImagePipelineAdapter(
                     val request = ImageRequest.Builder(context)
                         .data(uri)
                         // A decoder can discover animation even when the metadata hint missed it.
-                        // When the still-images policy is on, convert to a bitmap instead so an
-                        // animated page decodes to its first frame only and never plays.
-                        .allowConversionToBitmap(isAnimatedImagesStatic)
+                        .allowConversionToBitmap(false)
                         .apply {
                             plannedDecodeSize?.let { size(it.width, it.height) }
                             if (bitmapConfig == Bitmap.Config.RGB_565) {
