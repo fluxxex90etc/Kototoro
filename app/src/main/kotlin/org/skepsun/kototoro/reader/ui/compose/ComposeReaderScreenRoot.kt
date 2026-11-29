@@ -396,6 +396,7 @@ fun ComposeReaderScreenRoot(
                 bitmapConfig = readerSettings.bitmapConfig,
                 isReaderOptimizationEnabled = readerSettings.isReaderOptimizationEnabled,
                 isAnimatedImagesStatic = readerSettings.isReaderAnimatedImagesStatic,
+                isLowEndDevice = readerSettings.isLowEndDevice,
                 isPreloadReductionEnabled = readerSettings.isReaderPreloadReductionEnabled,
                 isCropEnabled = readerSettings.isPagesCropEnabledWebtoon,
                 modifier = readerModifier,

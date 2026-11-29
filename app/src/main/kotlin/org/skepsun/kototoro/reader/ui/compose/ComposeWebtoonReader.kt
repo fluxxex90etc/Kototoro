@@ -136,6 +136,7 @@ fun ComposeWebtoonReader(
     bitmapConfig: Bitmap.Config = Bitmap.Config.ARGB_8888,
     isReaderOptimizationEnabled: Boolean = false,
     isAnimatedImagesStatic: Boolean = false,
+    isLowEndDevice: Boolean = false,
     isPreloadReductionEnabled: Boolean = false,
     isCropEnabled: Boolean = false,
     modifier: Modifier = Modifier,
@@ -883,6 +884,7 @@ fun ComposeWebtoonReader(
                             isCropEnabled = isCropEnabled,
                             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                             isAnimatedImagesStatic = isAnimatedImagesStatic,
+                            isLowEndDevice = isLowEndDevice,
                             isPageVisible = position in visiblePageRange,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -938,6 +940,7 @@ private fun ComposeWebtoonPage(
     isCropEnabled: Boolean,
     isReaderOptimizationEnabled: Boolean,
     isAnimatedImagesStatic: Boolean = false,
+    isLowEndDevice: Boolean = false,
     decodeWidthPx: Int,
     decodeHeightPx: Int,
     bitmapConfig: Bitmap.Config,
@@ -1048,6 +1051,7 @@ private fun ComposeWebtoonPage(
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isAnimatedImagesStatic = isAnimatedImagesStatic,
+                isLowEndDevice = isLowEndDevice,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Enhancing -> if (canUseSubsampling) {
@@ -1092,6 +1096,7 @@ private fun ComposeWebtoonPage(
                 isAnimated = false,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isLowEndDevice = isLowEndDevice,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.EnhancedReady -> if (canUseSubsampling) {
@@ -1130,6 +1135,7 @@ private fun ComposeWebtoonPage(
                 isAnimated = false,
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                isLowEndDevice = isLowEndDevice,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Failed -> ReaderPageError(
@@ -1157,6 +1163,7 @@ private fun WebtoonImage(
     isPageVisible: Boolean,
     isReaderOptimizationEnabled: Boolean,
     isAnimatedImagesStatic: Boolean = false,
+    isLowEndDevice: Boolean = false,
     onImageError: (Throwable) -> Unit,
 ) {
     if (isAnimated) {
@@ -1182,6 +1189,12 @@ private fun WebtoonImage(
     AnimatedDrawableLifecycle(animatable, isPageVisible)
     val useSampledDecode = !isAnimated && !isCropEnabled && split == ReaderPageSplit.NONE &&
         decodeWidthPx > 0 && decodeHeightPx > 0
+    // On LOW/MID devices never decode a whole strip at original size: a single
+    // 800x12000 px page costs ~19 MB (RGB_565) / ~38 MB (ARGB_8888), and this
+    // fallback is exactly what runs when subsampling fails. The capped request
+    // below is safe for crop/split too: the crop/split transformation works on
+    // the decoded bitmap's own pixels (relative coordinates).
+    val useCappedDecode = isLowEndDevice && decodeWidthPx > 0 && decodeHeightPx > 0
     AsyncImage(
         model = remember(
             uri,
@@ -1192,11 +1205,12 @@ private fun WebtoonImage(
             decodeWidthPx,
             decodeHeightPx,
             isReaderOptimizationEnabled,
+            isLowEndDevice,
         ) {
             ImageRequest.Builder(context)
                 .data(uri)
                 .apply {
-                    if (useSampledDecode) {
+                    if (useSampledDecode || useCappedDecode) {
                         // Keep the full aspect ratio while allowing Coil's decoder to sample large strips.
                         size(Size(decodeWidthPx, decodeHeightPx))
                         .precision(Precision.INEXACT)
