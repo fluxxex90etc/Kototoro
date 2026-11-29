@@ -465,10 +465,6 @@ class ReaderActivity :
                         settings.isReaderPreloadReductionEnabled = enabled
                         composeReaderController.updateOptions { copy(preloadReduction = enabled) }
                     },
-                    onAnimatedImagesStaticChanged = { enabled ->
-                        settings.isReaderAnimatedImagesStatic = enabled
-                        composeReaderController.updateOptions { copy(animatedImagesStatic = enabled) }
-                    },
                     onChapterTitleAtBottomChanged = { enabled ->
                         settings.isReaderChapterTitleAtBottom = enabled
                         composeReaderController.updateOptions { copy(chapterTitleAtBottom = enabled) }
@@ -1228,7 +1224,6 @@ class ReaderActivity :
                 cropPages = settings.isPagesCropEnabled(composeReaderController.readerMode),
                 optimization = settings.isReaderOptimizationEnabled,
                 preloadReduction = settings.isReaderPreloadReductionEnabled,
-                animatedImagesStatic = settings.isReaderAnimatedImagesStatic,
                 chapterTitleAtBottom = settings.isReaderChapterTitleAtBottom,
                 floatingControlsPinned = settings.isReaderFloatingControlsPinned,
                 superResolution = settings.isReaderSuperResolutionEnabled,
