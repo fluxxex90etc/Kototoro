@@ -34,6 +34,7 @@ data class ReaderSettings(
     val colorFilter: ReaderColorFilter?,
     val isReaderOptimizationEnabled: Boolean,
     val isReaderPreloadReductionEnabled: Boolean,
+    val isLowEndDevice: Boolean,
     val isExperimentalSceneReaderEnabled: Boolean = false,
     val isExperimentalPagedSceneReaderEnabled: Boolean = false,
     val isContinuousHorizontalReversed: Boolean = false,
@@ -91,10 +92,16 @@ data class ReaderSettings(
         colorFilter = colorFilterOverride?.takeUnless { it.isEmpty } ?: settings.readerColorFilter,
         isReaderOptimizationEnabled = settings.isReaderOptimizationEnabled,
         isReaderPreloadReductionEnabled = settings.isReaderPreloadReductionEnabled,
+        // Tier flag for the legacy reader: caps full-size decodes on LOW/MID devices.
+        isLowEndDevice = settings.isLowEndDevice,
         isExperimentalSceneReaderEnabled = settings.isExperimentalSceneReaderEnabled,
         isExperimentalPagedSceneReaderEnabled = settings.isExperimentalPagedSceneReaderEnabled,
         isContinuousHorizontalReversed = settings.isContinuousHorizontalReversed,
-        bitmapConfig = if (settings.is32BitColorsEnabled) {
+        // On LOW/MID devices always decode reader pages as RGB_565, even when the
+        // user enabled 32-bit colors: ARGB_8888 doubles the per-pixel cost, so a
+        // single long strip (800x12000 px ~38 MB) can exceed the 32 MB low-end
+        // working-set budget on its own. HIGH devices keep the user setting.
+        bitmapConfig = if (settings.is32BitColorsEnabled && !settings.isLowEndDevice) {
             Bitmap.Config.ARGB_8888
         } else {
             Bitmap.Config.RGB_565
