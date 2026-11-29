@@ -65,6 +65,8 @@ import org.skepsun.kototoro.core.util.ext.takeIfReadable
 import org.skepsun.kototoro.core.util.ext.toUriOrNull
 import org.skepsun.kototoro.reader.domain.ReaderColorFilter
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerService
+import org.skepsun.kototoro.video.performance.DevicePerformanceClassifier
+import org.skepsun.kototoro.video.performance.DevicePerformanceTier
 import java.io.File
 import java.net.Proxy
 import java.util.EnumSet
@@ -1088,12 +1090,23 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         set(value) = prefs.edit { putBoolean(KEY_READER_FULLSCREEN, value) }
 
     var isReaderOptimizationEnabled: Boolean
-        get() = prefs.getBoolean(KEY_READER_OPTIMIZE, false)
+        get() = prefs.getBoolean(KEY_READER_OPTIMIZE, isLowEndDevice)
         set(value) = prefs.edit { putBoolean(KEY_READER_OPTIMIZE, value) }
 
     var isReaderPreloadReductionEnabled: Boolean
-        get() = prefs.getBoolean(KEY_READER_REDUCE_PRELOAD, false)
+        get() = prefs.getBoolean(KEY_READER_REDUCE_PRELOAD, isLowEndDevice)
         set(value) = prefs.edit { putBoolean(KEY_READER_REDUCE_PRELOAD, value) }
+
+    /**
+     * True when the device lands in the LOW or MID performance tier. The lighter
+     * reader defaults are gated on this so a 4 GB device such as the Galaxy
+     * A05s is treated as weak instead of HIGH. Classified once and cached.
+     */
+    val isLowEndDevice: Boolean by lazy {
+        runCatching {
+            DevicePerformanceClassifier.classify(context).tier != DevicePerformanceTier.HIGH
+        }.getOrDefault(false)
+    }
 
     val avifAnimationDeviceProfile: AvifAnimationDeviceProfile by lazy {
         val manager = context.activityManager
@@ -2157,11 +2170,11 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     }
 
     var readerThreads: Int
-        get() = prefs.getSafeInt(KEY_READER_THREADS, 3)
+        get() = prefs.getSafeInt(KEY_READER_THREADS, if (isLowEndDevice) 2 else 3)
         set(value) = prefs.edit { putInt(KEY_READER_THREADS, value.coerceIn(1, 10)) }
 
     var readerPrefetchLimit: Int
-        get() = prefs.getSafeInt(KEY_READER_PREFETCH_LIMIT, 6)
+        get() = prefs.getSafeInt(KEY_READER_PREFETCH_LIMIT, if (isLowEndDevice) 3 else 6)
         set(value) = prefs.edit { putInt(KEY_READER_PREFETCH_LIMIT, value.coerceIn(1, 20)) }
 
     var pagesSaveMangaTitleLength: Int
