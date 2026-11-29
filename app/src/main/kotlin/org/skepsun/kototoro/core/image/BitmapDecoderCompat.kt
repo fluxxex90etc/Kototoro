@@ -72,6 +72,49 @@ object BitmapDecoderCompat {
         }
     }
 
+    /**
+     * Decodes [file] with a power-of-two sample size (Lite v3 low-end RAM guard).
+     * AVIF/JXL have no sampled path here and fall back to a full decode.
+     */
+    @Blocking
+    fun decodeSampled(file: File, sampleSize: Int): Bitmap {
+        require(sampleSize >= 1) { "sampleSize must be >= 1: $sampleSize" }
+        if (sampleSize == 1) return decode(file)
+        return when (probeMimeType(file)?.subtype) {
+            FORMAT_AVIF, FORMAT_JXL -> decode(file)
+            else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
+                    decoder.setTargetSampleSize(sampleSize)
+                }
+            } else {
+                val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                checkBitmapNotNull(BitmapFactory.decodeFile(file.absolutePath, options), null)
+            }
+        }
+    }
+
+    /**
+     * Decodes [bytes] with a power-of-two sample size (Lite v3 low-end RAM guard).
+     * AVIF/JXL have no sampled path here and fall back to a full decode.
+     */
+    @Blocking
+    fun decodeSampled(bytes: ByteArray, type: MimeType?, sampleSize: Int): Bitmap {
+        require(sampleSize >= 1) { "sampleSize must be >= 1: $sampleSize" }
+        if (sampleSize == 1) return decode(bytes.inputStream(), type)
+        return when (type?.subtype) {
+            FORMAT_AVIF, FORMAT_JXL -> decode(bytes.inputStream(), type)
+            else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.setTargetSampleSize(sampleSize)
+                }
+            } else {
+                val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                checkBitmapNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options), type?.subtype)
+            }
+        }
+    }
+
     @Blocking
     fun createRegionDecoder(inoutStream: InputStream): BitmapRegionDecoder? = try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
