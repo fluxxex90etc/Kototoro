@@ -104,6 +104,17 @@ import org.skepsun.kototoro.reader.ui.pager.ReaderPage
 import org.skepsun.kototoro.reader.ui.pager.ReaderPageSplit
 
 /**
+ * v5: port of the Lite v3 single-bitmap skip — a webtoon strip renders as
+ * one bitmap instead of Telephoto tiling only while it fits these bounds on
+ * LOW/MID devices. Tiling costs ~452 ms CPU P99 per frame against ~7 ms for
+ * the same strip as one bitmap. The height ceiling matches the GPU texture
+ * ceiling (8K); the byte budget mirrors the 32 MB working-set budget.
+ */
+private const val SINGLE_BITMAP_MAX_HEIGHT_PX = 8192
+private const val SINGLE_BITMAP_MAX_DECODED_BYTES = 32L * 1024L * 1024L // 32 MB
+private const val SINGLE_BITMAP_BYTES_PER_PIXEL = 2L // RGB_565, forced on LOW/MID
+
+/**
  * v4: guard rails for heavy decode on the scroll path. A fling across
  * unloaded pages used to start one Telephoto setup plus one Coil placeholder
  * decode per page at once, and a native decode already running cannot be
@@ -997,10 +1008,24 @@ private fun ComposeWebtoonPage(
         renderError = null
     }
     val itemHeight = with(LocalDensity.current) { measurement.itemHeightPx.toDp() }
-    val canUseSubsampling = !forceCoil
+    // v5: port of the Lite v3 single-bitmap skip — on LOW/MID devices a strip
+    // that fits the decoded budget skips Telephoto tiling and renders as one
+    // bitmap. The size is unknown on the first composition, so the page stays
+    // on the safe Telephoto path until it resolves and only then switches to
+    // the single bitmap. Don't flip while the list is flinging (V4-7) —
+    // switching Telephoto -> Coil mid-fling starts a second full decode while
+    // the tile decode is still running. The flip happens once the scroll settles.
+    val fitsSingleBitmapBudget = isLowEndDevice && !isScrollInProgress && knownImageSize != null &&
+        knownImageSize.height <= SINGLE_BITMAP_MAX_HEIGHT_PX &&
+        knownImageSize.width.toLong() * knownImageSize.height * SINGLE_BITMAP_BYTES_PER_PIXEL <=
+            SINGLE_BITMAP_MAX_DECODED_BYTES
+    val canUseSubsampling = !forceCoil && !fitsSingleBitmapBudget
     // v4: hold back heavy decode (Telephoto tiles or a full Coil bitmap)
-    // while this page is not visible and the list is flinging (V4-1), and
     // whenever the free RAM cannot afford this page's decoded cost (V4-4).
+    // v5: also hold it back while the list is flinging (V5-4) — the old
+    // "!isPageVisible" clause never fired, because the 0f composition window
+    // only composes visible pages, so every page crossing the viewport
+    // during a fling mounted Telephoto anyway.
     // A native decode already running cannot be cancelled, so mounting N of
     // them at once during a fling is what used to kill the process. Download
     // keeps running (produceState above); only the decode is held back, and
@@ -1012,9 +1037,7 @@ private fun ComposeWebtoonPage(
     val heavyDecodeFitsRam = heavyDecodeCostBytes == null ||
         (context.ramAvailable >= HEAVY_DECODE_MIN_FREE_RAM_BYTES &&
             heavyDecodeCostBytes * HEAVY_DECODE_MAX_RAM_FRACTION <= context.ramAvailable)
-    val deferHeavyDecode = isLowEndDevice && (
-        (!isPageVisible && isScrollInProgress) || !heavyDecodeFitsRam
-    )
+    val deferHeavyDecode = isLowEndDevice && (isScrollInProgress || !heavyDecodeFitsRam)
 
     Box(
         modifier = modifier
@@ -1111,6 +1134,7 @@ private fun ComposeWebtoonPage(
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isLowEndDevice = isLowEndDevice,
+                isSingleBitmap = fitsSingleBitmapBudget,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Enhancing -> if (canUseSubsampling) {
@@ -1158,6 +1182,7 @@ private fun ComposeWebtoonPage(
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isLowEndDevice = isLowEndDevice,
+                isSingleBitmap = fitsSingleBitmapBudget,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.EnhancedReady -> if (canUseSubsampling) {
@@ -1199,6 +1224,7 @@ private fun ComposeWebtoonPage(
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isLowEndDevice = isLowEndDevice,
+                isSingleBitmap = fitsSingleBitmapBudget,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Failed -> ReaderPageError(
@@ -1226,6 +1252,7 @@ private fun WebtoonImage(
     isPageVisible: Boolean,
     isReaderOptimizationEnabled: Boolean,
     isLowEndDevice: Boolean = false,
+    isSingleBitmap: Boolean = false,
     onImageError: (Throwable) -> Unit,
 ) {
     if (isAnimated) {
@@ -1251,6 +1278,13 @@ private fun WebtoonImage(
     AnimatedDrawableLifecycle(animatable, isPageVisible)
     val useSampledDecode = !isAnimated && !isCropEnabled && split == ReaderPageSplit.NONE &&
         decodeWidthPx > 0 && decodeHeightPx > 0
+    // v5: on LOW/MID devices never decode a whole strip at original size: a
+    // single 800x12000 px page costs ~19 MB (RGB_565) / ~38 MB (ARGB_8888),
+    // and this fallback is exactly what runs when subsampling fails. The
+    // capped request below is safe for crop/split too: the crop/split
+    // transformation works on the decoded bitmap's own pixels (relative
+    // coordinates).
+    val useCappedDecode = isLowEndDevice && decodeWidthPx > 0 && decodeHeightPx > 0
     AsyncImage(
         model = remember(
             uri,
@@ -1261,11 +1295,20 @@ private fun WebtoonImage(
             decodeWidthPx,
             decodeHeightPx,
             isReaderOptimizationEnabled,
+            isLowEndDevice,
+            isSingleBitmap,
         ) {
             ImageRequest.Builder(context)
                 .data(uri)
                 .apply {
-                    if (useSampledDecode) {
+                    if (isSingleBitmap) {
+                        // Full decode: fitsSingleBitmapBudget already guarantees
+                        // the decoded bitmap is within budget, so decode the
+                        // whole strip instead of squashing it to viewport
+                        // height (which would blur it badly).
+                        size(Size.ORIGINAL)
+                        .precision(Precision.INEXACT)
+                    } else if (useSampledDecode || useCappedDecode) {
                         // Keep the full aspect ratio while allowing Coil's decoder to sample large strips.
                         size(Size(decodeWidthPx, decodeHeightPx))
                         .precision(Precision.INEXACT)
