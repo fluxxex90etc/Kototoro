@@ -1,6 +1,7 @@
 package org.skepsun.kototoro.reader.domain
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.util.Log
 import android.net.Uri
@@ -266,6 +267,47 @@ class PageLoader @Inject constructor(
         }
     }
 
+    /**
+     * Lite v3 low-end RAM guard: the power-of-two sample size that keeps this
+     * image's modelled decoded cost within the currently available RAM.
+     * Returns 1 when the device is not low-end, the dimensions are unknown,
+     * or the full-res decode fits. Unlike ensureRamAtLeast this never throws:
+     * an oversized image degrades to a sampled decode instead of crashing.
+     */
+    private fun lowEndSampleSize(width: Int, height: Int): Int {
+        if (!settings.isLowEndDevice || width <= 0 || height <= 0) return 1
+        val decodedBytes = width.toLong() * height * LOW_END_DECODE_BYTES_PER_PIXEL * LOW_END_DECODE_ACTIVE_PAGES
+        val available = context.ramAvailable
+        if (decodedBytes <= available) return 1
+        var sampleSize = 1
+        var sampledBytes = decodedBytes
+        while (sampledBytes > available) {
+            sampleSize *= 2
+            sampledBytes /= 4
+        }
+        return sampleSize
+    }
+
+    private fun probeImageSize(file: File): Pair<Int, Int>? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, options)
+        return if (options.outWidth > 0 && options.outHeight > 0) {
+            options.outWidth to options.outHeight
+        } else {
+            null
+        }
+    }
+
+    private fun probeImageSize(bytes: ByteArray): Pair<Int, Int>? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        return if (options.outWidth > 0 && options.outHeight > 0) {
+            options.outWidth to options.outHeight
+        } else {
+            null
+        }
+    }
+
     private suspend fun decodeZipBitmap(uri: Uri): android.graphics.Bitmap {
         if (uri.isContentZipUri()) {
             val entryName = checkNotNull(uri.fragment) { "ZIP URI has no entry name: $uri" }
@@ -276,7 +318,13 @@ class PageLoader @Inject constructor(
             if (mimeType?.subtype == "svg+xml") {
                 return decodeSvgBitmap(bytes)
             }
-            return BitmapDecoderCompat.decode(bytes.inputStream(), mimeType)
+            val size = probeImageSize(bytes)
+            val sampleSize = size?.let { lowEndSampleSize(it.first, it.second) } ?: 1
+            return if (sampleSize > 1) {
+                BitmapDecoderCompat.decodeSampled(bytes, mimeType, sampleSize)
+            } else {
+                BitmapDecoderCompat.decode(bytes.inputStream(), mimeType)
+            }
         }
         val zipPath = requireNotNull(uri.path ?: uri.schemeSpecificPart)
         val svgBytes = runInterruptible(Dispatchers.IO) {
@@ -300,9 +348,15 @@ class PageLoader @Inject constructor(
                 val entry = checkNotNull(zip.getEntry(uri.fragment)) {
                     "Zip entry not found: ${uri.fragment}"
                 }
-                context.ensureRamAtLeast(entry.size * 2)
-                zip.getInputStream(entry).use {
-                    BitmapDecoderCompat.decode(it, MimeTypes.getMimeTypeFromExtension(entry.name))
+                val mimeType = MimeTypes.getMimeTypeFromExtension(entry.name)
+                val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                val size = probeImageSize(bytes)
+                val sampleSize = size?.let { lowEndSampleSize(it.first, it.second) } ?: 1
+                if (sampleSize > 1) {
+                    BitmapDecoderCompat.decodeSampled(bytes, mimeType, sampleSize)
+                } else {
+                    context.ensureRamAtLeast(entry.size * 2)
+                    BitmapDecoderCompat.decode(bytes.inputStream(), mimeType)
                 }
             }
         }
@@ -316,8 +370,14 @@ class PageLoader @Inject constructor(
             return decodeSvgBitmap(file)
         }
         return runInterruptible(Dispatchers.IO) {
-            context.ensureRamAtLeast(file.length() * 2)
-            BitmapDecoderCompat.decode(file)
+            val size = probeImageSize(file)
+            val sampleSize = size?.let { lowEndSampleSize(it.first, it.second) } ?: 1
+            if (sampleSize > 1) {
+                BitmapDecoderCompat.decodeSampled(file, sampleSize)
+            } else {
+                context.ensureRamAtLeast(file.length() * 2)
+                BitmapDecoderCompat.decode(file)
+            }
         }
     }
 
@@ -671,6 +731,12 @@ class PageLoader @Inject constructor(
         // headroom on 4 GB devices and the reader kept decoding into an OOM kill.
         private const val PREFETCH_MIN_RAM_MB = 256L
         private const val PAGE_READ_TIMEOUT_SEC = 20L
+        // Lite v3 RAM guard: a single decode is modelled as the visible page
+        // plus the pages decoded alongside it, at 4 bytes/px (ARGB_8888, the
+        // ImageDecoder/BitmapFactory default). When the modelled cost exceeds
+        // the available RAM the image is sampled down instead of crashing.
+        private const val LOW_END_DECODE_ACTIVE_PAGES = 4L
+        private const val LOW_END_DECODE_BYTES_PER_PIXEL = 4L
 
         fun createPageRequest(pageUrl: String, page: ContentPage): Request {
             val builder = Request.Builder()
