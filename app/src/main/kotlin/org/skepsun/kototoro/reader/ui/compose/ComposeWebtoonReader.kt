@@ -82,6 +82,7 @@ import coil3.DrawableImage
 import coil3.compose.AsyncImage
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.size.Dimension
 import coil3.size.Precision
 import coil3.size.Size
 import coil3.request.allowConversionToBitmap
@@ -101,6 +102,17 @@ import org.skepsun.kototoro.core.image.AvifAnimatedDrawable
 import org.skepsun.kototoro.core.ui.chapters.ChapterBreakCard
 import org.skepsun.kototoro.reader.ui.pager.ReaderPage
 import org.skepsun.kototoro.reader.ui.pager.ReaderPageSplit
+
+/**
+ * Lite v3: a webtoon strip renders as one bitmap instead of Telephoto tiling
+ * only while it fits these bounds on LOW/MID devices — tiling costs ~452 ms
+ * CPU P99 per frame against ~7 ms for the same strip as one bitmap.
+ * The height ceiling matches the GPU texture ceiling (8K); the byte budget
+ * mirrors TilePolicy.lowEnd's 32 MB working-set budget.
+ */
+private const val SINGLE_BITMAP_MAX_HEIGHT_PX = 8192
+private const val SINGLE_BITMAP_MAX_DECODED_BYTES = 32L * 1024L * 1024L // 32 MB
+private const val SINGLE_BITMAP_BYTES_PER_PIXEL = 2L // RGB_565, forced on LOW/MID
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -144,7 +156,10 @@ fun ComposeWebtoonReader(
     val initialPosition = initialPage.coerceIn(pages.indices)
     val listState = rememberLazyListState(
         cacheWindow = LazyLayoutCacheWindow(
-            aheadFraction = resolveWebtoonAheadCacheFraction(isPreloadReductionEnabled),
+            // Lite v3: on LOW/MID devices keep the composition window minimal
+            // even when page preloading is not reduced — every composed item
+            // holds a Telephoto state plus tiles and a placeholder bitmap.
+            aheadFraction = if (isLowEndDevice) 0f else resolveWebtoonAheadCacheFraction(isPreloadReductionEnabled),
             behindFraction = 0f,
         ),
         initialFirstVisibleItemIndex = initialPosition,
@@ -885,6 +900,7 @@ fun ComposeWebtoonReader(
                             isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                             isAnimatedImagesStatic = isAnimatedImagesStatic,
                             isLowEndDevice = isLowEndDevice,
+                            knownImageSize = imageSizes[currentPage.readerKey],
                             isPageVisible = position in visiblePageRange,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -941,6 +957,7 @@ private fun ComposeWebtoonPage(
     isReaderOptimizationEnabled: Boolean,
     isAnimatedImagesStatic: Boolean = false,
     isLowEndDevice: Boolean = false,
+    knownImageSize: WebtoonImageSize? = null,
     decodeWidthPx: Int,
     decodeHeightPx: Int,
     bitmapConfig: Bitmap.Config,
@@ -973,7 +990,16 @@ private fun ComposeWebtoonPage(
         renderError = null
     }
     val itemHeight = with(LocalDensity.current) { measurement.itemHeightPx.toDp() }
-    val canUseSubsampling = !forceCoil
+    // Lite v3: on LOW/MID devices a strip that fits the decoded budget skips
+    // Telephoto tiling and renders as one bitmap — tiling costs ~452 ms CPU P99
+    // per frame against ~7 ms for the same strip as one bitmap. The size is
+    // unknown on the first composition, so the page stays on the safe Telephoto
+    // path until it resolves and only then switches to the single bitmap.
+    val fitsSingleBitmapBudget = isLowEndDevice && knownImageSize != null &&
+        knownImageSize.height <= SINGLE_BITMAP_MAX_HEIGHT_PX &&
+        knownImageSize.width.toLong() * knownImageSize.height * SINGLE_BITMAP_BYTES_PER_PIXEL <=
+            SINGLE_BITMAP_MAX_DECODED_BYTES
+    val canUseSubsampling = !forceCoil && !fitsSingleBitmapBudget
     // An animated page counts as animated only while the still-images policy is
     // off; with the policy on it is rendered as a still first frame.
     val isAnimatedPage = (state as? ComposeReaderImageState.OriginalReady)?.isAnimated == true &&
@@ -1052,6 +1078,7 @@ private fun ComposeWebtoonPage(
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isAnimatedImagesStatic = isAnimatedImagesStatic,
                 isLowEndDevice = isLowEndDevice,
+                isSingleBitmap = fitsSingleBitmapBudget,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Enhancing -> if (canUseSubsampling) {
@@ -1097,6 +1124,7 @@ private fun ComposeWebtoonPage(
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isLowEndDevice = isLowEndDevice,
+                isSingleBitmap = fitsSingleBitmapBudget,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.EnhancedReady -> if (canUseSubsampling) {
@@ -1136,6 +1164,7 @@ private fun ComposeWebtoonPage(
                 isPageVisible = isPageVisible,
                 isReaderOptimizationEnabled = isReaderOptimizationEnabled,
                 isLowEndDevice = isLowEndDevice,
+                isSingleBitmap = fitsSingleBitmapBudget,
                 onImageError = { renderError = it },
             )
             is ComposeReaderImageState.Failed -> ReaderPageError(
@@ -1164,6 +1193,7 @@ private fun WebtoonImage(
     isReaderOptimizationEnabled: Boolean,
     isAnimatedImagesStatic: Boolean = false,
     isLowEndDevice: Boolean = false,
+    isSingleBitmap: Boolean = false,
     onImageError: (Throwable) -> Unit,
 ) {
     if (isAnimated) {
@@ -1206,11 +1236,18 @@ private fun WebtoonImage(
             decodeHeightPx,
             isReaderOptimizationEnabled,
             isLowEndDevice,
+            isSingleBitmap,
         ) {
             ImageRequest.Builder(context)
                 .data(uri)
                 .apply {
-                    if (useSampledDecode || useCappedDecode) {
+                    if (isSingleBitmap) {
+                        // Width-only: keep the full height so a tall strip is
+                        // decoded at viewport width instead of being squashed
+                        // to viewport height (which would blur it badly).
+                        size(Size(Dimension.Pixels(decodeWidthPx), Dimension.Original))
+                        .precision(Precision.INEXACT)
+                    } else if (useSampledDecode || useCappedDecode) {
                         // Keep the full aspect ratio while allowing Coil's decoder to sample large strips.
                         size(Size(decodeWidthPx, decodeHeightPx))
                         .precision(Precision.INEXACT)
