@@ -728,7 +728,9 @@ class PageLoader @Inject constructor(
         private const val LOAD_PRIORITY_VISIBLE = 1
         private const val LOAD_PRIORITY_RETRY = 2
         private const val PREFETCH_LIMIT_DEFAULT = 6
-        private const val PREFETCH_MIN_RAM_MB = 80L
+        // Stop prefetching while <= 256 MB RAM remains; 80 MB left too little
+        // headroom on 4 GB devices and the reader kept decoding into an OOM kill.
+        private const val PREFETCH_MIN_RAM_MB = 256L
         private const val PAGE_READ_TIMEOUT_SEC = 20L
         // v5: port of the Lite v3 low-end RAM guard — a single decode is
         // modelled as the visible page plus the pages decoded alongside it,
