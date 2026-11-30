@@ -94,7 +94,10 @@ internal fun buildDiscordButtons(
     val trimmedUrl = url.trim()
     val isHttp = trimmedUrl.startsWith("http://", ignoreCase = true) ||
         trimmedUrl.startsWith("https://", ignoreCase = true)
-    if (label.isNotBlank() && label.utf8Size() <= BUTTON_TEXT_LIMIT && isHttp) {
+    val isValidUrl = isHttp && runCatching {
+        java.net.URI(trimmedUrl).host?.isNotBlank() == true
+    }.getOrDefault(false)
+    if (label.isNotBlank() && label.utf8Size() <= BUTTON_TEXT_LIMIT && isValidUrl) {
         mapOf("name" to label, "url" to trimmedUrl)
     } else {
         null
@@ -182,7 +185,8 @@ class DiscordRpc @Inject constructor(
             ),
         )
         if (buttons.isNotEmpty()) {
-            presence.setButtons(*buttons.toTypedArray())
+            runCatching { presence.setButtons(*buttons.toTypedArray()) }
+                .onFailure { it.printStackTraceDebug() }
         }
         updateRpcAsync(presence, idle = false, isNsfw = manga.isNsfw())
     }
@@ -226,7 +230,8 @@ class DiscordRpc @Inject constructor(
             ),
         )
         if (buttons.isNotEmpty()) {
-            presence.setButtons(*buttons.toTypedArray())
+            runCatching { presence.setButtons(*buttons.toTypedArray()) }
+                .onFailure { it.printStackTraceDebug() }
         }
         updateRpcAsync(presence, idle = false, isNsfw = content.isNsfw())
     }
@@ -285,7 +290,8 @@ class DiscordRpc @Inject constructor(
                 ),
             )
             if (buttons.isNotEmpty()) {
-                presence.setButtons(*buttons.toTypedArray())
+                runCatching { presence.setButtons(*buttons.toTypedArray()) }
+                    .onFailure { it.printStackTraceDebug() }
             }
         }
         updateRpcAsync(presence, idle = !state.isPlaying, isNsfw = isNsfw)

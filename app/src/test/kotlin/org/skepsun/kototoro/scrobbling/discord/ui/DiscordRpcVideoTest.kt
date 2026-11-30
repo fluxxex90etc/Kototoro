@@ -86,6 +86,8 @@ class DiscordRpcVideoTest {
             listOf(
                 "Watch on Kototoro" to "https://kototoro.app/manga/1",
                 "Local" to "file:///storage/emulated/0/video.mp4",
+                "No host" to "https://",
+                "Spaced" to "https://exa mple.com",
                 "A".repeat(33) to "https://example.com/too-long",
                 "Watch on Source" to "http://example.com/anime/1",
             ),
