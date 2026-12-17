@@ -206,4 +206,62 @@ class DesktopSourceSwitchTest {
         assertEquals(true, sourceDeletePlan(setOf("gamma"), entries).isEmpty)
         assertEquals(true, sourceDeletePlan(emptySet(), entries).isEmpty)
     }
+
+    @Test
+    fun `facets narrow by source type, content type and language, and combine with and`() {
+        val aniyomi = SourceListing(SourceRef("ani", "ja", "VIDEO"), "ANI", SourceEcosystem.ANIYOMI, true)
+        val sources = listOf(alpha, hentai, aniyomi)
+        val none = DesktopSourceFacets()
+        assertSame(sources, filterSourceSwitchEntries(sources, "", DesktopSourceEnabledFilter.ALL, emptySet(), none))
+        assertEquals(listOf(aniyomi), filterSourceSwitchEntries(sources, "", DesktopSourceEnabledFilter.ALL, emptySet(),
+            DesktopSourceFacets(ecosystems = setOf(SourceEcosystem.ANIYOMI))))
+        assertEquals(listOf(alpha, hentai), filterSourceSwitchEntries(sources, "", DesktopSourceEnabledFilter.ALL, emptySet(),
+            DesktopSourceFacets(locales = setOf("zh"))))
+        assertEquals(listOf(hentai), filterSourceSwitchEntries(sources, "", DesktopSourceEnabledFilter.ALL, emptySet(),
+            DesktopSourceFacets(ecosystems = setOf(SourceEcosystem.MIHON), contentTypes = setOf("HENTAI_MANGA", "VIDEO"))))
+        assertEquals(emptyList<SourceListing>(), filterSourceSwitchEntries(sources, "", DesktopSourceEnabledFilter.ALL,
+            emptySet(), DesktopSourceFacets(ecosystems = setOf(SourceEcosystem.ANIYOMI), locales = setOf("zh"))))
+    }
+
+    @Test
+    fun `a facet value whose last source is gone is dropped instead of hiding everything`() {
+        val options = sourceFacetOptions(listOf(alpha))
+        val stale = DesktopSourceFacets(ecosystems = setOf(SourceEcosystem.ANIYOMI), locales = setOf("zh"))
+        assertEquals(DesktopSourceFacets(locales = setOf("zh")), stale.retainedIn(options))
+    }
+
+    private fun packageSources(vararg names: String): Map<String, DesktopSourcePackage> =
+        names.associateWith { DesktopSourcePackage("pkg", "Package") }
+
+    @Test
+    fun `an open package header is followed by every member row`() {
+        val delta = listing("delta")
+        val entries = listOf(alpha, beta, delta, gamma)
+        val rows = buildSourceListRows(entries, packageSources("alpha", "beta", "delta"), emptySet())
+
+        assertEquals(5, rows.size)
+        val header = rows.first() as DesktopSourceListRow.PackageHeader
+        assertEquals("pkg", header.packageInfo.id)
+        assertEquals(3, header.sourceCount)
+        assertEquals(listOf(alpha, beta, delta), header.members)
+        assertEquals(DesktopSourceListRow.SourceRow(alpha, "pkg"), rows[1])
+        assertEquals(DesktopSourceListRow.SourceRow(gamma), rows.last())
+    }
+
+    @Test
+    fun `a folded package header keeps its members out of the list`() {
+        val entries = listOf(alpha, beta, gamma)
+        val rows = buildSourceListRows(entries, packageSources("alpha", "beta"), setOf("pkg"))
+
+        assertEquals(2, rows.size)
+        assertEquals(2, (rows.first() as DesktopSourceListRow.PackageHeader).sourceCount)
+        assertEquals(DesktopSourceListRow.SourceRow(gamma), rows.last())
+    }
+
+    @Test
+    fun `packages with a single visible source stay flat rows`() {
+        val rows = buildSourceListRows(listOf(alpha, gamma), packageSources("alpha"), emptySet())
+
+        assertEquals(listOf(DesktopSourceListRow.SourceRow(alpha), DesktopSourceListRow.SourceRow(gamma)), rows)
+    }
 }

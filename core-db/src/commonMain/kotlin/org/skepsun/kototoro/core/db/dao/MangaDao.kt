@@ -64,6 +64,18 @@ abstract class MangaDao {
     @Query("SELECT * FROM manga WHERE source = :source AND public_url = :publicUrl LIMIT 1")
     abstract suspend fun findBySourceAndPublicUrl(source: String, publicUrl: String): MangaWithTags?
 
+    @Query("SELECT manga_id AS id, source, public_url AS publicUrl, url FROM manga WHERE url IN (:urls)")
+    protected abstract suspend fun findLanInternalUrlsImpl(urls: Collection<String>): List<LanIdentityRow>
+
+    suspend fun findLanInternalUrls(urls: Collection<String>): List<LanIdentityRow> =
+        urls.flatMapSqliteQueryChunks(::findLanInternalUrlsImpl)
+
+    data class LanIdentityRow(val id: Long, val source: String, val publicUrl: String, val url: String)
+
+    // No public_url index: scan once per bounded group of URLs, rather than once per record.
+    @Query("SELECT manga_id AS id, source, public_url AS publicUrl, url FROM manga WHERE public_url IN (:urls)")
+    abstract suspend fun findLanIdentities(urls: List<String>): List<LanIdentityRow>
+
     /**
      * Primary-key probe for local novel folders without `index.json`: prefers an existing legacy
      * path-hashed row over a modern URI-hashed row in a single `INTEGER PRIMARY KEY` lookup.
@@ -279,6 +291,7 @@ abstract class MangaDao {
 			AND NOT EXISTS(SELECT * FROM suggestions WHERE suggestions.manga_id == manga.manga_id)
 			AND NOT EXISTS(SELECT * FROM scrobblings WHERE scrobblings.manga_id == manga.manga_id)
 			AND NOT EXISTS(SELECT * FROM local_index WHERE local_index.manga_id == manga.manga_id)
+			AND NOT EXISTS(SELECT 1 FROM tracking_site_links WHERE tracking_site_links.manga_id == manga.manga_id AND is_manual = 1)
 			AND manga.manga_id NOT IN (:idsToKeep)
         """,
     )
@@ -297,6 +310,7 @@ abstract class MangaDao {
 			AND NOT EXISTS(SELECT * FROM local_index WHERE local_index.manga_id == manga.manga_id)
 			AND NOT EXISTS(SELECT * FROM tracks WHERE tracks.manga_id == manga.manga_id)
 			AND NOT EXISTS(SELECT * FROM track_logs WHERE track_logs.manga_id == manga.manga_id)
+			AND NOT EXISTS(SELECT 1 FROM tracking_site_links WHERE tracking_site_links.manga_id == manga.manga_id AND is_manual = 1)
         """,
     )
     abstract suspend fun cleanupSyncResidue(): Int

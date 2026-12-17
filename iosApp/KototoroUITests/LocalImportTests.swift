@@ -15,18 +15,17 @@ final class LocalImportTests: XCTestCase {
         app.terminate()
         app.launch()
         app.mainTab("作品库").tap()
-        let space = app.buttons["continueReading.space"]
+        let space = app.buttons["space.menu"]
         XCTAssertTrue(space.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(space.label.contains("漫画"))
         let reading = app.buttons["continueReading"]
         XCTAssertTrue(reading.exists)
-        attach("底部空间与续读栏")
+        attach("顶栏空间与底部续读栏")
         space.tap()
         XCTAssertTrue(app.buttons["space.select.NOVEL"].waitForExistence(timeout: 5))
         app.buttons["space.select.NOVEL"].tap()
         XCTAssertTrue(app.buttons["space.close"].waitForNonExistence(timeout: 5))
         XCTAssertTrue(space.label.contains("小说"))
-        XCTAssertTrue(app.buttons["space.menu"].label.contains("小说"))
         // The shared sheet must finish dismissing before it opens a reader and hides the accessory.
         space.tap()
         let resume = app.buttons["space.resume.MANGA"]
@@ -53,7 +52,7 @@ final class LocalImportTests: XCTestCase {
         app.terminate()
         app.launch()
         app.mainTab("记录").tap()
-        let space = app.buttons["continueReading.space"]
+        let space = app.buttons["space.menu"]
         XCTAssertTrue(space.waitForExistence(timeout: 10), app.debugDescription)
         // Use the full timeline so a previously selected space cannot leave too little content to scroll.
         space.tap()
@@ -63,14 +62,13 @@ final class LocalImportTests: XCTestCase {
         for _ in 0..<3 {
             app.scrollViews.firstMatch.swipeUp()
             XCTAssertFalse(collapsed.exists, "Scrolling must keep the high-frequency navigation available")
-            for title in ["作品库", "浏览", "记录", "设置"] {
+            for title in ["浏览", "作品库", "记录", "设置"] {
                 XCTAssertTrue(app.tabBars.buttons[title].isHittable, app.debugDescription)
             }
         }
         XCTAssertTrue(space.isHittable)
         let resume = app.buttons["continueReading"]
         XCTAssertTrue(resume.isHittable)
-        XCTAssertLessThan(space.frame.maxX, resume.frame.midX)
         attach("滚动后常驻的主导航与续读入口")
         space.tap()
         XCTAssertTrue(app.buttons["space.select.VIDEO"].waitForExistence(timeout: 5))
@@ -88,7 +86,7 @@ final class LocalImportTests: XCTestCase {
         novel.tap()
         XCTAssertTrue(app.buttons["space.close"].waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.buttons["space.menu"].label.contains("小说"))
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         app.buttons["space.menu"].tap()
         XCTAssertTrue(app.buttons["space.select.NOVEL"].isSelected)
         app.buttons["space.select.ALL"].tap()
@@ -124,7 +122,7 @@ final class LocalImportTests: XCTestCase {
         app.buttons["space.select.NOVEL"].tap()
         XCTAssertTrue(app.buttons["space.close"].waitForNonExistence(timeout: 5))
         XCTAssertTrue(menu.label.contains("小说"))
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         app.buttons["space.menu"].tap()
         XCTAssertTrue(app.buttons["space.select.NOVEL"].isSelected)
         app.buttons["space.select.ALL"].tap()
@@ -236,7 +234,8 @@ final class LocalImportTests: XCTestCase {
             .firstMatch
         XCTAssertTrue(episodes.waitForExistence(timeout: 20),
                       "Video details keep the episode progress row above the summary")
-        XCTAssertTrue(app.staticTexts["佚名"].exists, "Video details keep the unknown-author placeholder")
+        // The video hero's metadata line drops the author when the source has none, instead of a "佚名" placeholder.
+        XCTAssertFalse(app.staticTexts["佚名"].exists, "Video details omit an unknown author")
         XCTAssertTrue(app.staticTexts["状态未知"].exists, "Video details keep the unknown-state placeholder")
         attach("视频资料卡")
         let read = app.detailsReadButton()
@@ -1732,6 +1731,7 @@ final class LocalImportTests: XCTestCase {
         let restore = app.buttons["tracking.useSource"]
         if restore.waitForExistence(timeout: 2) {
             restore.tap()
+            app.buttons["完成"].tap()
             XCTAssertTrue(app.navigationBars["追踪与资料"].waitForNonExistence(timeout: 30))
             XCTAssertTrue(app.buttons["details.metadata"].waitForExistence(timeout: 10))
             app.buttons["details.metadata"].tap()
@@ -1747,6 +1747,8 @@ final class LocalImportTests: XCTestCase {
         let use = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "tracking.use.")).firstMatch
         XCTAssertTrue(use.waitForExistence(timeout: 60), app.debugDescription)
         use.tap()
+        XCTAssertTrue(app.staticTexts["tracking.notice"].waitForExistence(timeout: 60), app.debugDescription)
+        app.buttons["完成"].tap()
         XCTAssertTrue(app.navigationBars["追踪与资料"].waitForNonExistence(timeout: 60), app.debugDescription)
         let metadata = app.buttons["details.metadata"]
         XCTAssertTrue(metadata.waitForExistence(timeout: 60), app.debugDescription)
@@ -1764,6 +1766,7 @@ final class LocalImportTests: XCTestCase {
         XCTAssertTrue(restore.waitForExistence(timeout: 10))
         XCTAssertEqual(app.textFields["tracking.query"].value as? String, restoredTitle)
         restore.tap()
+        app.buttons["完成"].tap()
         XCTAssertTrue(app.navigationBars["追踪与资料"].waitForNonExistence(timeout: 30), app.debugDescription)
         XCTAssertTrue(metadata.waitForExistence(timeout: 10))
         XCTAssertTrue(metadata.label.contains("追踪与资料"))
@@ -2343,7 +2346,7 @@ final class LocalImportTests: XCTestCase {
     /// A folder of videos imports as one work with an episode per file.
     @MainActor
     func testVideoFolderImportsAsEpisodes() throws {
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let space = app.buttons["space.menu"]
         if space.waitForExistence(timeout: 3) {
             space.tap()
@@ -2390,25 +2393,117 @@ final class LocalImportTests: XCTestCase {
         attach("PDF 导入")
     }
 
-    /// The library filter sheet counts chosen groups on its button and clears them.
+    /// The library filter sheet counts chosen groups on its button; the active conditions show as removable chips with
+    /// the result count, an emptying filter says so and recovers through its own action, and the search clears apart.
     @MainActor
     func testLibraryFilterCountsAndClears() throws {
+        // A work in the library from the staged Mihon backup (no source is needed, so it never has new chapters and
+        // "有新章节" always empties the list). The backup page is reached without the browse catalog.
+        app.mainTab("作品库").tap()
+        let seeded = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "favourite.", "iOS 导入测试作品")).firstMatch
+        if !seeded.waitForExistence(timeout: 5) {
+            app.mainTab("设置").tap()
+            let entry = app.buttons["settings.backup"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 30), app.debugDescription)
+            entry.tap()
+            let open = app.buttons["backup.import"]
+            XCTAssertTrue(open.waitForExistence(timeout: 30), app.debugDescription)
+            wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: open)],
+                 timeout: 30)
+            open.tap()
+            let file = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'fixture_mihon'"))
+                .firstMatch
+            // The picker may open on an empty 最近项目; the staged files are under 浏览 → 我的 iPhone.
+            if !file.waitForExistence(timeout: 5) {
+                // The picker's own 浏览 is its rightmost tab; the app's 浏览 tab sits at the left under the sheet.
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.71, dy: 0.94)).tap()
+                for title in ["我的iPhone", "我的 iPhone", "On My iPhone"] {
+                    let location = app.cells.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+                    if location.waitForExistence(timeout: 3) && location.isHittable { location.tap(); break }
+                }
+            }
+            XCTAssertTrue(file.waitForExistence(timeout: 30), "Stage the fixtures first: \(app.debugDescription)")
+            file.tap()
+            let importButton = app.buttons["backup.importExternal"]
+            XCTAssertTrue(importButton.waitForExistence(timeout: 30), app.debugDescription)
+            importButton.tap()
+            XCTAssertTrue(app.staticTexts["backup.message"].waitForExistence(timeout: 30), app.debugDescription)
+        }
+
         app.mainTab("作品库").tap()
         let filter = app.buttons["library.filter"]
         XCTAssertTrue(filter.waitForExistence(timeout: 15), app.debugDescription)
+        // The work is a comic; the whole library is shown so an earlier test's space cannot hide it.
+        let space = app.buttons["space.menu"]
+        if space.exists && !space.label.contains("全部媒体") {
+            space.tap()
+            app.buttons["space.select.ALL"].tap()
+            XCTAssertTrue(app.buttons["space.close"].waitForNonExistence(timeout: 5))
+        }
+        XCTAssertTrue(space.label.contains("全部媒体"), space.label)
+        app.buttons["category.all"].tap()
+        XCTAssertTrue(seeded.waitForExistence(timeout: 15), app.debugDescription)
+        let resultCount = app.staticTexts["library.resultCount"]
+        // The default page has no extra row; the count and chips come only with a filter or a search.
+        XCTAssertFalse(resultCount.exists, app.debugDescription)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "favourite.")).firstMatch
+            .waitForExistence(timeout: 10), app.debugDescription)
+        attach("作品库默认")
+
         filter.tap()
         let reading = app.segmentedControls["library.filter.reading"]
         XCTAssertTrue(reading.waitForExistence(timeout: 10), app.debugDescription)
         reading.buttons["读完"].tap()
         app.buttons["library.filter.macro.SFW"].tap()
+        app.buttons["library.filter.macro.NEW_CHAPTERS"].tap()
         attach("作品库筛选")
         app.buttons["完成"].tap()
-        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        let emptyFilter = app.descendants(matching: .any)["library.empty.filter"]
+        XCTAssertTrue(emptyFilter.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["当前筛选没有匹配作品"].exists, app.debugDescription)
+        XCTAssertEqual(resultCount.label, "0 部结果")
+        XCTAssertTrue(filter.label.contains("3"), filter.label)
+        attach("作品库筛选无结果")
+
+        // Removing one chip keeps the other conditions, bound to the same selection as the sheet.
+        let newChapters = app.buttons["library.filter.chip.macro.NEW_CHAPTERS"]
+        XCTAssertTrue(newChapters.exists, app.debugDescription)
+        newChapters.tap()
+        XCTAssertTrue(newChapters.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["library.filter.chip.reading"].exists, app.debugDescription)
+        XCTAssertTrue(app.buttons["library.filter.chip.macro.SFW"].exists, app.debugDescription)
         XCTAssertTrue(filter.label.contains("2"), filter.label)
+
+        // Filter and search together: the empty state offers clearing each one on its own.
         filter.tap()
-        app.buttons["library.filter.clear"].tap()
+        XCTAssertTrue(app.buttons["library.filter.macro.NEW_CHAPTERS"].waitForExistence(timeout: 10))
+        app.buttons["library.filter.macro.NEW_CHAPTERS"].tap()
         app.buttons["完成"].tap()
-        XCTAssertFalse(filter.label.contains("2"), filter.label)
+        XCTAssertTrue(emptyFilter.waitForExistence(timeout: 5), app.debugDescription)
+        let field = app.pageSearchField()
+        XCTAssertTrue(field.waitForExistence(timeout: 10), app.debugDescription)
+        field.tap()
+        field.typeText("iOS 导入测试\n")
+        XCTAssertTrue(app.buttons["library.filter.chip.search"].waitForExistence(timeout: 5), app.debugDescription)
+        let clearSearch = app.buttons["library.empty.clearSearch"]
+        XCTAssertTrue(clearSearch.waitForExistence(timeout: 5), app.debugDescription)
+        attach("作品库筛选与搜索无结果")
+        app.buttons["library.empty.clearFilter"].tap()
+        XCTAssertTrue(emptyFilter.waitForNonExistence(timeout: 5), app.debugDescription)
+        // The search keeps the toolbar hidden; the chips say the filter is gone.
+        XCTAssertFalse(app.buttons["library.filter.chip.reading"].exists, app.debugDescription)
+        XCTAssertFalse(app.buttons["library.filter.chip.macro.SFW"].exists, app.debugDescription)
+        // The search stays and still narrows the works; its count matches the visible cards.
+        let card = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                    "favourite.", "iOS 导入测试作品")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 5), app.debugDescription)
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "favourite.")).count
+        XCTAssertEqual(resultCount.label, "\(cards) 部结果")
+        attach("作品库清除筛选后保留搜索")
+        app.buttons["library.filter.chip.search"].tap()
+        XCTAssertTrue(resultCount.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(app.buttons["library.filter.chip.search"].exists)
     }
 
     /// A custom Space made in the switcher appears as a card, becomes the app-wide space, and deleting it returns
@@ -2418,7 +2513,7 @@ final class LocalImportTests: XCTestCase {
         app.terminate()
         app.launchArguments += ["-space.enabled", "YES"]
         app.launch()
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let menu = app.buttons["space.menu"]
         XCTAssertTrue(menu.waitForExistence(timeout: 15), app.debugDescription)
         menu.tap()
@@ -2464,15 +2559,20 @@ final class LocalImportTests: XCTestCase {
     func testTimeLeftShowsForComicsOnly() throws {
         importFile(source: "LOCAL", file: "fixture_reader_chapters", reuse: true)
         XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 30), app.debugDescription)
-        let left = app.staticTexts["details.timeLeft"]
-        XCTAssertTrue(left.waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(left.label.hasPrefix("剩余约"), left.label)
+        // The estimate sits under the chapter count, inside the button that opens the list, so it is read from the
+        // button's combined label.
+        let chapters = app.buttons["details.meta.chapters"]
+        XCTAssertTrue(chapters.waitForExistence(timeout: 15), app.debugDescription)
+        let shown = NSPredicate(format: "label CONTAINS %@", "剩余约")
+        expectation(for: shown, evaluatedWith: chapters)
+        waitForExpectations(timeout: 15)
         attach("剩余时间")
         app.terminate()
         app.launch()
         importFile(source: "LOCAL_NOVEL", file: "fixture_novel_controls", reuse: true)
         XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 30), app.debugDescription)
-        XCTAssertFalse(left.waitForExistence(timeout: 5), "Novels get no page-based estimate")
+        XCTAssertTrue(chapters.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(chapters.label.contains("剩余约"), "Novels get no page-based estimate: \(chapters.label)")
     }
 
     /// "划线当前段" highlights the paragraph being read, it shows in the work's notes, and removing it works.
@@ -2609,6 +2709,32 @@ final class LocalImportTests: XCTestCase {
         let page = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "第30段")).firstMatch
         XCTAssertTrue(page.waitForExistence(timeout: 10), app.debugDescription)
         attach("本章搜索跳转")
+    }
+
+    @MainActor
+    func testNovelAmbienceOpensInsideMoreAndSurvivesClosingThePanel() throws {
+        openNovelControls(mode: "SCROLL")
+        let more = app.buttons["novel.more"]
+        more.tap()
+        let entry = app.buttons["novel.ambience.open"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10), app.debugDescription)
+        entry.tap()
+        let rain = app.buttons["novel.ambience.scene.rain"]
+        XCTAssertTrue(rain.waitForExistence(timeout: 5))
+        rain.tap()
+        let stop = app.buttons["novel.ambience.stop"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 5), app.debugDescription)
+        attach("小说阅读氛围")
+        app.buttons["novel.ambience.back"].tap()
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        app.buttons["novel.panel.close"].tap()
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        more.tap()
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        stop.tap()
+        XCTAssertTrue(app.buttons["novel.ambience.resume"].waitForExistence(timeout: 5))
     }
 
     /// Reading aloud shows its bar, the reader follows the spoken line, and stopping removes the bar.
@@ -2797,6 +2923,45 @@ final class LocalImportTests: XCTestCase {
         app.buttons["novel.panel.close"].tap()
         let translated = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "[ja→en] ")).firstMatch
         XCTAssertTrue(translated.waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    /// The AI interface page holds the provider, key and model of the chat API, and the style page keeps the
+    /// reader's own prompt templates next to the presets.
+    @MainActor
+    func testAITranslationSettingsAndPromptStyles() throws {
+        app.launchArguments += ["-translation.ai.provider", "DEEPSEEK"]
+        app.terminate()
+        app.launch()
+        app.openSettings("settings.translation", "settings.translation.ai")
+        XCTAssertTrue(app.switches["settings.translation.ai.enabled"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["settings.translation.ai.provider"].exists, app.debugDescription)
+        XCTAssertTrue(app.buttons["settings.translation.ai.provider"].label.contains("DeepSeek"), app.debugDescription)
+        let key = app.secureTextFields["settings.translation.ai.key"]
+        XCTAssertTrue(key.exists, app.debugDescription)
+        key.tap()
+        key.typeText("sk-test")
+        let model = app.textFields["settings.translation.ai.model"]
+        XCTAssertEqual(model.value as? String, "deepseek-chat")
+        attach("AI 接口")
+
+        app.buttons["settings.translation.ai.style"].tap()
+        XCTAssertTrue(app.buttons["settings.translation.ai.style.natural"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["settings.translation.ai.newStyle"].tap()
+        let name = app.textFields["settings.translation.ai.style.name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 10), app.debugDescription)
+        for _ in 0..<3 where !app.keyboards.firstMatch.exists {
+            name.tap()
+            _ = app.keyboards.firstMatch.waitForExistence(timeout: 3)
+        }
+        name.typeText("口语化模板")
+        let prompt = app.textViews["settings.translation.ai.style.prompt"]
+        prompt.tap()
+        _ = app.keyboards.firstMatch.waitForExistence(timeout: 3)
+        prompt.typeText("Use casual spoken language.")
+        app.buttons["保存"].tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "口语化模板")).firstMatch
+            .waitForExistence(timeout: 10), app.debugDescription)
+        attach("提示词风格")
     }
 
     @MainActor
@@ -3097,7 +3262,7 @@ final class LocalImportTests: XCTestCase {
 
     private func importFile(source name: String, file: String, reuse: Bool = false, expectImport: Bool = true) {
         // The tab bar may be collapsed after scrolling; `mainTab` expands it first.
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let kind = name == "LOCAL_NOVEL" ? "NOVEL" : name == "LOCAL_VIDEO" ? "VIDEO" : "MANGA"
         if app.navigationBars.buttons["关闭"].exists { app.navigationBars.buttons["关闭"].tap() }
         let space = app.buttons["space.menu"]

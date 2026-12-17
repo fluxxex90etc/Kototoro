@@ -8,6 +8,7 @@ import io.mockk.every
 import io.mockk.mockk
 import org.junit.jupiter.api.Test
 import org.skepsun.kototoro.R
+import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.settings.SettingsDestination
 
 class SettingsSearchHelperTest {
@@ -60,7 +61,7 @@ class SettingsSearchHelperTest {
             .forEach { key ->
                 settings.getValue(key).destination shouldBe SettingsDestination.AppearanceInterfaceSettings
             }
-		settings.getValue("badges_top_left").destination shouldBe SettingsDestination.AppearanceBadgesSettings
+		settings.getValue(AppSettings.KEY_CARD_BADGES).destination shouldBe SettingsDestination.AppearanceBadgesSettings
 		settings.getValue("show_language_preset_filter").destination shouldBe
 			SettingsDestination.AppearanceSearchFiltersSettings
 	}
@@ -182,6 +183,22 @@ class SettingsSearchHelperTest {
 
 		hits.shouldNotBeEmpty()
 		hits.forEach { it.destination shouldBe SettingsDestination.TrackerSettings }
+	}
+
+	@Test
+	fun `local content directories are found when searching local source aliases`() {
+		val index = SettingsSearchHelper(context).inflatePreferences()
+
+		listOf(
+			"local source",
+			"string-${R.string.local_source_alias}",
+			"string-${R.string.local_manga_directories}",
+			"string-${R.string.local_storage}",
+		).forEach { query ->
+			val hits = index.searchSettings(query)
+			hits.map { it.key } shouldContainExactly listOf("local_content_directories")
+			hits.single().destination shouldBe SettingsDestination.DownloadsSettings
+		}
 	}
 
 	@Test

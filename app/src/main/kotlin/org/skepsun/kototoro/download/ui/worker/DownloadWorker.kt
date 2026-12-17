@@ -70,6 +70,7 @@ import org.skepsun.kototoro.core.parser.ContentRepository
 import org.skepsun.kototoro.core.parser.requireAvailableRepository
 import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.prefs.DownloadFormat
+import org.skepsun.kototoro.reader.translate.domain.isRemoteTranslationAllowed
 import org.skepsun.kototoro.core.util.MimeTypes
 import org.skepsun.kototoro.core.util.Throttler
 import org.skepsun.kototoro.core.util.ext.MimeType
@@ -117,6 +118,7 @@ import org.skepsun.kototoro.local.domain.model.LocalContent
 import org.skepsun.kototoro.video.data.VideoDownloadIndex
 import org.skepsun.kototoro.video.data.TorrentResolvedStream
 import org.skepsun.kototoro.video.data.TorrentStreamService
+import org.skepsun.kototoro.video.domain.resolveDownloadVideoCandidate
 import org.skepsun.kototoro.video.domain.resolveVideoCandidates
 import org.skepsun.kototoro.video.player.PlaybackMediaKind
 import org.skepsun.kototoro.video.player.estimateHlsBytes
@@ -365,14 +367,12 @@ class DownloadWorker @AssistedInject constructor(
             }
             queuePreferences.remove(id)
             Result.success(currentState.toWorkData())
-        } catch (_: CancellationException) {
+        } catch (e: CancellationException) {
             withContext(NonCancellable) {
                 val notification = notificationFactory.create(currentState.copy(isStopped = true))
                 notificationManager.notify(id.hashCode(), notification)
             }
-            Result.failure(
-                currentState.copy(eta = -1L, isStuck = false).toWorkData(),
-            )
+            throw e
         } catch (e: Exception) {
             Log.e(
                 "DownloadWorker",
@@ -491,28 +491,36 @@ class DownloadWorker @AssistedInject constructor(
                     Log.d("DownloadWorker", "downloadContentImpl novel outputDir=${rootCandidates.firstOrNull()?.displayPath}")
                 }
 
-                output = createOutputWithFallback(
-                    candidates = rootCandidates,
-                    manga = executionDetails,
-                    format = downloadFormat,
-                    cacheDir = applicationContext.cacheDir,
-                )
-                val coverUrl = executionDetails.largeCoverUrl.ifNullOrEmpty { executionDetails.coverUrl }
-                if (!coverUrl.isNullOrEmpty()) {
-                    downloadFile(repo, coverUrl, destination, isCover = true).let { file ->
-                        output.addCover(file, getMediaType(coverUrl, file))
-                        file.deleteAwait()
+                suspend fun openOutput(): LocalContentOutput {
+                    output?.let { return it }
+                    val target = createOutputWithFallback(
+                        candidates = rootCandidates,
+                        manga = executionDetails,
+                        format = downloadFormat,
+                        cacheDir = applicationContext.cacheDir,
+                    )
+                    output = target
+                    val coverUrl = executionDetails.largeCoverUrl.ifNullOrEmpty { executionDetails.coverUrl }
+                    if (!coverUrl.isNullOrEmpty()) {
+                        downloadFile(repo, coverUrl, destination, isCover = true).let { file ->
+                            target.addCover(file, getMediaType(coverUrl, file))
+                            file.deleteAwait()
+                        }
                     }
+                    return target
                 }
                 if (isNovel && !hasEbookChapters) {
-                    val isPartial = downloadNovelChapters(executionDetails, task, repo, destination, output, chaptersToSkip)
-                    output.mergeWithExisting()
-                    output.finish()
-                    val localContent = LocalContentParser(output.rootFile, applicationContext.cacheDir).getContent(withDetails = true)
-                    // 刷新缓存，确保 UI 能识别到本地 icon
-                    localContentRepository.findSavedContent(executionDetails)
-                    android.util.Log.d("DownloadWorker", "Novel download completed, emitting localStorageChanges for ${output.rootFile}")
-                    localStorageChanges.emit(localContent)
+                    // A repository can return empty HTML. Do not create the target file/directory
+                    // (or write its cover) until a readable chapter is available.
+                    val isPartial = downloadNovelChapters(executionDetails, task, repo, destination, ::openOutput, chaptersToSkip)
+                    val localContent = output?.let { target ->
+                        target.mergeWithExisting()
+                        target.finish()
+                        LocalContentParser(target.rootFile, applicationContext.cacheDir).getContent(withDetails = true).also {
+                            localContentRepository.findSavedContent(executionDetails)
+                            localStorageChanges.emit(it)
+                        }
+                    } ?: localContentRepository.findSavedContent(executionDetails)
                     publishState(
                         currentState.copy(
                             localContent = localContent,
@@ -524,11 +532,12 @@ class DownloadWorker @AssistedInject constructor(
                     )
                     return@withLock
                 }
-                processStandardChapters(executionDetails, task, repo, destination, chaptersToSkip, output)
+                val standardOutput = openOutput()
+                processStandardChapters(executionDetails, task, repo, destination, chaptersToSkip, standardOutput)
                 publishState(currentState.copy(isIndeterminate = true, eta = -1L, isStuck = false))
-                output.mergeWithExisting()
-                output.finish()
-                val localContent = LocalContentParser(output.rootFile, applicationContext.cacheDir).getContent(withDetails = true)
+                standardOutput.mergeWithExisting()
+                standardOutput.finish()
+                val localContent = LocalContentParser(standardOutput.rootFile, applicationContext.cacheDir).getContent(withDetails = true)
                 // 刷新缓存
                 localContentRepository.findSavedContent(executionDetails)
                 localStorageChanges.emit(localContent)
@@ -604,6 +613,21 @@ class DownloadWorker @AssistedInject constructor(
                 "pair=${languagePair.first}->${languagePair.second}",
         )
         val isNovel = contentType == ContentType.NOVEL || contentType == ContentType.HENTAI_NOVEL
+        if (!settings.isRemoteTranslationAllowed(isNovel = isNovel)) {
+            Log.w(
+                "DownloadWorker",
+                "translateContentImpl skipped: remote translation endpoint not consented (mangaId=${context.displayMangaId})",
+            )
+            publishState(
+                currentState.copy(
+                    isIndeterminate = false,
+                    eta = -1L,
+                    isStuck = false,
+                    isCompleted = true,
+                ),
+            )
+            return
+        }
         val requestedIds = task.executionChapterIds?.toList().orEmpty()
         val referencesById = task.executionChapterRefs.orEmpty().associateBy { it.id }
         val queued = LinkedHashMap<Long, ContentChapter>()
@@ -733,9 +757,11 @@ class DownloadWorker @AssistedInject constructor(
             donePages = 0,
             totalPages = pageSources.size,
         )
+        val bookKey = "${context.executionManga.source.name}:${context.executionManga.id}"
         val outcome = translationProcessor.translateChapterPages(
             pages = pageSources,
             forceRefresh = forceRefresh,
+            bookKey = bookKey,
             onProgress = { phase, index, total ->
                 checkIsPaused()
                 if (phase == ReaderPageTranslationProcessor.ChapterTranslationPhase.RENDER) {
@@ -821,6 +847,20 @@ class DownloadWorker @AssistedInject constructor(
         manga: Content,
         task: DownloadTask,
     ) {
+        if (task.kind == DownloadTaskKind.PREPARE_TRANSLATION &&
+            !settings.isRemoteTranslationAllowed(isNovel = false)
+        ) {
+            Log.w("DownloadWorker", "prepareMangaContent skipped: remote translation endpoint not consented")
+            publishState(
+                currentState.copy(
+                    isIndeterminate = false,
+                    eta = -1L,
+                    isStuck = false,
+                    isCompleted = true,
+                ),
+            )
+            return
+        }
         val chapters = resolvePreparationChapters(manga, task)
         check(chapters.any { isPreparationChapterEligible(it.value) }) {
             "No downloaded chapter to prepare for ${manga.title}"
@@ -856,6 +896,7 @@ class DownloadWorker @AssistedInject constructor(
                             page = page,
                             sourceUri = translationInputUri,
                             forceEnabled = true,
+                            bookKey = "${manga.source.name}:${manga.id}",
                         )
                     }
 
@@ -870,6 +911,7 @@ class DownloadWorker @AssistedInject constructor(
                             modelId = getSuperResolutionModelId(),
                             noiseLevel = settings.readerSuperResolutionNoiseLevel,
                             cacheLimitMb = settings.readerSuperResolutionCacheLimitMb,
+                            outputQuality = settings.readerSuperResolutionOutputQuality,
                         )
                     }
 
@@ -897,6 +939,11 @@ class DownloadWorker @AssistedInject constructor(
         manga: Content,
         task: DownloadTask,
     ) {
+        if (!settings.isRemoteTranslationAllowed(isNovel = true)) {
+            Log.w("DownloadWorker", "prepareNovelTranslation skipped: remote translation endpoint not consented")
+            publishState(currentState.copy(isIndeterminate = false, eta = -1L, isStuck = false, isCompleted = true))
+            return
+        }
         val chapters = getChapters(manga, task)
         val repo = mangaRepositoryFactory.createWithDiagnostics(manga.source).requireAvailableRepository(
             tag = "DownloadWorker",
@@ -922,13 +969,16 @@ class DownloadWorker @AssistedInject constructor(
         val totalParagraphs = NovelParagraphSplitter.split(content)
             .count { it.type == NovelParagraphType.TEXT && it.originalText.isNotBlank() }
             .coerceAtLeast(1)
+        val novelSettings = NovelReaderSettings.load(applicationContext)
         novelTranslationProcessor.translateChapterFlow(
             chapterIndex = chapterIndex,
             content = content,
             sourceLang = languages.first,
             targetLang = languages.second,
-            displayMode = NovelReaderSettings.load(applicationContext).translationDisplayMode,
+            displayMode = novelSettings.translationDisplayMode,
             bookKey = "${manga.source.name}:${manga.id}",
+            style = novelSettings.translationStyle,
+            customPrompt = novelSettings.translationCustomPrompt,
         ).collect { translation ->
             checkIsPaused()
             val translatedCount = translation.translations.size.coerceAtMost(totalParagraphs)
@@ -1108,6 +1158,7 @@ class DownloadWorker @AssistedInject constructor(
             modelId = getSuperResolutionModelId(),
             noiseLevel = settings.readerSuperResolutionNoiseLevel,
             cacheLimitMb = settings.readerSuperResolutionCacheLimitMb,
+            outputQuality = settings.readerSuperResolutionOutputQuality,
         ) ?: sourceUri
     }
 
@@ -1385,14 +1436,17 @@ class DownloadWorker @AssistedInject constructor(
         task: DownloadTask,
         repo: ContentRepository,
         destination: File,
-        output: LocalContentOutput,
+        openOutput: suspend () -> LocalContentOutput,
         chaptersToSkip: MutableSet<Long>,
     ): Boolean {
         val chapters = getChapters(manga, task)
         var hasPartialFailures = false
+        var hasMissingPayload = false
+        var hasAvailableChapter = false
         for ((chapterIndex, chapter) in chapters.withIndex()) {
             checkIsPaused()
             if (chaptersToSkip.remove(chapter.value.id)) {
+                hasAvailableChapter = true
                 publishState(currentState.copy(downloadedChapters = currentState.downloadedChapters + 1))
                 continue
             }
@@ -1406,6 +1460,7 @@ class DownloadWorker @AssistedInject constructor(
                 ?: run {
                     android.util.Log.d("DownloadWorker", "downloadNovelChapters: skipping chapter without content")
                     hasPartialFailures = true
+                    hasMissingPayload = true
                     continue
                 }
 
@@ -1418,10 +1473,21 @@ class DownloadWorker @AssistedInject constructor(
             } else {
                 removeNovelImages(normalizedHtml)
             }
+            val imageUrls = if (task.includeNovelImages) {
+                NovelHtmlImageResolver.extractImageUrls(safeHtml, baseUrl)
+            } else {
+                emptyList()
+            }
+            if (!hasNovelDownloadPayload(safeHtml, imageUrls)) {
+                Log.w("DownloadWorker", "Skipping novel chapter without readable content: id=${chapter.value.id}")
+                hasPartialFailures = true
+                continue
+            }
+            val output = openOutput()
             val imageHeaderMap = LinkedHashMap<String, Map<String, String>>()
             if (task.includeNovelImages) {
                 content.images.forEach { imageHeaderMap[it.url] = it.headers }
-                NovelHtmlImageResolver.extractImageUrls(safeHtml, baseUrl).forEach { url ->
+                imageUrls.forEach { url ->
                     if (!url.startsWith("data:", ignoreCase = true) && !url.startsWith("file:", ignoreCase = true)) {
                         imageHeaderMap.putIfAbsent(url, emptyMap())
                     }
@@ -1470,7 +1536,7 @@ class DownloadWorker @AssistedInject constructor(
                 if (headers.none { it.key.equals("referer", ignoreCase = true) }) {
                     headers["Referer"] = deriveReferer(download.url, manga)
                 }
-                runCatching {
+                runCatchingCancellable {
                     val file = downloadFile(
                         repo = repo,
                         url = download.url,
@@ -1573,6 +1639,7 @@ class DownloadWorker @AssistedInject constructor(
                 }.onFailure(Throwable::printStackTraceDebug)
             }
 
+            hasAvailableChapter = true
             publishState(currentState.copy(
                 downloadedChapters = currentState.downloadedChapters + 1,
                 currentChapter = chapterIndex + 1,
@@ -1585,6 +1652,9 @@ class DownloadWorker @AssistedInject constructor(
                 // Only delay if not the last chapter
                 kotlinx.coroutines.delay(delaySeconds * 1000L)
             }
+        }
+        if (!hasAvailableChapter) {
+            throw noReadableNovelChapterError(hasMissingPayload)
         }
         return hasPartialFailures
     }
@@ -2429,26 +2499,19 @@ class DownloadWorker @AssistedInject constructor(
     ): VideoDownloadTarget? {
         val candidates = repo.resolveVideoCandidates(chapter)
         if (candidates.isNotEmpty()) {
-            var selected = selectVideoCandidate(candidates, task.preferredQuality)
-            if (selected == null) {
-                val globalPrefs = settings.preferredDownloadVideoQuality
-                    .split(',')
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                for (pref in globalPrefs) {
-                    selected = selectVideoCandidate(candidates, pref)
-                    if (selected != null) break
-                }
-            }
-            selected = selected ?: candidates.firstOrNull() ?: return null
+            val selected = resolveDownloadVideoCandidate(
+                candidates, task.preferredQuality, settings.preferredDownloadVideoQuality,
+            ) ?: return null
             return VideoDownloadTarget(
                 url = selected.url,
                 headers = selected.headers,
-                subtitles = selected.subtitleTracks.mapNotNull { subtitle ->
-                    subtitle.uri?.let { uri ->
-                        eu.kanade.tachiyomi.animesource.model.Track(uri.toString(), subtitle.label)
-                    }
-                },
+                subtitles = selected.subtitleTracks
+                    .filter { VideoDownloadSubtitleSelection.includes(task.videoSubtitleSelection, it.languageTag, it.label) }
+                    .mapNotNull { subtitle ->
+                        subtitle.uri?.let { uri ->
+                            eu.kanade.tachiyomi.animesource.model.Track(uri.toString(), subtitle.label)
+                        }
+                    },
                 audios = selected.audioTracks,
                 isTorrent = selected.isTorrent,
                 mediaKind = selected.mediaKind,
@@ -2596,30 +2659,20 @@ class DownloadWorker @AssistedInject constructor(
         android.util.Log.i("DownloadWorker", "HLS output file: ${outputFile.uri}")
         val keyCache: MutableMap<String, ByteArray> = ConcurrentHashMap()
         val stateFile = outputFile.getParentFile()?.findOrCreateFile("${outputFile.name}.state")
-        val savedState = stateFile?.takeIf { it.exists() && it.length() > 0L }?.let { file ->
-            runCatching {
-                file.openInputStream().bufferedReader().use { it.readLines() }
-            }.getOrNull()
-        }
-        val resumeIndex = savedState
-            ?.takeIf { it.firstOrNull() == mediaUrl }
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?.coerceIn(0, segments.size)
-            ?.takeIf { it == 0 || outputFile.length() > 0L }
-            ?: 0
-        if (resumeIndex == 0 && outputFile.length() > 0L) {
-            outputFile.openOutputStream(false).use { it.flush() }
-        }
-        var writtenTotal = if (resumeIndex > 0) outputFile.length().coerceAtLeast(0L) else 0L
+        val target = UniFileHlsOutputTarget(outputFile = outputFile, stateFile = stateFile)
         val priorTotalBytes = estimateHlsTotalBytes(source, mediaUrl, mediaText, headers)
-        outputFile.openOutputStream(resumeIndex > 0).sink().buffer().use { sink ->
-            val total = segments.size.coerceAtLeast(1)
-            onProgress(
-                resumeIndex,
-                total,
-                DownloadByteProgress.forSegments(writtenTotal, resumeIndex, total, priorTotalBytes),
-            )
+        val total = segments.size.coerceAtLeast(1)
+        var writtenTotal = 0L
+        writeHlsSegmentsWithResume(
+            target = target,
+            mediaUrl = mediaUrl,
+            totalSegments = segments.size,
+            priorTotalBytes = priorTotalBytes,
+            onProgress = { cur, tot, bytes ->
+                writtenTotal = bytes.downloadedBytes
+                onProgress(cur, tot, bytes)
+            },
+        ) { resumeIndex, onSegment ->
             val remaining = segments.withIndex().drop(resumeIndex)
             remaining.chunked(DownloadPolicy.HLS_SEGMENT_CONCURRENCY).forEach { batch ->
                 val downloaded = coroutineScope {
@@ -2639,16 +2692,12 @@ class DownloadWorker @AssistedInject constructor(
                 }
                 batch.zip(downloaded).forEach { (indexed, bytes) ->
                     val decrypted = bytes ?: throw IOException("HLS segment ${indexed.index} failed")
-                    sink.write(decrypted)
-                    writtenTotal += decrypted.size.toLong()
+                    onSegment(indexed.index, decrypted)
                     if (indexed.index < 3 || indexed.index == total - 1) {
                         android.util.Log.d(
                             "DownloadWorker",
                             "HLS seg[${indexed.index}/$total] decrypted=${decrypted.size} out=${outputFile.length()}",
                         )
-                    }
-                    if (indexed.index % 5 == 0) {
-                        sink.flush()
                     }
                     if (indexed.index % 25 == 0) {
                         android.util.Log.d(
@@ -2656,21 +2705,9 @@ class DownloadWorker @AssistedInject constructor(
                             "HLS progress[${indexed.index}/$total] written=$writtenTotal out=${outputFile.length()}",
                         )
                     }
-                    onProgress(
-                        indexed.index + 1,
-                        total,
-                        DownloadByteProgress.forSegments(writtenTotal, indexed.index + 1, total, priorTotalBytes),
-                    )
-                    sink.flush()
-                    stateFile?.openOutputStream(false)?.bufferedWriter()?.use { state ->
-                        state.write(mediaUrl)
-                        state.newLine()
-                        state.write((indexed.index + 1).toString())
-                    }
                 }
             }
         }
-        stateFile?.delete()
         android.util.Log.i(
             "DownloadWorker",
             "HLS complete: written=$writtenTotal out=${outputFile.length()} segments=${segments.size}",
@@ -2964,17 +3001,6 @@ class DownloadWorker @AssistedInject constructor(
         private fun guessExt(u: String, fallback: String): String {
             val ext = u.substringAfterLast('.', "").lowercase()
             return if (ext.isNotBlank() && ext.length <= 5) ext else fallback
-        }
-    }
-
-    private fun selectVideoCandidate(
-        candidates: List<org.skepsun.kototoro.video.domain.VideoCandidate>,
-        preferredQuality: String?,
-    ): org.skepsun.kototoro.video.domain.VideoCandidate? {
-        val preferred = preferredQuality?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return candidates.firstOrNull { candidate ->
-            candidate.title.contains(preferred, ignoreCase = true) ||
-                candidate.resolution?.let { "${it}p".contains(preferred, ignoreCase = true) } == true
         }
     }
 
@@ -3347,6 +3373,7 @@ class DownloadWorker @AssistedInject constructor(
                     includeNovelImages = task.includeNovelImages,
                     allowMeteredNetwork = task.allowMeteredNetwork,
                     preferredQuality = task.preferredQuality,
+                    videoSubtitleSelection = task.videoSubtitleSelection,
                     kind = task.kind,
                     isRetranslation = task.isRetranslation,
                 )

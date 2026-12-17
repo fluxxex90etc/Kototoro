@@ -4,8 +4,10 @@ import android.net.Uri
 import android.view.Surface
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
-import eu.kanade.tachiyomi.animesource.model.Track
+import androidx.media3.ui.SubtitleView
 import java.util.Locale
+import okhttp3.Interceptor
+import org.skepsun.kototoro.parsers.model.ContentExternalTrack
 import org.skepsun.kototoro.video.domain.PlaybackSubtitle
 import org.skepsun.kototoro.video.domain.SubtitleOrigin
 
@@ -63,8 +65,10 @@ data class PlaybackRequest(
     val mediaKind: PlaybackMediaKind = PlaybackMediaKind.AUTO,
     val headers: Map<String, String> = emptyMap(),
     val subtitles: List<PlaybackSubtitle> = emptyList(),
-    val externalAudio: List<Track> = emptyList(),
+    val externalAudio: List<ContentExternalTrack> = emptyList(),
     val startPositionMs: Long = 0L,
+    val httpInterceptor: Interceptor? = null,
+    val allowAniyomiLoopbackDashCodecProbe: Boolean = false,
 )
 
 enum class VideoPlaybackStatus {
@@ -90,13 +94,19 @@ interface VideoPlayerEngine {
         fun onPositionChanged(positionMs: Long) = Unit
         fun onDurationChanged(durationMs: Long) = Unit
         fun onIsPlayingChanged(isPlaying: Boolean) = Unit
+        fun onBufferingChanged(isBuffering: Boolean) = Unit
         fun onPlaybackEnded() = Unit
         fun onFileLoaded() = Unit
+        fun onLoopbackDashPreparationFailed(message: String) = onPlaybackFailed(message)
         fun onPlaybackFailed(message: String?) = Unit
         fun onSeek(positionMs: Long) = Unit
-        fun onSubtitleTextChanged(text: String?) = Unit
+        fun onSubtitleChanged(text: String?) = Unit
         fun onSubtitleTracksChanged(tracks: List<TrackInfo>) = Unit
+        fun onExternalSubtitleLoadFailed(trackId: String, message: String?) = Unit
         fun onRenderedFirstFrame() = Unit
+
+        /** Displayed width/height ratio of the video (pixel aspect applied), or 0 while unknown. */
+        fun onVideoAspectChanged(aspect: Float) = Unit
     }
 
     data class TrackInfo(
@@ -134,6 +144,9 @@ interface VideoPlayerEngine {
     fun addListener(listener: Listener)
     fun removeListener(listener: Listener)
     fun attachPlayerView(view: PlayerView)
+
+    /** Hosts the libass overlay for ASS/SSA tracks; engines without libass ignore it. */
+    fun attachAssSubtitleView(view: SubtitleView) = Unit
     fun setVideoSurface(surface: Surface?)
     fun clearVideoSurface()
     fun load(request: PlaybackRequest)

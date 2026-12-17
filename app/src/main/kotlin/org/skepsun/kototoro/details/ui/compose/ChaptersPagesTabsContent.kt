@@ -75,6 +75,8 @@ import org.skepsun.kototoro.details.ui.pager.chapters.ChapterGroupsManager
 import org.skepsun.kototoro.details.ui.pager.chapters.compose.ChaptersScreenRoot
 import org.skepsun.kototoro.details.ui.pager.pages.PagesViewModel
 import org.skepsun.kototoro.details.ui.pager.pages.compose.PagesScreenRoot
+import org.skepsun.kototoro.core.prefs.observeAsState
+import org.skepsun.kototoro.details.ui.missingChapterTotal
 import org.skepsun.kototoro.details.ui.withVolumeHeaders
 import org.skepsun.kototoro.list.ui.model.ListModel
 import org.skepsun.kototoro.parsers.model.ContentType
@@ -285,9 +287,20 @@ fun ChaptersPagesTabsContent(
     }
 }
 
-private enum class ChapterPanelMode {
+internal enum class ChapterPanelMode {
     METADATA,
     READING,
+}
+
+internal fun resolveChapterPanelMode(
+    chosenModeName: String?,
+    hasReadingSource: Boolean,
+    hasMetadataSource: Boolean,
+): ChapterPanelMode = when {
+    !hasMetadataSource -> ChapterPanelMode.READING
+    chosenModeName == ChapterPanelMode.METADATA.name -> ChapterPanelMode.METADATA
+    chosenModeName == ChapterPanelMode.READING.name || hasReadingSource -> ChapterPanelMode.READING
+    else -> ChapterPanelMode.METADATA
 }
 
 @Composable
@@ -311,22 +324,19 @@ private fun DetailsChapterPanels(
     isMergeRepeatedChapters: Boolean,
     dragModifier: Modifier,
 ) {
-    val availableModes = remember(metadataChapterTabs, readingChapterTabs) {
+    val hasMetadataSource = metadataChapterTabs.isNotEmpty()
+    val availableModes = remember(hasMetadataSource) {
         buildList {
-            if (metadataChapterTabs.isNotEmpty()) {
+            if (hasMetadataSource) {
                 add(ChapterPanelMode.METADATA)
             }
             add(ChapterPanelMode.READING)
         }
     }
-    var selectedModeName by rememberSaveable { mutableStateOf(availableModes.first().name) }
-    val selectedMode = availableModes.firstOrNull { it.name == selectedModeName } ?: availableModes.first()
-
-    LaunchedEffect(availableModes) {
-        if (availableModes.none { it.name == selectedModeName }) {
-            selectedModeName = availableModes.first().name
-        }
-    }
+    // Save only a user's choice. A pager first measured after metadata arrives must
+    // open the same source as one measured while the title is still loading.
+    var chosenModeName by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedMode = resolveChapterPanelMode(chosenModeName, readingChapterTabs.isNotEmpty(), hasMetadataSource)
     // Without a reading source the work's own kind decides, which the metadata chapters carry.
     val isPlayback = remember(readingChapterTabs, metadataChapterTabs, contentType) {
         val readingContentType = (readingChapterTabs.firstOrNull { it.isSelected } ?: readingChapterTabs.firstOrNull())
@@ -336,7 +346,7 @@ private fun DetailsChapterPanels(
             ?: contentType
         readingContentType == ContentType.VIDEO || readingContentType == ContentType.HENTAI_VIDEO
     }
-    val readingChapterTitleRes = if (isPlayback) R.string.details_playback_chapters else R.string.details_reading_chapters
+    val readingChapterTitleRes = if (isPlayback) R.string.details_playback_episodes else R.string.details_reading_chapters
     // A work opened from a tracking site has metadata chapters but nothing to read them from: its own chapter list
     // is the metadata's again, and none of it opens.
     val hasNoReadingSource = readingChapterTabs.isEmpty() && metadataChapterTabs.isNotEmpty()
@@ -347,7 +357,8 @@ private fun DetailsChapterPanels(
                 availableModes = availableModes,
                 selectedMode = selectedMode,
                 readingChapterTitleRes = readingChapterTitleRes,
-                onSelectMode = { selectedModeName = it.name },
+                metadataChapterTitleRes = if (isPlayback) R.string.details_metadata_episodes else R.string.details_metadata_chapters,
+                onSelectMode = { chosenModeName = it.name },
                 dragModifier = dragModifier,
             )
         }
@@ -487,6 +498,7 @@ private fun ChapterModeTabsRow(
     availableModes: List<ChapterPanelMode>,
     selectedMode: ChapterPanelMode,
     readingChapterTitleRes: Int,
+    metadataChapterTitleRes: Int,
     onSelectMode: (ChapterPanelMode) -> Unit,
     dragModifier: Modifier = Modifier,
 ) {
@@ -508,11 +520,11 @@ private fun ChapterModeTabsRow(
                     Text(
                         stringResource(
                             if (index == 0 && mode == ChapterPanelMode.METADATA) {
-                                R.string.details_metadata_chapters
+                                metadataChapterTitleRes
                             } else if (mode == ChapterPanelMode.READING) {
                                 readingChapterTitleRes
                             } else {
-                                R.string.details_metadata_chapters
+                                metadataChapterTitleRes
                             },
                         ),
                     )
@@ -548,7 +560,11 @@ private fun MetadataChapterPanel(
             }
         }
     }
-    val items = remember(filteredChapters, context) {
+    val appSettings = remember(context) { org.skepsun.kototoro.core.prefs.AppSettings(context.applicationContext) }
+    val showMissingChapters by appSettings.observeAsState(
+        org.skepsun.kototoro.core.prefs.AppSettings.KEY_MISSING_CHAPTER_INDICATORS,
+    ) { isMissingChapterIndicatorsEnabled }
+    val items = remember(filteredChapters, context, showMissingChapters) {
         filteredChapters.map {
             it.toListItem(
                 isCurrent = false,
@@ -558,8 +574,9 @@ private fun MetadataChapterPanel(
                 isBookmarked = false,
                 isGrid = isGridView,
             )
-        }.withVolumeHeaders(context)
+        }.withVolumeHeaders(context, showMissingChapters)
     }
+    val missingChapterTotal = remember(items) { items.missingChapterTotal() }
     val groupsManager = remember { ChapterGroupsManager() }
     val visibleItems = remember(items, groupsManager.collapsedGroups) { groupsManager.applyCollapsedState(items) }
     val foldableGroupIds = remember(items) { groupsManager.foldableGroupIds(items) }
@@ -575,6 +592,7 @@ private fun MetadataChapterPanel(
         ChaptersScreen(
             requestInitialFocus = requestInitialFocus,
             items = visibleItems,
+            missingChapterTotal = missingChapterTotal,
             isGridView = isGridView,
             isScrollEnabled = isScrollEnabled,
             gridScale = 1.0f,

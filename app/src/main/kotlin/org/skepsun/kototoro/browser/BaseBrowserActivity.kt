@@ -61,6 +61,37 @@ abstract class BaseBrowserActivity : BaseComposeActivity(), BrowserCallback {
         }
     }
 
+    private var fileChooserCallback: android.webkit.ValueCallback<Array<android.net.Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        // The callback must always be answered, otherwise the page's file input stays dead until the WebView is recreated.
+        val uris = android.webkit.WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        fileChooserCallback?.onReceiveValue(uris)
+        fileChooserCallback = null
+    }
+
+    private val browserChromeClient = object : android.webkit.WebChromeClient() {
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: android.webkit.ValueCallback<Array<android.net.Uri>>,
+            fileChooserParams: FileChooserParams,
+        ): Boolean {
+            fileChooserCallback?.onReceiveValue(null)
+            fileChooserCallback = filePathCallback
+            return try {
+                fileChooserLauncher.launch(fileChooserParams.createIntent())
+                true
+            } catch (e: android.content.ActivityNotFoundException) {
+                fileChooserCallback = null
+                filePathCallback.onReceiveValue(null)
+                showBrowserMessage(getString(org.skepsun.kototoro.R.string.operation_not_supported), long = false)
+                true
+            }
+        }
+    }
+
     private lateinit var onBackPressedCallback: WebViewBackPressedCallback
     protected lateinit var browserWebView: WebView
 
@@ -80,6 +111,12 @@ abstract class BaseBrowserActivity : BaseComposeActivity(), BrowserCallback {
             }
             throw e
         }
+        // AndroidView would otherwise attach it as WRAP_CONTENT, which makes Chromium resolve CSS vh units to 0
+        // and collapses site modals behind their dimming overlay (issue #869).
+        browserWebView.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
         setComposeContent {
             Column(
                 modifier = Modifier
@@ -108,7 +145,7 @@ abstract class BaseBrowserActivity : BaseComposeActivity(), BrowserCallback {
         setSupportActionBar(browserToolbar)
         browserWebView.alpha = webViewContentAlpha
         browserWebView.webViewClient = android.webkit.WebViewClient()
-        browserWebView.webChromeClient = android.webkit.WebChromeClient()
+        browserWebView.webChromeClient = browserChromeClient
         onBackPressedCallback = WebViewBackPressedCallback(browserWebView)
         onBackPressedDispatcher.addCallback(onBackPressedCallback)
 
@@ -117,6 +154,10 @@ abstract class BaseBrowserActivity : BaseComposeActivity(), BrowserCallback {
         val userAgent = intent?.getStringExtra(AppRouter.KEY_USER_AGENT)?.nullIfEmpty()
             ?: repository?.getRequestHeaders()?.get(CommonHeaders.USER_AGENT)
         browserWebView.configureForParser(userAgent)
+        // No onCreateWindow handler exists here, so with multiple windows enabled window.open() (used by site
+        // comment/profile modals) is silently dropped and the page stays stuck behind its loading overlay.
+        // Single-window mode makes such calls load in this WebView instead.
+        browserWebView.settings.setSupportMultipleWindows(false)
 
         onCreate2(savedInstanceState, mangaSource, repository)
     }

@@ -1,6 +1,22 @@
 import XCTest
 
 final class SourceRuntimeTests: XCTestCase {
+    /// Browse → 内容源 → a source → back must land on the source list, then the browse home (one push each).
+    @MainActor
+    func testSourceCatalogBackStackHasOneEntryPerPush() throws {
+        let app = XCUIApplication()
+        app.launch()
+        app.openSourceCatalog()
+        let source = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "source.")).firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 60), app.debugDescription)
+        source.tap()
+        XCTAssertFalse(app.navigationBars["内容源"].waitForExistence(timeout: 3), "A source must not bounce to the list")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["内容源"].waitForExistence(timeout: 10), app.debugDescription)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.buttons["browse.sources"].waitForExistence(timeout: 10), app.debugDescription)
+    }
+
     /// Online check with MangaK's repository JAR staged in the real JVM preview profile.
     @MainActor
     func testMangaKBrowsingThroughPackagedRuntime() throws {
@@ -9,8 +25,8 @@ final class SourceRuntimeTests: XCTestCase {
         app.launchEnvironment["KOTOTORO_SOURCE_DIAGNOSTICS"] = "1"
         app.launchArguments += ["-space.enabled", "YES", "-space.kind", "MANGA", "-sources.showAdult", "YES"]
         app.launch()
-        app.mainTab("浏览").tap()
-        XCTAssertTrue(app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 30), app.debugDescription)
+        app.openSourceCatalog()
+        try requireEmbeddedRuntime(app)
         let search = app.pageSearchField()
         XCTAssertTrue(search.waitForExistence(timeout: 30), app.debugDescription)
         search.tap()
@@ -52,10 +68,11 @@ final class SourceRuntimeTests: XCTestCase {
     func testPackagedExtensionRuntimeStartsWithoutLinkageErrors() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
+        app.launchEnvironment["KOTOTORO_SOURCE_DIAGNOSTICS"] = "1"
         app.launchArguments += ["-space.enabled", "YES", "-space.kind", "MANGA"]
         app.launch()
-        app.mainTab("浏览").tap()
-        XCTAssertTrue(app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 30), app.debugDescription)
+        app.openSourceCatalog()
+        try requireEmbeddedRuntime(app)
         XCTAssertTrue(app.buttons["source.LOCAL"].waitForExistence(timeout: 90), app.debugDescription)
         XCTAssertFalse(app.staticTexts["sources.extensionError"].exists, app.debugDescription)
         XCTAssertFalse(app.staticTexts["sources.error"].exists, app.debugDescription)
@@ -69,7 +86,7 @@ final class SourceRuntimeTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["独立测试源，仅用于运行时验证"].waitForExistence(timeout: 10) {
             throw XCTSkip("Select the independent fixture preview profile to run this test")
         }
@@ -92,7 +109,7 @@ final class SourceRuntimeTests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["独立测试源，仅用于运行时验证"].waitForExistence(timeout: 10) {
             throw XCTSkip("Select the independent fixture preview profile to run this test")
         }
@@ -164,7 +181,7 @@ final class SourceRuntimeTests: XCTestCase {
     func testIndependentSourceRunsThroughEmbeddedJVM() throws {
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 10) {
             throw XCTSkip("Enable the optional simulator JVM preview to run this test")
         }
@@ -177,7 +194,7 @@ final class SourceRuntimeTests: XCTestCase {
         XCTAssertTrue(item(app, "popular 1").waitForExistence(timeout: 30))
         app.terminate()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         XCTAssertTrue(source.waitForExistence(timeout: 90))
         source.tap()
         XCTAssertTrue(item(app, "popular 1").waitForExistence(timeout: 30))
@@ -271,7 +288,7 @@ final class SourceRuntimeTests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
         app.terminate(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         XCTAssertTrue(source.waitForExistence(timeout: 90)); source.tap()
         XCTAssertTrue(item(app, "popular 1").waitForExistence(timeout: 30)); item(app, "popular 1").tap()
         XCTAssertTrue(app.detailsReadButton().waitForExistence(timeout: 30)); app.detailsReadButton().tap()
@@ -289,7 +306,7 @@ final class SourceRuntimeTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["独立测试源，仅用于运行时验证"].waitForExistence(timeout: 10) {
             throw XCTSkip("Select the independent fixture preview profile to run this test")
         }
@@ -376,7 +393,7 @@ final class SourceRuntimeTests: XCTestCase {
     func testConvertedRealMihonApkRunsOnSimulator() throws {
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 10) ||
             app.staticTexts["独立测试源，仅用于运行时验证"].exists {
             throw XCTSkip("Select the real APK preview profile to run this test")
@@ -444,7 +461,7 @@ final class SourceRuntimeTests: XCTestCase {
         let app = XCUIApplication()
         let source = "TSUNDOKU_3273374795580060030"
         func openFirstWork() -> XCUIElement {
-            app.tabBars.buttons["浏览"].tap()
+            app.openSourceCatalog()
             let search = app.pageSearchField()
             XCTAssertTrue(search.waitForExistence(timeout: 30))
             search.tap()
@@ -459,7 +476,7 @@ final class SourceRuntimeTests: XCTestCase {
             return work
         }
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 15) ||
             app.staticTexts["独立测试源，仅用于运行时验证"].exists {
             throw XCTSkip("Select the real extension preview profile to run this test")
@@ -491,7 +508,7 @@ final class SourceRuntimeTests: XCTestCase {
     func testChapterOrderMenuDefaultsToSourceOrder() throws {
         let app = XCUIApplication()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 15) ||
             app.staticTexts["独立测试源，仅用于运行时验证"].exists {
             throw XCTSkip("Select the real extension preview profile to run this test")
@@ -536,6 +553,21 @@ final class SourceRuntimeTests: XCTestCase {
                                 file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(app.staticTexts["reader.currentPage"].value as? String, String(page), file: file, line: line)
         XCTAssertEqual(app.staticTexts["reader.totalPages"].value as? String, String(total), file: file, line: line)
+    }
+
+    /// The packaged-runtime tests need the embedded JVM, which the default build (KOTOTORO_JVM=0) leaves out. Skip
+    /// only when About confirms it is not included; a missing banner in a build that has it still fails.
+    @MainActor
+    private func requireEmbeddedRuntime(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) throws {
+        if app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 30) { return }
+        app.openSettings("settings.about")
+        let runtime = app.descendants(matching: .any)["settings.extensionRuntime"]
+        XCTAssertTrue(runtime.waitForExistence(timeout: 10), app.debugDescription, file: file, line: line)
+        if "\(runtime.label) \(String(describing: runtime.value ?? ""))".contains("未包含") {
+            throw XCTSkip("Build with KOTOTORO_JVM=1 to run the embedded extension runtime")
+        }
+        XCTFail("The extension runtime is included but its banner is missing: \(app.debugDescription)",
+                file: file, line: line)
     }
 }
 

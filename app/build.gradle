@@ -36,6 +36,16 @@ def requestedTaskNames = gradle.startParameter.taskNames.collect { it.toLowerCas
 def debugOnlyAbiBuild = !requestedTaskNames.isEmpty() &&
 	requestedTaskNames.any { it.contains('debug') } &&
 	requestedTaskNames.every { !it.contains('release') && !it.contains('nightly') }
+def lanPairingExperimental = providers.gradleProperty('kototoroLanPairingExperimental').getOrElse('false') == 'true'
+// Official APK workflows explicitly enable this with a complete, verified native artifact.
+def lanSyncRelease = providers.gradleProperty('kototoroLanSyncRelease').getOrElse('false') == 'true'
+def lanPairingNativeArtifact = providers.gradleProperty('kototoroLanPairingNativeArtifact').orNull
+if (lanPairingNativeArtifact != null && !lanPairingExperimental && !lanSyncRelease) {
+	throw new GradleException('A LAN pairing native artifact requires an enabled LAN sync build')
+}
+if (lanSyncRelease && lanPairingNativeArtifact == null) {
+	throw new GradleException('kototoroLanSyncRelease requires a verified Android LAN pairing artifact')
+}
 def activeAbiFilters = debugOnlyAbiBuild ? ['arm64-v8a'] : allAbiFilters
 
 android {
@@ -53,10 +63,10 @@ android {
 		release {
 			// Only configure signing if properties are provided
 			if (project.hasProperty('RELEASE_STORE_FILE')) {
-				storeFile file(RELEASE_STORE_FILE)
-				storePassword RELEASE_STORE_PASSWORD
-				keyAlias RELEASE_KEY_ALIAS
-				keyPassword RELEASE_KEY_PASSWORD
+				storeFile = file(RELEASE_STORE_FILE)
+				storePassword = RELEASE_STORE_PASSWORD
+				keyAlias = RELEASE_KEY_ALIAS
+				keyPassword = RELEASE_KEY_PASSWORD
 			}
 		}
 	}
@@ -67,8 +77,8 @@ android {
 		// Phase E: targetSdk 37. Large-screen orientation locks are skipped in
 		// ScreenOrientationHelper to match Android 17 behavior.
 		targetSdk = 37
-		versionCode = 1273
-		versionName = '2.5.2'
+		versionCode = 1293
+		versionName = '2.6.11'
 		manifestPlaceholders = [
 			appClassName: 'org.skepsun.kototoro.KototoroApp'
 		]
@@ -76,7 +86,7 @@ android {
 		testInstrumentationRunner 'org.skepsun.kototoro.HiltTestRunner'
 		androidResources {
 			// https://issuetracker.google.com/issues/408030127
-			generateLocaleConfig false
+			generateLocaleConfig = false
 		}
 		def localProperties = new Properties()
 		def localPropertiesFile = rootProject.file('local.properties')
@@ -84,6 +94,7 @@ android {
 			localProperties.load(new FileInputStream(localPropertiesFile))
 		}
 		resValue 'string', 'tg_backup_bot_token', localProperties.getProperty('tg_backup_bot_token', '')
+		buildConfigField 'boolean', 'LAN_SYNC_AVAILABLE', 'false'
 		buildConfigField 'String', 'MANGABAKA_CLIENT_ID', groovy.json.JsonOutput.toJson(
 			providers.gradleProperty('mangabakaClientId').getOrElse(
 				localProperties.getProperty('mangabaka_client_id', 'vCGYJtdnDzunRzShmuaKlkjwVKkMIwcA')
@@ -107,25 +118,28 @@ android {
 	externalNativeBuild {
 		cmake {
 			path "src/main/cpp/CMakeLists.txt"
-			version "3.22.1"
+			version = "3.22.1"
 		}
 	}
 	buildTypes {
 		debug {
 			applicationIdSuffix = '.debug'
+			buildConfigField 'boolean', 'LAN_SYNC_AVAILABLE', lanPairingExperimental && lanPairingNativeArtifact != null ? 'true' : 'false'
 		}
 		release {
+			buildConfigField 'boolean', 'LAN_SYNC_AVAILABLE', lanSyncRelease ? 'true' : 'false'
 			minifyEnabled true
-			shrinkResources true
+			shrinkResources = true
 			proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
 			// Only apply signing config if it's properly configured
 			if (project.hasProperty('RELEASE_STORE_FILE')) {
-				signingConfig signingConfigs.release
+				signingConfig = signingConfigs.release
 			}
 		}
 		benchmark {
 			initWith release
-			signingConfig signingConfigs.debug
+			buildConfigField 'boolean', 'LAN_SYNC_AVAILABLE', 'false'
+			signingConfig = signingConfigs.debug
 			matchingFallbacks = ['release']
 		}
 		nightly {
@@ -136,18 +150,18 @@ android {
 	}
 	splits {
 		abi {
-			enable true
+			enable = true
 			reset()
 			include(*activeAbiFilters)
-			universalApk !debugOnlyAbiBuild
+			universalApk = !debugOnlyAbiBuild
 		}
 	}
 	buildFeatures {
-		viewBinding true
-		buildConfig true
-		compose true
+		viewBinding = true
+		buildConfig = true
+		compose = true
 		// AGP 9: resValues defaults to false; tg_backup_bot_token is injected via resValue.
-		resValues true
+		resValues = true
 	}
 	packaging {
 		jniLibs {
@@ -179,13 +193,60 @@ android {
 	sourceSets {
 		androidTest.assets.srcDirs += files("$projectDir/schemas".toString())
 		main.java.srcDirs += 'src/main/kotlin/'
+		debug.kotlin.srcDir(lanPairingExperimental ? 'src/lanPairing/kotlin' : 'src/noLanCamera/kotlin')
+		release.kotlin.srcDir(lanSyncRelease ? 'src/lanPairing/kotlin' : 'src/noLanCamera/kotlin')
+		nightly.kotlin.srcDir(lanSyncRelease ? 'src/lanPairing/kotlin' : 'src/noLanCamera/kotlin')
+		benchmark.kotlin.srcDir('src/noLanCamera/kotlin')
+		if (lanPairingExperimental) {
+			debug.manifest.srcFile('src/lanPairing/AndroidManifest.xml')
+		}
+		if (lanSyncRelease) {
+			release.manifest.srcFile('src/lanRelease/AndroidManifest.xml')
+			nightly.manifest.srcFile('src/lanRelease/AndroidManifest.xml')
+		}
+		if (lanPairingNativeArtifact != null) {
+			def artifact = file(lanPairingNativeArtifact)
+			def metadata = new File(artifact, 'BUILD-INFO.txt')
+			def checksums = new File(artifact, 'SHA256SUMS')
+			def nativeRoot = new File(artifact, 'jniLibs')
+			def assetRoot = new File(artifact, 'assets')
+			def license = new File(assetRoot, 'kototoro-lan-pairing/MbedTLS-LICENSE.txt')
+			def expected = allAbiFilters.collect { abi -> "jniLibs/$abi/libkototoro_lan_pairing.so".toString() }
+			expected += ['BUILD-INFO.txt', 'assets/kototoro-lan-pairing/MbedTLS-LICENSE.txt',
+				'assets/kototoro-lan-pairing/TF-PSA-Crypto-LICENSE.txt']
+			def packaged = fileTree(nativeRoot).files + fileTree(assetRoot).files + [metadata]
+			def names = packaged.collect { artifact.toPath().relativize(it.toPath()).toString().replace(File.separator, '/') }
+			if (!checksums.isFile() || !license.isFile() || !metadata.isFile() ||
+				!metadata.readLines('UTF-8').contains('target=android') ||
+				names.toSet() != expected.toSet()) {
+				throw new GradleException('Provide a complete Android artifact from build-elf-pake.sh')
+			}
+			def entries = checksums.readLines('UTF-8')
+			for (def input : packaged) {
+				def digest = java.security.MessageDigest.getInstance('SHA-256').digest(input.bytes).encodeHex().toString()
+				def path = artifact.toPath().relativize(input.toPath()).toString().replace(File.separator, '/')
+				if (!entries.contains("$digest  ./$path".toString())) {
+					throw new GradleException("Invalid SHA-256 for LAN pairing artifact: $path")
+				}
+			}
+			if (lanPairingExperimental) {
+				debug.jniLibs.srcDir(nativeRoot)
+				debug.assets.srcDir(assetRoot)
+			}
+			if (lanSyncRelease) {
+				release.jniLibs.srcDir(nativeRoot)
+				release.assets.srcDir(assetRoot)
+				nightly.jniLibs.srcDir(nativeRoot)
+				nightly.assets.srcDir(assetRoot)
+			}
+		}
 		benchmark.kotlin.srcDirs += 'src/release/kotlin/'
 		benchmark.res.srcDirs += 'src/release/res/'
 		test.java.srcDirs += 'src/test/kotlin/'
 		androidTest.java.srcDirs += 'src/androidTest/kotlin/'
 	}
 	compileOptions {
-		coreLibraryDesugaringEnabled true
+		coreLibraryDesugaringEnabled = true
 		sourceCompatibility JavaVersion.VERSION_11
 		targetCompatibility JavaVersion.VERSION_11
 	}
@@ -214,15 +275,24 @@ android {
 		}
 	}
 	lint {
-		abortOnError true
-		checkReleaseBuilds false
+		abortOnError = true
+		checkReleaseBuilds = false
 		disable 'MissingTranslation', 'PrivateResource', 'SetJavaScriptEnabled', 'SimpleDateFormat'
 	}
+	def extendedPropertyTests = providers.gradleProperty('kototoro.extendedPropertyTests')
+		.map { it.toBoolean() }
+		.getOrElse(false)
 	testOptions {
-		unitTests.includeAndroidResources true
-		unitTests.returnDefaultValues true
+		unitTests.includeAndroidResources = true
+		unitTests.returnDefaultValues = true
 		unitTests.all {
 			useJUnitPlatform()
+			systemProperty 'kotest.framework.classpath.scanning.autoscan.disable', 'true'
+			if (extendedPropertyTests) {
+				// Match the largest former 100 x 1,000 budget without repeating fixture setup.
+				systemProperty 'kotest.proptest.default.iteration.count', '100000'
+			}
+			maxParallelForks = Math.max(1, Math.min(2, Runtime.runtime.availableProcessors().intdiv(2)))
 		}
 		animationsDisabled = true
 	}
@@ -526,6 +596,19 @@ dependencies {
 	implementation libs.gson
 	// TVBox spider settings commonly render login/cookie QR codes through the host ABI.
 	implementation libs.zxing.core
+	if (lanPairingExperimental) {
+		debugImplementation libs.camerax.camera2
+		debugImplementation libs.camerax.lifecycle
+		debugImplementation libs.camerax.view
+	}
+	if (lanSyncRelease) {
+		releaseImplementation libs.camerax.camera2
+		releaseImplementation libs.camerax.lifecycle
+		releaseImplementation libs.camerax.view
+		nightlyImplementation libs.camerax.camera2
+		nightlyImplementation libs.camerax.lifecycle
+		nightlyImplementation libs.camerax.view
+	}
 	implementation libs.google.play.services.auth
 
 	// Foldable/Window layout
@@ -609,6 +692,8 @@ dependencies {
 	implementation libs.androidx.media3.exoplayer.dash
 	implementation libs.androidx.media3.datasource.okhttp
 	implementation libs.nextlib.media3ext
+	implementation libs.androidx.media3.effect
+	implementation libs.libass.media
 	implementation libs.bytedance.danmaku.render.engine
 	implementation libs.nanohttpd
 	implementation libs.mlkit.text.recognition
@@ -633,7 +718,6 @@ dependencies {
 	implementation libs.cryptography.core
 	implementation libs.cryptography.provider.optimal
 	implementation libs.djl.sentencepiece
-	implementation 'com.github.akari39:RealCUGAN-ncnn-Android:1.1'
 
 	implementation libs.acra.dialog
 
@@ -771,9 +855,15 @@ abstract class GenerateAndroidUiStringIdsTask extends DefaultTask {
 		def lit = ~/"([a-z][a-z0-9_]*)"/
 		def stringKeys = new TreeSet<String>()
 		def arrayKeys = new TreeSet<String>()
+		// Resource names spelled as literals anywhere in a shared-text file, checked against stringKeys below.
+		def keyLiterals = new TreeMap<String, String>()
 		uiSources.files.findAll { it.isFile() }.each { file ->
 			def text = file.getText('UTF-8')
 			if (!text.contains('core.ui.text')) return
+			lit.matcher(text).each { m ->
+				def name = m[1].toString()
+				if (name.contains('_') && name in declaredStrings) keyLiterals.putIfAbsent(name, file.name)
+			}
 			GenerateAndroidUiStringIdsTask.extractFirstArgs(text, strCall).each { arg ->
 				lit.matcher(arg).each { m -> if (m[1] in declaredStrings) stringKeys << m[1].toString() }
 			}
@@ -795,6 +885,15 @@ abstract class GenerateAndroidUiStringIdsTask extends DefaultTask {
 					if (key in declaredStrings) stringKeys << key
 				}
 			}
+		}
+		// A key the patterns above did not recognise (say, returned from a helper with another name) is dropped by
+		// release resource shrinking and shows as its raw name, so it fails here instead of in a release build.
+		def unrecognised = keyLiterals.findAll { name, file -> !(name in stringKeys) }
+		if (!unrecognised.isEmpty()) {
+			throw new GradleException("Shared UI string keys the generator does not see as lookups:\n  " +
+				unrecognised.collect { name, file -> "${file}: ${name}" }.join('\n  ') +
+				"\nPass the literal to uiString(...) directly, or return it from a `fun …LabelKey(x): String = " +
+				"when (x) { … }` helper.")
 		}
 		def strBranches = stringKeys.collect { '        "' + it + '" -> R.string.' + it }.join('\n')
 		def arrBranches = arrayKeys.collect { '        "' + it + '" -> R.array.' + it }.join('\n')

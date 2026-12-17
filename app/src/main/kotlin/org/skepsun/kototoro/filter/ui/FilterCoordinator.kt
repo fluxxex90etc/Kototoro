@@ -3,6 +3,7 @@ package org.skepsun.kototoro.filter.ui
 import androidx.lifecycle.SavedStateHandle
 import dagger.hilt.android.ViewModelLifecycle
 import dagger.hilt.android.scopes.ViewModelScoped
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,22 +58,44 @@ import java.util.Locale
 import javax.inject.Inject
 
 @ViewModelScoped
-class FilterCoordinator @Inject constructor(
-    savedStateHandle: SavedStateHandle,
-    mangaRepositoryFactory: ContentRepository.Factory,
+class FilterCoordinator internal constructor(
+    private val repository: ContentRepository,
     private val searchRepository: ContentSearchRepository,
     private val savedFiltersRepository: SavedFiltersRepository,
-    settings: AppSettings,
-    lifecycle: ViewModelLifecycle,
+    private val settings: AppSettings,
+    private val coroutineScope: CoroutineScope,
 ) {
 
-    private val coroutineScope = lifecycle.lifecycleScope + Dispatchers.Default
-    private val repository = mangaRepositoryFactory.create(ContentSource(savedStateHandle.resolveSourceName()))
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        mangaRepositoryFactory: ContentRepository.Factory,
+        searchRepository: ContentSearchRepository,
+        savedFiltersRepository: SavedFiltersRepository,
+        settings: AppSettings,
+        lifecycle: ViewModelLifecycle,
+    ) : this(
+        repository = mangaRepositoryFactory.create(ContentSource(savedStateHandle.resolveSourceName())),
+        searchRepository = searchRepository,
+        savedFiltersRepository = savedFiltersRepository,
+        settings = settings,
+        coroutineScope = lifecycle.lifecycleScope + Dispatchers.Default,
+    )
+
     private val sourceLocale = repository.source.getLocale()?.language
 
     private val currentListFilter = MutableStateFlow(ContentListFilter.EMPTY)
-    private val currentSortOrder = MutableStateFlow(repository.defaultSortOrder)
+    private val currentSortOrder = MutableStateFlow(restoreSortOrder(settings))
     private val selectedSavedFilterIds = MutableStateFlow<Set<Int>>(emptySet())
+
+    private fun restoreSortOrder(settings: AppSettings): SortOrder {
+        val saved = runCatching { settings.getSourceSortOrder(repository.source) }.getOrNull()
+        if (saved != null && saved in repository.sortOrders) {
+            repository.defaultSortOrder = saved
+            return saved
+        }
+        return repository.defaultSortOrder
+    }
 
     private val availableSortOrders = repository.sortOrders.let { orders ->
         if (repository.source.name.startsWith("TRACKING_BANGUMI_")) {
@@ -102,6 +125,14 @@ class FilterCoordinator @Inject constructor(
     val globalTagBlacklist: StateFlow<Set<String>> = settings
         .observeAsFlow(AppSettings.KEY_GLOBAL_TAG_BLACKLIST) { this.globalTagBlacklist }
         .stateIn(coroutineScope, SharingStarted.Eagerly, settings.globalTagBlacklist)
+
+    val hideInLibrary: StateFlow<Boolean> = settings
+        .observeAsFlow(AppSettings.KEY_BROWSE_HIDE_IN_LIBRARY) { isBrowseHideInLibrary }
+        .stateIn(coroutineScope, SharingStarted.Eagerly, settings.isBrowseHideInLibrary)
+
+    fun setHideInLibrary(value: Boolean) {
+        settings.isBrowseHideInLibrary = value
+    }
 
     val sortOrder: StateFlow<FilterProperty<SortOrder>> = currentSortOrder.map { selected ->
         FilterProperty(
@@ -328,6 +359,7 @@ class FilterCoordinator @Inject constructor(
     fun setSortOrder(newSortOrder: SortOrder) {
         currentSortOrder.value = newSortOrder
         repository.defaultSortOrder = newSortOrder
+        settings.setSourceSortOrder(repository.source, newSortOrder)
     }
 
     fun set(value: ContentListFilter) {
@@ -689,6 +721,26 @@ class FilterCoordinator @Inject constructor(
     interface Owner {
 
         val filterCoordinator: FilterCoordinator
+    }
+
+    /**
+     * Builds a stand-alone coordinator for an arbitrary source, for screens that edit a source
+     * filter outside the content list (e.g. a Discovery Feed row).
+     */
+    class Factory @Inject constructor(
+        private val mangaRepositoryFactory: ContentRepository.Factory,
+        private val searchRepository: ContentSearchRepository,
+        private val savedFiltersRepository: SavedFiltersRepository,
+        private val settings: AppSettings,
+    ) {
+
+        fun create(source: ContentSource, coroutineScope: CoroutineScope): FilterCoordinator = FilterCoordinator(
+            repository = mangaRepositoryFactory.create(source),
+            searchRepository = searchRepository,
+            savedFiltersRepository = savedFiltersRepository,
+            settings = settings,
+            coroutineScope = coroutineScope,
+        )
     }
 
     companion object {

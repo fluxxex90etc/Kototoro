@@ -241,8 +241,8 @@ Android 与桌面的 UI 按 CMP 共享呈现演进；Windows 与 macOS 始终共
   - 从中继拉取带 `org.kototoro` 标签的事件，存进 `Kototoro-app/community-index` 的 `archive` 分支；
   - 再从完整存档重建静态快照，发布到该仓库的 Pages（`https://kototoro-app.github.io/community-index/v1/manifest.json`）。
   - 共享代码：作品标识、归一与外部 ID 匹配在 `core-domain` 的 `community/domain`（快照格式 `CommunitySnapshot.kt` 也在这里）；
-    Nostr 协议栈与事件格式 `CommunityEventSchema` 在 `core-net` 的 `community/nostr`（secp256k1-kmp 固定 0.15.0，
-    更新的版本要求 Java 17/21）。
+    Nostr 协议栈与事件格式 `CommunityEventSchema` 在 `core-net` 的 `community/nostr`（secp256k1-kmp 0.26.0，
+    提供 16 KiB Android 对齐且兼容 JDK 17 JVM 构建）。
   - workflow 模板 `deploy/build-index.yml` 在 community-index 仓库内运行。
   - 维护者审核：`deploy/maintainer.sh`（私钥只在本机登录钥匙串，CI 只有仓库变量 `MAINTAINER_NPUB`），
     `mute show|add|remove` 签发 kind 10000 屏蔽列表，见计划 §11。
@@ -724,8 +724,8 @@ KMP/iOS 方案与进度见 `docs/architecture/kmp-ios-plan-2026-10.md`。KMP 模
 - 处理 Cloudflare 挑战和 Cookie 同步
 
 **数据库**：
-- Room 数据库（`MangaDatabase`）在 KMP 模块 `core-db/`，DATABASE_VERSION = 91（`core-db/src/commonMain/.../core/db/MangaDatabase.kt`）；导出的 schema 仍位于 `app/schemas/org.skepsun.kototoro.core.db.MangaDatabase/`（已提交，由 `core-db` 的 Room 插件导出，`app` 的 androidTest 以 assets 读取）
-- 迁移文件 `core-db/src/androidMain/kotlin/org/skepsun/kototoro/core/db/migrations/Migration1To2.kt` 到 `Migration83To84.kt`（另含历史遗留的降级迁移 `Migration24To23.kt`，仍保留在 `getDatabaseMigrations` 列表中，位于 `core-db` 的 `MangaDatabaseMigrations.kt`）；84→85 起的迁移在 commonMain（`Migration84To85.kt` 到 `Migration90To91.kt`，注册在 `sharedDatabaseMigrations()`），Android/Windows/iOS 三端共用
+- Room 数据库（`MangaDatabase`）在 KMP 模块 `core-db/`，DATABASE_VERSION = 92（`core-db/src/commonMain/.../core/db/MangaDatabase.kt`）；导出的 schema 仍位于 `app/schemas/org.skepsun.kototoro.core.db.MangaDatabase/`（已提交，由 `core-db` 的 Room 插件导出，`app` 的 androidTest 以 assets 读取）
+- 迁移文件 `core-db/src/androidMain/kotlin/org/skepsun/kototoro/core/db/migrations/Migration1To2.kt` 到 `Migration83To84.kt`（另含历史遗留的降级迁移 `Migration24To23.kt`，仍保留在 `getDatabaseMigrations` 列表中，位于 `core-db` 的 `MangaDatabaseMigrations.kt`）；84→85 起的迁移在 commonMain（`Migration84To85.kt` 到 `Migration91To92.kt`，注册在 `sharedDatabaseMigrations()`），Android/Windows/iOS 三端共用
 - Android 必须继续使用框架 SQLite 驱动：旧迁移实现的是 `migrate(SupportSQLiteDatabase)`，换成 `BundledSQLiteDriver` 会抛 `NotImplementedError`
 - DAO 的过滤条件使用数据类型 `ListFilterCriteria`（`core-db`）；应用层的 `ListFilterOption`（带资源 id 与图标）在 Repository 边界用 `toCriteria()` 转换
 - 用户状态（收藏/历史/统计/偏好/追踪）直接挂在 `manga` 行上；实体图谱与 work 表已在 v84 移除（`Migration83To84` → `ProjectionOwnershipMigrationResolver`）
@@ -762,7 +762,7 @@ RELEASE_KEY_PASSWORD=***
 - `dandanplay.appId` / `dandanplay.appSecret` - 弹弹 Play API 凭证
 
 ### 版本管理
-当前版本：`versionName 2.5.2` / `versionCode 1273`（`app/build.gradle`）。
+当前版本：`versionName 2.6.8` / `versionCode 1290`（`app/build.gradle`）。
 在 `app/build.gradle` 中更新：
 - `versionCode` - 每次发布递增
 - `versionName` - 语义化版本号（如 "1.0.0.prev"）
@@ -811,11 +811,13 @@ GitHub Release 正文按最近版本（如 v2.4.0）的固定格式手写，CI �
    有关联 issue 时把编号放进标题括号里。
 4. 写给用户看：说明可感知的行为、修复后的效果、新设置的位置与默认值（默认关闭要写明原因），不写类名、模块名或实现细节；
    同一功能的多个提交合并为一条；纯 `docs`/`chore`/`refactor`/`test` 不单列；不得夸大，未完成或有前提的要如实注明。
+   检查完整版本范围里的社区贡献，把用户可感知的改动写进相关双语条目，并在中英文中都用 `@用户名` 标注已核实的贡献者。
 5. `下载与安装` 节固定为五行表格（Android、Windows x64、Linux x64、macOS、iOS / iPadOS），沿用上一版措辞并替换版本号；
    某平台产物未发布时在该行如实说明原因。
 6. 表格后依次是 `**完整变更 / Full changelog:** [vPREV...vCUR](https://github.com/Kototoro-app/Kototoro/compare/vPREV...vCUR)`，
-   以及折叠的提交列表：`<details><summary>完整提交列表 / Full commit list</summary>`，内容为
-   `git log --no-merges --pretty='- %s (%h)' vPREV..vCUR`（新→旧，含版本号提交）。
+   以及折叠的提交列表 `<details><summary>完整提交列表 / Full commit list</summary>`。列出范围内所有非合并提交（新→旧，含版本号提交），
+   每行格式为 `- 提交标题 (短哈希) — @用户名`。使用 GitHub 关联的提交作者账号。未关联账号且无法从 GitHub noreply 地址识别用户名时，
+   保留 Git 作者名。两个正式发布工作流都通过 `.github/scripts/release_notes.py` 生成此附录。
 7. 写之前用 `gh release view <上一版本>` 对照最近一版的措辞与表格，保持一致。
 
 ## 重要文档
@@ -833,6 +835,7 @@ GitHub Release 正文按最近版本（如 v2.4.0）的固定格式手写，CI �
 - `docs/architecture/toolchain-upgrade-plan-2026-08.md` - 工具链升级计划
 - `docs/architecture/ncnn-super-resolution.md` - 超分辨率实现
 - `docs/architecture/local-recommendation-research-2026-11.md` - 本地推荐重写与评估/模型调研记录
+- `docs/architecture/chapter-read-semantics-2026-12.md` - 章节“已读”口径（详情页文案、章数角标、未读章数排序与追踪的统一判定，及与 Kotatsu-Redo 的差异）
 - `docs/unified_source_management.md` - 源管理 UI 重构方案（草案）
 - `.github/RELEASE_GUIDE.md` - 发布指南
 

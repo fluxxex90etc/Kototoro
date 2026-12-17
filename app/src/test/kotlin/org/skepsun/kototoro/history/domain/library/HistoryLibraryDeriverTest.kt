@@ -1,14 +1,27 @@
 package org.skepsun.kototoro.history.domain.library
 
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.skepsun.kototoro.core.model.ContentSource
 import org.skepsun.kototoro.core.model.GlobalTagBlacklist
+import org.skepsun.kototoro.core.os.NetworkState
+import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.explore.ui.model.BrowseGroupTab
+import org.skepsun.kototoro.history.domain.HistoryListQuickFilter
 import org.skepsun.kototoro.history.domain.buildHistorySnapshotFilterOptions
+import org.skepsun.kototoro.explore.data.SourcePreset
+import org.skepsun.kototoro.history.ui.HistorySourcePresetFilter
+import org.skepsun.kototoro.history.ui.HistorySourcePresetNotice
+import org.skepsun.kototoro.history.ui.historySourcePresetNotice
 import org.skepsun.kototoro.list.domain.ListFilterOption
 import org.skepsun.kototoro.list.domain.toCriteria
 import org.skepsun.kototoro.list.domain.ListSortOrder
+import org.skepsun.kototoro.parsers.model.ContentTag
 import org.skepsun.kototoro.parsers.model.ContentType
 
 /**
@@ -39,6 +52,63 @@ class HistoryLibraryDeriverTest {
         val sources = options.filterIsInstance<ListFilterOption.Source>()
         assertEquals(listOf("Drama", "Action", "Offline"), tags.map { it.tag.title })
         assertEquals(listOf("TEST", "LOCAL"), sources.map { it.mangaSource.name })
+    }
+
+    @Test
+    fun `auto tags are capped by frequency with stable ties and source options are not capped`() {
+        val frequent = HistoryCardTag("Z frequently read", "frequent")
+        val tied = ('A'..'N').map { HistoryCardTag(it.toString(), "tag_$it") }
+        val rows = listOf(
+            row(1, tags = tied.reversed() + frequent),
+            row(2, tags = listOf(frequent)),
+        ) + (3L..16L).map { row(it, sourceName = "SOURCE_$it") }
+
+        val options = buildHistorySnapshotFilterOptions(rows)
+        val tags = options.filterIsInstance<ListFilterOption.Tag>()
+        assertEquals(listOf(frequent.title) + tied.take(2).map { it.title }, tags.map { it.tag.title })
+        assertEquals(15, options.filterIsInstance<ListFilterOption.Source>().size)
+        assertEquals(tags, buildHistorySnapshotFilterOptions(rows.reversed()).filterIsInstance<ListFilterOption.Tag>())
+    }
+
+    @Test
+    fun `a selected tag outside automatic suggestions stays checked and removable`() = runTest {
+        val settings = mockk<AppSettings>(relaxed = true) {
+            every { isQuickFilterEnabled } returns true
+        }
+        val network = mockk<NetworkState> { every { hasNetwork } returns true }
+        val filter = HistoryListQuickFilter(settings, network)
+        filter.acceptSnapshot(HistorySnapshot.Empty)
+        val tag = ListFilterOption.Tag(ContentTag("Rare", "rare", ContentSource("TEST")))
+
+        filter.setFilterOption(tag, true)
+        val checked = filter.filterItem(filter.appliedOptions.value)?.items.orEmpty().single { it.data == tag }
+        assertTrue(checked.isChecked)
+
+        filter.toggleFilterOption(tag)
+        assertTrue(filter.filterItem(filter.appliedOptions.value)?.items.orEmpty().none { it.data == tag })
+    }
+
+    @Test
+    fun `the preset notice appears only while the preset hides history and survives bypassing`() {
+        val rows = listOf(row(1, sourceName = "IN"), row(2, sourceName = "OUT"), row(3, sourceName = "OUT"))
+        val preset = SourcePreset(7L, "English", setOf("en"), setOf("IN", "OUT"), 0L, 0)
+        assertNull(historySourcePresetNotice(rows, HistorySourcePresetFilter()))
+        assertNull(historySourcePresetNotice(rows, HistorySourcePresetFilter(preset)))
+
+        val narrow = preset.copy(sources = setOf("IN"))
+        assertEquals(
+            HistorySourcePresetNotice("English", hiddenCount = 2, isBypassed = false),
+            historySourcePresetNotice(rows, HistorySourcePresetFilter(narrow)),
+        )
+        val bypassed = HistorySourcePresetFilter(narrow, bypassedPresetId = narrow.id)
+        assertEquals(null, bypassed.sources)
+        assertEquals(
+            HistorySourcePresetNotice("English", hiddenCount = 2, isBypassed = true),
+            historySourcePresetNotice(rows, bypassed),
+        )
+        // Switching to another preset re-applies it: the bypass belongs to one preset.
+        val other = HistorySourcePresetFilter(narrow.copy(id = 8L), bypassedPresetId = narrow.id)
+        assertEquals(setOf("IN"), other.sources)
     }
 
     private fun row(
@@ -166,6 +236,22 @@ class HistoryLibraryDeriverTest {
             listOf(2L, 1L),
             HistoryLibraryDeriver.derive(input(rows, order = ListSortOrder.UNREAD)).visibleRows.map { it.entityId },
         )
+    }
+
+    @Test
+    fun `remaining chapters order uses saved progress only when cached chapter count is unavailable`() {
+        val rows = listOf(
+            row(1, percent = 0.9f).copy(cachedUnreadChapterCount = 20),
+            row(2, percent = 0.1f).copy(chaptersCount = 10),
+            row(3, percent = 1f).copy(chaptersCount = 0),
+            row(4, percent = 0.5f).copy(chaptersCount = 0),
+        )
+
+        fun orderOf(order: ListSortOrder) =
+            HistoryLibraryDeriver.derive(input(rows, order = order)).visibleRows.map { it.entityId }
+
+        assertEquals(listOf(1L, 2L, 3L, 4L), orderOf(ListSortOrder.UNREAD_CHAPTERS))
+        assertEquals(listOf(3L, 2L, 1L, 4L), orderOf(ListSortOrder.UNREAD_CHAPTERS_ASC))
     }
 
     @Test

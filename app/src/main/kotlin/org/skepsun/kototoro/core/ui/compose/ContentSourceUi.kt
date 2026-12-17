@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
@@ -30,7 +31,9 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dagger.hilt.android.EntryPointAccessors
 import org.skepsun.kototoro.R
+import org.skepsun.kototoro.cloudstream.model.CloudstreamSource
 import org.skepsun.kototoro.core.BaseApp
+import org.skepsun.kototoro.core.db.entity.JsonSourceEntity
 import org.skepsun.kototoro.core.exceptions.resolve.CaptchaHandler.Companion.suppressCaptchaErrors
 import org.skepsun.kototoro.core.jsonsource.JsonSourceListSource
 import org.skepsun.kototoro.core.model.getLocale
@@ -54,7 +57,8 @@ private data class ContentSourceResolutionSnapshot(
     val aniyomiChanges: Int,
     val ireaderChanges: Int,
     val tsundokuChanges: Int,
-    val jsonSources: Map<String, ContentSource>,
+    val cloudstreamSources: Map<String, CloudstreamSource>,
+    val jsonSources: Map<String, JsonSourceEntity>,
     /** sourceKey -> display name for sources whose extension is gone (e.g. imported backups). */
     val originNames: Map<String, String> = emptyMap(),
 )
@@ -79,11 +83,15 @@ fun ContentSourceResolutionProvider(content: @Composable () -> Unit) {
     val aniyomiChanges by entryPoint.aniyomiExtensionManager().changes.collectAsStateWithLifecycle()
     val ireaderChanges by entryPoint.ireaderExtensionManager().changes.collectAsStateWithLifecycle()
     val tsundokuChanges by entryPoint.tsundokuExtensionManager().changes.collectAsStateWithLifecycle()
+    val cloudstreamSources by entryPoint.cloudstreamRuntimeManager().sources.collectAsStateWithLifecycle()
+    val cloudstreamSourcesByName = remember(cloudstreamSources) {
+        cloudstreamSources.associateBy { it.name }
+    }
     val jsonSourceEntities by entryPoint.jsonSourceManager()
         .observeAllJsonSources()
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val jsonSources = remember(jsonSourceEntities) {
-        jsonSourceEntities.associate { entity -> entity.id to JsonContentSource(entity) }
+        jsonSourceEntities.associateBy { it.id }
     }
     val originNames by entryPoint.database().get()
         .getSourceOriginsDao()
@@ -99,6 +107,7 @@ fun ContentSourceResolutionProvider(content: @Composable () -> Unit) {
         aniyomiChanges,
         ireaderChanges,
         tsundokuChanges,
+        cloudstreamSourcesByName,
         jsonSources,
         originNamesMap,
     ) {
@@ -107,6 +116,7 @@ fun ContentSourceResolutionProvider(content: @Composable () -> Unit) {
             aniyomiChanges = aniyomiChanges,
             ireaderChanges = ireaderChanges,
             tsundokuChanges = tsundokuChanges,
+            cloudstreamSources = cloudstreamSourcesByName,
             jsonSources = jsonSources,
             originNames = originNamesMap,
         )
@@ -130,6 +140,9 @@ fun rememberResolvedContentSource(source: ContentSource): ContentSource {
     }
     val context = LocalContext.current
     val sharedSnapshot = LocalContentSourceResolutionSnapshot.current
+    if (name.startsWith("CLOUDSTREAM_") && sharedSnapshot != null) {
+        return sharedSnapshot.cloudstreamSources[name] ?: source
+    }
     val entryPoint = remember(context) {
         EntryPointAccessors.fromApplication(
             context.applicationContext,
@@ -144,25 +157,30 @@ fun rememberResolvedContentSource(source: ContentSource): ContentSource {
         ?: entryPoint.ireaderExtensionManager().changes.value
     val tsundokuChanges = sharedSnapshot?.tsundokuChanges
         ?: entryPoint.tsundokuExtensionManager().changes.value
-    val jsonKey = remember(name) {
-        name.takeIf { it.startsWith("JSON_") }
-    }
-    val resolvedJsonSource = jsonKey?.let { key -> sharedSnapshot?.jsonSources?.get(key) }
+    val jsonEntity = sharedSnapshot?.jsonSources?.get(name)
     return remember(
         name,
         mihonChanges,
         aniyomiChanges,
         ireaderChanges,
         tsundokuChanges,
-        resolvedJsonSource?.name,
-        resolvedJsonSource?.javaClass?.name,
+        jsonEntity,
     ) {
         when {
-            resolvedJsonSource != null -> resolvedJsonSource
+            jsonEntity != null -> JsonContentSource(jsonEntity)
             else -> resolveDynamicContentSource(source, entryPoint) ?: source
         }
     }
 }
+
+/**
+ * `source_origins` display names by source key, for titles that are built outside a per-source
+ * composable (lists, joined strings). Empty outside a [ContentSourceResolutionProvider].
+ */
+@Composable
+@ReadOnlyComposable
+fun currentSourceOriginNames(): Map<String, String> =
+    LocalContentSourceResolutionSnapshot.current?.originNames.orEmpty()
 
 /**
  * Display name persisted in `source_origins` for sources whose extension is not
@@ -185,23 +203,19 @@ private fun rememberOriginDisplayName(source: ContentSource): String? {
 @Composable
 fun rememberResolvedSourceTitle(source: ContentSource): String {
     val context = LocalContext.current
-    val entryPoint = remember(context) {
-        EntryPointAccessors.fromApplication(
-            context.applicationContext,
-            BaseApp.BaseAppEntryPoint::class.java,
-        )
-    }
     val resolvedSource = rememberResolvedContentSource(source)
     val originName = rememberOriginDisplayName(source)
     val unresolved = resolvedSource === source
-    return remember(source.name, resolvedSource.javaClass.name, originName, unresolved) {
+    return remember(
+        context,
+        resolvedSource,
+        (resolvedSource as? JsonContentSource)?.entity,
+        originName,
+        unresolved,
+    ) {
         when {
             unresolved && originName != null -> originName
-            else -> resolveSourceTitleForUi(
-                context = context,
-                source = resolvedSource,
-                entryPoint = entryPoint,
-            )
+            else -> resolveSourceTitleForUi(context, resolvedSource)
         }
     }
 }

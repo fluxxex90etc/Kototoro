@@ -1,5 +1,6 @@
 package org.skepsun.kototoro.favourites.ui.compose
 
+import androidx.compose.animation.EnterExitState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
@@ -29,6 +30,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
@@ -42,6 +45,8 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.model.FavouriteCategory.Companion.NO_ID
 import org.skepsun.kototoro.core.nav.AppRouter
@@ -54,6 +59,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
 import org.skepsun.kototoro.core.ui.buttons.TextButton
+import org.skepsun.kototoro.core.ui.compose.LocalGlassDetailsMotion
+import org.skepsun.kototoro.core.ui.compose.LocalNavAnimatedVisibilityScope
 import org.skepsun.kototoro.core.ui.progress.CircularProgressIndicator
 import org.skepsun.kototoro.explore.ui.model.BrowseGroupTab
 import org.skepsun.kototoro.explore.ui.model.SourceTag
@@ -87,6 +94,7 @@ fun KototoroFavoritesHostRoute(
     registerFilterCallback: Boolean = true,
     refreshGeneration: Int = 0,
     onTopBarOverrideChanged: (TopBarOverrideState?) -> Unit = {},
+    onBulkTrackingLinkSelection: ((Set<Long>) -> Unit)? = null,
     viewModel: FavouritesContainerViewModel = hiltViewModel(),
     /**
      * When the favourites page is hosted inside the main shell, the shell registers the
@@ -112,6 +120,7 @@ fun KototoroFavoritesHostRoute(
     val selectedSourceTags by globalState.selectedSourceTags.collectAsStateWithLifecycle()
     val allFavoritesSortOrder by viewModel.allFavoritesSortOrder.collectAsStateWithLifecycle()
     val libraryQuery by viewModel.libraryQuery.collectAsStateWithLifecycle()
+    val isVideoScope by viewModel.isVideoScope.collectAsStateWithLifecycle()
 
     // The top-bar filter popup is opened from the shared shell chrome, outside this route,
     // so the active category's list host (already created by the pager page) is handed over
@@ -216,6 +225,7 @@ fun KototoroFavoritesHostRoute(
     // doubles as this page's main-content anchor; without it their DOWN fell to the navigation rail.
     PublishMainContentFocusAnchor(requester = contentTopFocusRequester)
     val activeListHost = activeCategoryId?.let { categoryId -> viewModel.listHost(categoryId) }
+    val videoSortLabels = activeListHost?.isVideoContent?.collectAsStateWithLifecycle()?.value ?: isVideoScope
     LaunchedEffect(activeListHost) {
         if (activeListHost != null && resolvedActiveFavouritesHostRef.value !== activeListHost) {
             resolvedActiveFavouritesHostRef.value = activeListHost
@@ -280,6 +290,7 @@ fun KototoroFavoritesHostRoute(
         compactTabsState,
         effectiveChildTopBarOverrideState,
         selectedSortOrder,
+        videoSortLabels,
         activeCategoryId,
     ) {
         LayeredTopBarOverrideState(
@@ -287,6 +298,7 @@ fun KototoroFavoritesHostRoute(
             contextualOverrideState = effectiveChildTopBarOverrideState,
             keepTabsExpandedWhenCollapsed = true,
             sortOrders = ListSortOrder.favourites(activeCategoryId ?: NO_ID),
+            videoSortLabels = videoSortLabels,
             selectedSortOrder = selectedSortOrder,
             onSortOrderSelected = { order ->
                 viewModel.setSortOrder(activeCategoryId ?: NO_ID, order)
@@ -356,10 +368,28 @@ fun KototoroFavoritesHostRoute(
         Box(
             modifier = Modifier.fillMaxSize(),
         ) {
+                // Only the current category participates in the shared return.
+                // Defer adjacent-page preloading briefly after the return settles so
+                // pager cache measurement does not collide with final landing / disposal,
+                // while still waking immediately if the user starts swiping categories.
+                val restoringList = LocalGlassDetailsMotion.current?.scene != null &&
+                    LocalNavAnimatedVisibilityScope.current?.transition?.currentState == EnterExitState.PreEnter
+                var deferAdjacentPages by remember { mutableStateOf(restoringList) }
+                LaunchedEffect(restoringList, pagerState) {
+                    if (restoringList) {
+                        deferAdjacentPages = true
+                    } else if (deferAdjacentPages) {
+                        withTimeoutOrNull(180L) {
+                            snapshotFlow { pagerState.isScrollInProgress }.first { it }
+                        }
+                        withFrameNanos { }
+                        deferAdjacentPages = false
+                    }
+                }
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize(),
-                    beyondViewportPageCount = 1,
+                    beyondViewportPageCount = if (restoringList || deferAdjacentPages) 0 else 1,
                     key = { page ->
                         val categoryId = displayCategories.getOrNull(page)?.id ?: page.toLong()
                         "${categoryId}_$refreshGeneration"
@@ -394,6 +424,8 @@ fun KototoroFavoritesHostRoute(
                         libraryQuery = libraryQuery,
                         onClearLibraryQuery = viewModel::clearLibraryQuery,
                         quickFilterFocusRequester = contentTopFocusRequester?.takeIf { enabled },
+                        isVideoScope = isVideoScope,
+                        onBulkTrackingLinkSelection = onBulkTrackingLinkSelection,
                     )
                 }
             }
@@ -426,6 +458,7 @@ internal fun FavoritesFilterPanelRoute(
     val sourceTagEntries by containerViewModel.availableSourceTags.collectAsStateWithLifecycle()
     val isInlineQuickFilterEnabled by containerViewModel.isQuickFilterEnabled.collectAsStateWithLifecycle()
     val isShelfEnabled by containerViewModel.isShelfEnabled.collectAsStateWithLifecycle()
+    val isVideoScope by containerViewModel.isVideoScope.collectAsStateWithLifecycle()
 
     FavoritesFilterPanelContent(
         quickFilter = quickFilter,
@@ -447,5 +480,6 @@ internal fun FavoritesFilterPanelRoute(
         isShelfEnabled = isShelfEnabled,
         onShelfEnabledChange = containerViewModel::setShelfEnabled,
         close = close,
+        isVideoScope = isVideoScope,
     )
 }

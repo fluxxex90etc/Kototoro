@@ -19,6 +19,7 @@ import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.prefs.observeAsFlow
 import org.skepsun.kototoro.core.prefs.observeAsStateFlow
 import org.skepsun.kototoro.favourites.domain.library.FavouritesCardMapper
+import org.skepsun.kototoro.favourites.domain.library.favouriteFolderNames
 import org.skepsun.kototoro.favourites.ui.list.FavouritesListHost
 import org.skepsun.kototoro.list.ui.ContentActionHostRequest
 import org.skepsun.kototoro.local.data.LocalStorageChanges
@@ -155,6 +156,13 @@ class FavouritesContainerViewModel @Inject constructor(
         spaceGroupTab = spaceBinding.groupTab,
         coroutineScope = viewModelScope + Dispatchers.Default,
     )
+    /**
+     * Whether the page is scoped to video (the anime space, or the video group tab), so the
+     * "continue reading" shelf and its toggle say "continue watching" instead.
+     */
+    val isVideoScope = currentGroupTab.map { it == BrowseGroupTab.Video }
+        .stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, currentGroupTab.value == BrowseGroupTab.Video)
+
     override fun bindSpace(spaceId: org.skepsun.kototoro.space.domain.SpaceId?) = spaceBinding.bindSpace(spaceId)
     val selectedSourceTags = globalFavoritesState.selectedSourceTags
     val availableSourceTags = flowOf(SourceTag.quickFilterEntries.toSet())
@@ -416,6 +424,102 @@ class FavouritesContainerViewModel @Inject constructor(
         )
 
     internal fun resolveSelectionToMangaIds(ids: Set<Long>): Set<Long> = expandToMangaIds(ids)
+
+    // ------------------------------------------------------------ folders
+
+    internal fun folderCountText(count: Int): String =
+        appContext.resources.getQuantityString(R.plurals.favourites_folder_works, count, count)
+
+    /** The folder names of [categoryId], for the "move to folder" picker. */
+    internal fun folderNames(categoryId: Long): List<String> =
+        favouriteFolderNames(libraryState.value.membershipsByCategory[categoryId].orEmpty())
+
+    /** Whether any of [ids] (entity ids) sits in a folder of [categoryId]. */
+    internal fun isInFolder(categoryId: Long, ids: Collection<Long>): Boolean {
+        val memberships = libraryState.value.membershipsByCategory[categoryId].orEmpty()
+        return memberships.any { it.folder != null && it.entityId in ids }
+    }
+
+    internal fun moveToFolder(categoryId: Long, ids: Set<Long>, folder: String?) {
+        if (ids.isEmpty() || categoryId == NO_ID) return
+        launchJob(Dispatchers.Default) {
+            favouritesRepository.setFolder(categoryId, expandToMangaIds(ids), folder)
+        }
+    }
+
+    internal val folderSortPrefs: StateFlow<org.skepsun.kototoro.favourites.domain.library.FavouriteFolderSortPrefs> =
+        settings.observe(
+            AppSettings.KEY_FAVOURITES_FOLDER_SORT_ORDERS,
+            AppSettings.KEY_FAVOURITES_FOLDER_MANUAL_ORDERS,
+        ).map { settings.favouritesFolderSortPrefs }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, settings.favouritesFolderSortPrefs)
+
+    internal fun folderSortOrder(categoryId: Long, folder: String): ListSortOrder? =
+        folderSortPrefs.value.orderOf(categoryId, folder)
+
+    internal fun setFolderSortOrder(categoryId: Long, folder: String, order: ListSortOrder?) {
+        if (categoryId == NO_ID) return
+        val current = settings.favouritesFolderSortPrefs
+        settings.favouritesFolderSortPrefs = if (order == ListSortOrder.MANUAL && current.manualOrderOf(categoryId, folder).isEmpty()) {
+            val currentIds = currentFolderMemberIds(categoryId, folder, current)
+            current.withManualOrder(categoryId, folder, currentIds)
+        } else {
+            current.withOrder(categoryId, folder, order)
+        }
+    }
+
+    internal fun folderOrderItems(categoryId: Long, folder: String): List<org.skepsun.kototoro.core.ui.compose.ReorderItem> {
+        val state = libraryState.value
+        val prefs = folderSortPrefs.value
+        val orderedIds = currentFolderMemberIds(categoryId, folder, prefs)
+        return orderedIds.mapNotNull { id ->
+            state.rowsByEntityId[id]?.let { row ->
+                org.skepsun.kototoro.core.ui.compose.ReorderItem(
+                    key = id.toString(),
+                    title = row.overrideTitle ?: row.title,
+                )
+            }
+        }
+    }
+
+    internal suspend fun saveFolderOrder(categoryId: Long, folder: String, ids: List<String>) {
+        if (categoryId == NO_ID) return
+        val current = settings.favouritesFolderSortPrefs
+        val currentIds = currentFolderMemberIds(categoryId, folder, current)
+        val merged = org.skepsun.kototoro.core.util.mergeManualOrder(currentIds, ids.map(String::toLong))
+        settings.favouritesFolderSortPrefs = current.withManualOrder(categoryId, folder, merged)
+    }
+
+    private fun currentFolderMemberIds(
+        categoryId: Long,
+        folder: String,
+        prefs: org.skepsun.kototoro.favourites.domain.library.FavouriteFolderSortPrefs,
+    ): List<Long> {
+        val state = libraryState.value
+        val memberships = state.membershipsByCategory[categoryId].orEmpty()
+        val folderById = memberships.mapNotNull { m -> m.folder?.let { m.entityId to it } }.toMap()
+        val rawIds = org.skepsun.kototoro.favourites.domain.library.groupFavouriteFolders(
+            state.visibleIdsByCategory[categoryId].orEmpty(),
+        ) { folderById[it] }
+            .filterIsInstance<org.skepsun.kototoro.favourites.domain.library.FavouriteFolderEntry.Folder>()
+            .firstOrNull { it.name == folder }?.ids.orEmpty()
+        return org.skepsun.kototoro.favourites.domain.library.sortFavouriteFolderIds(
+            ids = rawIds,
+            order = prefs.orderOf(categoryId, folder),
+            manualOrder = prefs.manualOrderOf(categoryId, folder),
+            rowsByEntityId = state.rowsByEntityId,
+            memberships = memberships,
+            pinnedIds = state.pinnedIdsByCategory[categoryId].orEmpty(),
+        )
+    }
+
+    internal fun renameFolder(categoryId: Long, oldName: String, newName: String?) {
+        if (categoryId == NO_ID) return
+        settings.favouritesFolderSortPrefs = settings.favouritesFolderSortPrefs.renameFolder(categoryId, oldName, newName)
+        launchJob(Dispatchers.Default) {
+            favouritesRepository.renameFolder(categoryId, oldName, newName)
+        }
+    }
 
     /**
      * Pull-to-refresh entry point: requests a new-chapter update check through the shared

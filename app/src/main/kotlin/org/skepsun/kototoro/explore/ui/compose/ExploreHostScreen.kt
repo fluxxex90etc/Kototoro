@@ -6,9 +6,11 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
@@ -20,10 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -46,16 +48,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.yield
@@ -91,6 +92,7 @@ import org.skepsun.kototoro.list.ui.model.EmptyHint
 import org.skepsun.kototoro.list.ui.model.ListModel
 import org.skepsun.kototoro.list.ui.model.LoadingState
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerService
+import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteCategory
 
 private const val BrowseLoadMoreBuffer = 4
 private val BrowseHeroContentOverlap = 56.dp
@@ -107,16 +109,14 @@ private data class ExploreScreenPrefs(
     val isBrowseTrackingRecommendationsEnabled: Boolean,
     val isBrowseMoreTrackingRecommendationsEnabled: Boolean,
     val panoramaCoverBlur: Int,
+    val sourceRows: Int,
+    val sourcePills: Boolean,
+    val stackCategories: Boolean,
 )
 
 internal data class SourceQuickAccessGroup(
     val title: String?,
     val sources: List<ContentSourceItem>,
-)
-
-internal data class SourceQuickAccessRows(
-    val title: String?,
-    val rows: List<List<ContentSourceItem>>,
 )
 
 private data class BrowseSourceItems(
@@ -142,38 +142,38 @@ private fun prepareBrowseSourceItems(items: List<ListModel>): BrowseSourceItems 
     )
 }
 
-private data class BrowseShowcaseRow(
+internal data class BrowseShowcaseRow(
     val row: DiscoverCarouselRow,
     val items: List<ContentListModel>,
 )
 
-private data class BrowseDiscoverItems(
+internal data class BrowsePopularRanking(
+    val category: TrackingSiteCategory,
+    val items: List<ContentListModel>,
+) {
+    fun itemKey(item: ContentListModel): String = "popular_${category.id}_${item.id}"
+}
+
+internal data class BrowseDiscoverItems(
     val heroRow: DiscoverCarouselRow?,
     val heroItems: List<ContentListModel>,
     val showcaseRows: List<BrowseShowcaseRow>,
-    val popularItems: List<ContentListModel>,
+    val popularRankings: List<BrowsePopularRanking>,
     val isLoadingOnly: Boolean,
 )
 
-private fun prepareBrowseDiscoverItems(items: List<ListModel>): BrowseDiscoverItems {
-    val carouselRows = ArrayList<DiscoverCarouselRow>()
-    var isLoadingOnly = items.size <= 1
-    if (isLoadingOnly) {
-        isLoadingOnly = items.any { it is LoadingState }
-    }
-    items.forEach { item ->
-        if (item is DiscoverCarouselRow) {
-            carouselRows += item
-        }
-    }
+// AniList, Shikimori and Simkl use a suffix, MyAnimeList uses bypopularity and TMDB prefixes the media type.
+private fun isPopularityCategory(id: String): Boolean =
+    id.endsWith("_popular") || id.endsWith("_bypopularity") || id.startsWith("tmdb_popular_")
 
+internal fun prepareBrowseDiscoverItems(items: List<ListModel>): BrowseDiscoverItems {
     var heroRow: DiscoverCarouselRow? = null
     var heroItems: List<ContentListModel> = emptyList()
     val showcaseCandidates = ArrayList<BrowseShowcaseRow>()
-    val popularItems = ArrayList<ContentListModel>()
-    val popularIds = HashSet<Long>()
+    val popularRows = linkedMapOf<String, Pair<TrackingSiteCategory, MutableList<ContentListModel>>>()
 
-    carouselRows.forEach { row ->
+    for (row in items) {
+        if (row !is DiscoverCarouselRow) continue
         val rowItems = row.items
             .asSequence()
             .filterIsInstance<ContentListModel>()
@@ -181,15 +181,12 @@ private fun prepareBrowseDiscoverItems(items: List<ListModel>): BrowseDiscoverIt
         if (heroRow == null && rowItems.isNotEmpty()) {
             heroRow = row
             heroItems = rowItems.take(6)
-        } else {
-            if (rowItems.isNotEmpty()) {
-                showcaseCandidates += BrowseShowcaseRow(row = row, items = rowItems.take(12))
-            }
-            rowItems.forEach { item ->
-                if (popularIds.add(item.id)) {
-                    popularItems += item
-                }
-            }
+        } else if (rowItems.isNotEmpty()) {
+            showcaseCandidates += BrowseShowcaseRow(row = row, items = rowItems.take(12))
+        }
+        if (rowItems.isNotEmpty() && isPopularityCategory(row.category.id)) {
+            val (_, ranking) = popularRows.getOrPut(row.category.id) { row.category to mutableListOf() }
+            ranking += rowItems
         }
     }
 
@@ -197,8 +194,11 @@ private fun prepareBrowseDiscoverItems(items: List<ListModel>): BrowseDiscoverIt
         heroRow = heroRow,
         heroItems = heroItems,
         showcaseRows = showcaseCandidates,
-        popularItems = popularItems,
-        isLoadingOnly = isLoadingOnly,
+        // Independent endpoints have independent ranks and may reuse numeric IDs (e.g. MAL manga vs anime).
+        popularRankings = popularRows.values.map { (category, itemsInCategory) ->
+            BrowsePopularRanking(category, itemsInCategory.distinctBy { it.id })
+        },
+        isLoadingOnly = items.singleOrNull() is LoadingState,
     )
 }
 
@@ -236,8 +236,10 @@ fun KototoroExploreHostRoute(
     onSourceSelectionTopBarChanged: (ExploreSourceSelectionTopBarState?) -> Unit = {},
     onNavigateToDetails: ((DetailsOrigin, String?) -> Unit)? = null,
     onOpenSourceList: ((org.skepsun.kototoro.parsers.model.ContentSource) -> Unit)? = null,
+    modifier: Modifier = Modifier,
 ) {
     val sourceItems by exploreViewModel.content.collectAsStateWithLifecycle()
+    val confirmedEmptySources by exploreViewModel.confirmedEmptySources.collectAsStateWithLifecycle()
     val tvBoxRepositorySelection by exploreViewModel.tvBoxRepositorySelection.collectAsStateWithLifecycle()
     val discoverItems by discoverViewModel.content.collectAsStateWithLifecycle()
     val isDiscoverLoading by discoverViewModel.isLoading.collectAsStateWithLifecycle()
@@ -276,6 +278,9 @@ fun KototoroExploreHostRoute(
         AppSettings.KEY_BROWSE_TRACKING_RECOMMENDATIONS,
         AppSettings.KEY_BROWSE_MORE_TRACKING_RECOMMENDATIONS,
         AppSettings.KEY_PANORAMA_BLUR,
+        AppSettings.KEY_EXPLORE_SOURCE_ROWS,
+        AppSettings.KEY_EXPLORE_SOURCE_PILLS,
+        AppSettings.KEY_EXPLORE_STACK_CATEGORIES,
     ) {
         ExploreScreenPrefs(
             gridScale = gridSizeOf(org.skepsun.kototoro.list.ui.ListDisplaySection.BROWSE) / 100f,
@@ -284,12 +289,22 @@ fun KototoroExploreHostRoute(
             isBrowseTrackingRecommendationsEnabled = isBrowseTrackingRecommendationsEnabled,
             isBrowseMoreTrackingRecommendationsEnabled = isBrowseMoreTrackingRecommendationsEnabled,
             panoramaCoverBlur = panoramaCoverBlur,
+            sourceRows = exploreSourceRows,
+            sourcePills = exploreSourcePills,
+            stackCategories = exploreStackCategories,
         )
+    }
+    val sourceRowsLimit = screenPrefs.sourceRows
+    val sourceCollapsedLines = if (sourceRowsLimit == AppSettings.EXPLORE_SOURCE_ROWS_ALL) {
+        Int.MAX_VALUE
+    } else {
+        sourceRowsLimit
     }
     val gridScale = screenPrefs.gridScale
     val panoramaCoverBlur = screenPrefs.panoramaCoverBlur
     val isSourcesGroupedByLanguage = screenPrefs.isSourcesGroupedByLanguage
     val browseListMode = screenPrefs.browseListMode
+    val useSourcePills = !browseListMode.isGrid || screenPrefs.sourcePills
     val isBrowseTrackingRecommendationsEnabled = screenPrefs.isBrowseTrackingRecommendationsEnabled
     val isBrowseMoreTrackingRecommendationsEnabled = screenPrefs.isBrowseMoreTrackingRecommendationsEnabled
     val posterStyle = remember(gridScale) { compactPosterRailCardStyle(gridScale) }
@@ -301,6 +316,7 @@ fun KototoroExploreHostRoute(
     val browseHeroHeightPx = with(density) { browseHeroHeight.toPx() }
     // 实时读取 LazyColumn 第一个 item 的滚动偏移，驱动 Hero 跟随滚动
     var selectedSourceIds by rememberSaveable { mutableStateOf(emptySet<Long>()) }
+    var selectedShowcaseId by rememberSaveable { mutableStateOf<String?>(null) }
     val hapticFeedback = LocalHapticFeedback.current
     val browseSourceItems = remember(sourceItems) {
         prepareBrowseSourceItems(sourceItems)
@@ -319,7 +335,7 @@ fun KototoroExploreHostRoute(
     val shouldShowMoreTrackingRecommendations = isBrowseTrackingRecommendationsEnabled &&
         isBrowseMoreTrackingRecommendationsEnabled
     val showcaseRows = if (shouldShowMoreTrackingRecommendations) browseDiscoverItems.showcaseRows else emptyList()
-    val popularItems = if (shouldShowMoreTrackingRecommendations) browseDiscoverItems.popularItems else emptyList()
+    val popularRankings = if (shouldShowMoreTrackingRecommendations) browseDiscoverItems.popularRankings else emptyList()
     val isSourcesLoadingOnly = browseSourceItems.isLoadingOnly
     val sourcesEmptyHint = browseSourceItems.emptyHint
     val isDiscoverLoadingOnly = browseDiscoverItems.isLoadingOnly
@@ -333,7 +349,7 @@ fun KototoroExploreHostRoute(
     val isBrowseContentReady = sources.isNotEmpty() ||
         heroItems.isNotEmpty() ||
         showcaseRows.isNotEmpty() ||
-        popularItems.isNotEmpty()
+        popularRankings.isNotEmpty()
     val currentSourceTrace by rememberUpdatedState(sourceItems.size to sources.size)
     LaunchedEffect(sourceItems, discoverItems, isDiscoverLoading) {
         traceExploreRoute {
@@ -370,48 +386,17 @@ fun KototoroExploreHostRoute(
     val sourceMetrics = remember(gridScale) { sourceQuickAccessMetrics(gridScale) }
     val sourceGridStartPadding = contentPadding.calculateStartPadding(layoutDirection) + SourceGridHorizontalPadding
     val sourceGridEndPadding = contentPadding.calculateEndPadding(layoutDirection) + SourceGridHorizontalPadding
-    var isSourcesExpanded by rememberSaveable(sources.size, browseListMode, isSourcesGroupedByLanguage) {
+    var isSourcesExpanded by rememberSaveable(
+        browseListMode.isGrid, isSourcesGroupedByLanguage, sourceRowsLimit, screenPrefs.sourcePills,
+    ) {
         mutableStateOf(false)
     }
-    val sourceContentWidth = remember(
-        configuration.screenWidthDp,
-        sourceGridStartPadding,
-        sourceGridEndPadding,
-    ) {
-        configuration.screenWidthDp.dp - sourceGridStartPadding - sourceGridEndPadding
-    }
-    val systemFontScale = LocalDensity.current.fontScale
-    val sourceColumns = remember(sourceContentWidth, sourceMetrics, browseListMode, systemFontScale) {
-        calculateSourceGridColumns(
-            availableWidth = sourceContentWidth,
-            metrics = sourceMetrics,
-            browseListMode = browseListMode,
-            fontScale = systemFontScale,
-        )
-    }
-    val sourceCollapsedVisibleCount = remember(sourceColumns) { sourceColumns * 5 }
     val sourceGroups = remember(sources, isSourcesGroupedByLanguage, context) {
         sources.toQuickAccessGroups(
             isGroupedByLanguage = isSourcesGroupedByLanguage,
             context = context,
         )
     }
-    val shouldForceSourcesExpanded = !shouldShowMoreTrackingRecommendations
-    val areSourcesExpanded = shouldForceSourcesExpanded || isSourcesExpanded
-    val visibleSourceGroups = remember(sourceGroups, sourceCollapsedVisibleCount, areSourcesExpanded) {
-        sourceGroups.takeVisibleSourceGroups(
-            maxSources = if (areSourcesExpanded) Int.MAX_VALUE else sourceCollapsedVisibleCount,
-        )
-    }
-    val visibleSourceRows = remember(visibleSourceGroups, sourceColumns) {
-        visibleSourceGroups.map { group ->
-            SourceQuickAccessRows(
-                title = group.title,
-                rows = group.sources.chunked(sourceColumns),
-            )
-        }
-    }
-    val hasMoreSources = !shouldForceSourcesExpanded && sources.size > sourceCollapsedVisibleCount
 
     BackHandler(enabled = selectedSourceIds.isNotEmpty()) {
         selectedSourceIds = emptySet()
@@ -628,12 +613,13 @@ fun KototoroExploreHostRoute(
         canRestoreBrowseScroll = false
     }
 
-    LaunchedEffect(listState, query, popularItems.size) {
-        if (query.isNotBlank() || popularItems.isEmpty()) {
+    LaunchedEffect(listState, query, popularRankings) {
+        val lastRanking = popularRankings.lastOrNull()
+        if (query.isNotBlank() || lastRanking == null) {
             return@LaunchedEffect
         }
         listState.maybeTriggerBrowseLoadMore(
-            itemCount = popularItems.size,
+            thresholdKeys = lastRanking.items.takeLast(BrowseLoadMoreBuffer).mapTo(HashSet(), lastRanking::itemKey),
             isLoading = { currentDiscoverLoading.value },
             onLoadMore = discoverViewModel::loadNextPage,
         )
@@ -653,14 +639,28 @@ fun KototoroExploreHostRoute(
             clearFailedContentSourceIcons()
             discoverViewModel.refresh()
         },
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize(),
         indicatorTopInset = contentPadding,
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background),
         ) {
+            val sourceWidth = with(density) {
+                (constraints.maxWidth - sourceGridStartPadding.roundToPx() - sourceGridEndPadding.roundToPx())
+                    .coerceAtLeast(0).toDp()
+            }
+            val sourceSection = rememberSourceChipRows(
+                groups = sourceGroups,
+                availableWidth = sourceWidth,
+                isExpanded = isSourcesExpanded,
+                listMode = browseListMode,
+                gridScale = gridScale,
+                confirmedEmptySources = confirmedEmptySources,
+                collapsedLines = sourceCollapsedLines,
+                tileMetrics = sourceMetrics.takeUnless { useSourcePills },
+            )
             // ===== 内容流 =====
             LazyColumn(
                 state = listState,
@@ -679,19 +679,22 @@ fun KototoroExploreHostRoute(
                 }
 
                 sourceQuickAccessItems(
-                    metrics = sourceMetrics,
-                    browseListMode = browseListMode,
-                    columns = sourceColumns,
-                    visibleGroups = visibleSourceRows,
+                    section = sourceSection,
+                    isExpanded = isSourcesExpanded,
+                    gridScale = gridScale,
                     selectedSourceIds = selectedSourceIds,
                     startPadding = sourceGridStartPadding,
                     endPadding = sourceGridEndPadding,
-                    hasMoreSources = hasMoreSources,
-                    isExpanded = areSourcesExpanded,
                     topBackgroundOverlap = heroOverlapDp,
                     tvBoxRepositorySelection = tvBoxRepositorySelection,
                     onTvBoxRepositorySelected = exploreViewModel::selectTvBoxRepository,
-                    onToggleExpanded = { isSourcesExpanded = !isSourcesExpanded },
+                    onToggleExpanded = {
+                        val sourceHeaderIndex = if (shouldShowBrowseHero) 1 else 0
+                        if (isSourcesExpanded && listState.firstVisibleItemIndex > sourceHeaderIndex + 1) {
+                            listState.requestScrollToItem(sourceHeaderIndex)
+                        }
+                        isSourcesExpanded = !isSourcesExpanded
+                    },
                     onManageClick = appRouter::openManageSources,
                     onSourceClick = { source ->
                         if (selectedSourceIds.isNotEmpty()) {
@@ -709,6 +712,13 @@ fun KototoroExploreHostRoute(
                     item(key = "source_quick_access_loading", contentType = "source_quick_access_loading") {
                         BrowseSourcesSkeleton(
                             metrics = sourceMetrics,
+                            pills = useSourcePills,
+                            columns = calculateSourceGridColumns(
+                                availableWidth = sourceWidth,
+                                metrics = sourceMetrics,
+                                browseListMode = browseListMode,
+                                fontScale = density.fontScale,
+                            ).coerceAtMost(4),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(MaterialTheme.colorScheme.background)
@@ -738,58 +748,95 @@ fun KototoroExploreHostRoute(
                     }
                 }
 
-                items(
-                    items = showcaseRows,
-                    key = { "showcase_${it.row.category.id}" },
-                    contentType = { "showcase_row" },
-                ) { showcaseRow ->
-                    val row = showcaseRow.row
-                    if (showcaseRow.items.isNotEmpty()) {
-                        TrackingCategoryRow(
-                            rowKey = row.category.id,
-                            title = stringResource(row.category.nameResId),
-                            items = showcaseRow.items,
-                            posterStyle = posterStyle,
-                            modifier = Modifier.padding(horizontal = CompactTopBarHorizontalPadding, vertical = 5.dp),
-                            onItemClick = { item, sharedElementKey ->
-                                markBrowseDetailsNavigation()
-                                val didNavigate = openTrackingItem(
-                                    appRouter = appRouter,
-                                    discoverViewModel = discoverViewModel,
-                                    availableServices = availableServices,
-                                    item = item,
-                                    sharedElementKey = sharedElementKey,
-                                    onNavigateToDetails = onNavigateToDetails,
+                if (showcaseRows.isNotEmpty()) {
+                    val stacked = screenPrefs.stackCategories
+                    val visibleRows = if (stacked) showcaseRows else listOf(
+                        showcaseRows.firstOrNull { it.row.category.id == selectedShowcaseId } ?: showcaseRows.first(),
+                    )
+                    itemsIndexed(
+                        items = visibleRows,
+                        key = { _, row -> if (stacked) "category_${row.row.category.id}" else "showcase_tabs" },
+                        contentType = { _, _ -> "showcase" },
+                    ) { _, activeRow ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = CompactTopBarHorizontalPadding, vertical = 5.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (stacked) {
+                                    Text(
+                                        text = stringResource(activeRow.row.category.nameResId),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f).semantics { heading() },
+                                    )
+                                } else {
+                                    ExploreCategoryTabs(
+                                        tabs = showcaseRows.map { row ->
+                                            val category = row.row.category
+                                            ExploreCategoryTab(category.id, stringResource(category.nameResId))
+                                        },
+                                        selectedId = activeRow.row.category.id,
+                                        onSelect = { selectedShowcaseId = it },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                ExploreCategoriesMoreChip(
+                                    onClick = {
+                                        appRouter.openTrackingDiscoveryCategory(
+                                            activeService,
+                                            activeRow.row.category.id,
+                                            activeRow.row.category.nameResId,
+                                        )
+                                    },
                                 )
-                                if (!didNavigate) {
-                                    shouldRestoreBrowseScroll = false
-                                }
-                            },
-                            onMoreClick = {
-                                activeService?.let { service ->
-                                    appRouter.openTrackingDiscoveryCategory(service, row.category.id, row.category.nameResId)
-                                }
-                            },
-                        )
+                            }
+                            TrackingCategoryRow(
+                                rowKey = activeRow.row.category.id,
+                                title = stringResource(activeRow.row.category.nameResId),
+                                items = activeRow.items,
+                                posterStyle = posterStyle,
+                                onItemClick = { item, sharedElementKey ->
+                                    markBrowseDetailsNavigation()
+                                    val didNavigate = openTrackingItem(
+                                        appRouter = appRouter,
+                                        discoverViewModel = discoverViewModel,
+                                        availableServices = availableServices,
+                                        item = item,
+                                        sharedElementKey = sharedElementKey,
+                                        onNavigateToDetails = onNavigateToDetails,
+                                    )
+                                    if (!didNavigate) {
+                                        shouldRestoreBrowseScroll = false
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
 
-                if (popularItems.isNotEmpty()) {
-                    item(key = "popular_header") {
+                popularRankings.forEach { ranking ->
+                    item(key = "popular_header_${ranking.category.id}") {
                         BrowsePopularHeader(
-                            title = stringResource(R.string.popular),
+                            title = stringResource(ranking.category.nameResId),
                             modifier = Modifier.padding(horizontal = CompactTopBarHorizontalPadding, vertical = 5.dp),
                         )
                     }
                     itemsIndexed(
-                        items = popularItems,
-                        key = { _, item -> "popular_${item.id}" },
+                        items = ranking.items,
+                        key = { _, item -> ranking.itemKey(item) },
                         contentType = { _, _ -> "popular_item" },
                     ) { index, item ->
-                        val popularItemKey = "popular_${item.id}"
+                        val popularItemKey = ranking.itemKey(item)
                         VerticalRailAnimatedVisibility(
                             animationKey = popularItemKey,
-                            index = index + showcaseRows.size + 1,
+                            index = index + (if (showcaseRows.isNotEmpty()) 1 else 0) + 1,
                             listState = listState,
                             enableScrollLinkedAnimation = false,
                             scaleFactor = 0f,
@@ -797,7 +844,7 @@ fun KototoroExploreHostRoute(
                             val sharedElementKey = contentCoverSharedKey(
                                 item.manga.source.name,
                                 item.manga.coverUrl.orEmpty(),
-                                instanceKey = "explore_popular_${item.id}",
+                                instanceKey = "explore_$popularItemKey",
                             )
                             BrowsePopularListItem(
                                 item = item,
@@ -824,7 +871,7 @@ fun KototoroExploreHostRoute(
                     }
                 }
 
-                if (isDiscoverLoading && popularItems.isNotEmpty()) {
+                if (isDiscoverLoading && popularRankings.isNotEmpty()) {
                     item(key = "popular_loading") {
                         BrowsePopularLoadingSection(
                             posterStyle = posterStyle,
@@ -911,15 +958,14 @@ fun KototoroExploreHostRoute(
 }
 
 private suspend fun LazyListState.maybeTriggerBrowseLoadMore(
-    itemCount: Int,
+    thresholdKeys: Set<String>,
     isLoading: () -> Boolean,
     onLoadMore: () -> Unit,
 ) {
-    snapshotFlow { layoutInfo.visibleItemsInfo.lastOrNull()?.index }
-        .distinctUntilChanged()
-        .collect { lastVisibleIndex: Int? ->
-            val loading = isLoading()
-            if (lastVisibleIndex != null && !loading && lastVisibleIndex >= itemCount - BrowseLoadMoreBuffer) {
+    // Source rows can expand or reflow above the rankings, so match the ranking keys directly.
+    snapshotFlow { layoutInfo.visibleItemsInfo.lastOrNull { it.key in thresholdKeys }?.key }
+        .collect { visibleThresholdKey ->
+            if (visibleThresholdKey != null && !isLoading()) {
                 onLoadMore()
             }
         }

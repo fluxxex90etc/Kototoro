@@ -47,6 +47,8 @@ class NovelStyledText(
     val paragraphs: List<NovelParagraphStyle>,
     val spans: List<NovelStyleSpan>,
     val rubies: List<NovelRubySpan>,
+    val tables: List<NovelLayoutTable> = emptyList(),
+    val dividers: List<Int> = emptyList(),
 ) {
     /** The paragraph holding [offset], if any. */
     fun paragraphAt(offset: Int): NovelParagraphStyle? {
@@ -135,6 +137,8 @@ internal class NovelStyleSheet {
         }.sortedWith(compareBy({ it.specificity }, { it.order })).forEach { rule ->
             rule.declarations.forEach { (property, value) -> builder.apply(property, value) }
         }
+        // The legacy `align` attribute (`<p align="center">`), still common in web novel sources; inline CSS wins.
+        element.attribute("align")?.let { builder.apply("text-align", it.trim().lowercase()) }
         element.attribute("style")?.let { inline -> parseDeclarations(inline).forEach { (p, v) -> builder.apply(p, v) } }
         return builder.build()
     }

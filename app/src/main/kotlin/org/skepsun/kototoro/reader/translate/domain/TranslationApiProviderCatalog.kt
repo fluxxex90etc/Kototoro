@@ -1,5 +1,6 @@
 package org.skepsun.kototoro.reader.translate.domain
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 
 enum class TranslationApiAuthScheme {
@@ -20,6 +21,15 @@ data class TranslationApiProvider(
 )
 
 object TranslationApiProviderCatalog {
+
+    val onlineProviders = listOf(
+        TranslationApiProvider("FREE_GOOGLE", "Google Translate", "", "https://translate.googleapis.com/translate_a/t", "", "", "", "https://translate.google.com"),
+        TranslationApiProvider("FREE_MICROSOFT", "Microsoft Translator", "", "https://edge.microsoft.com/translate/translatetext", "", "", "", "https://www.bing.com/translator"),
+        TranslationApiProvider("FREE_YANDEX", "Yandex Translate", "", "https://api.browser.yandex.com/instaserp/translate", "", "", "", "https://translate.yandex.com"),
+        TranslationApiProvider("FREE_CAIYUN", "Caiyun", "", "https://api.interpreter.caiyunai.com/v1/translator", "", "", "https://platform.caiyunapp.com/", "https://docs.caiyunapp.com/lingocloud-api/index.html"),
+    )
+
+    fun isOnline(id: String?): Boolean = onlineProviders.any { it.id == id?.trim()?.uppercase() }
 
     /*
      * OpenCode obtains its provider metadata from models.dev. Only providers with a stable
@@ -62,11 +72,48 @@ object TranslationApiProviderCatalog {
     )
 
     fun find(id: String?): TranslationApiProvider? {
-        return providers.firstOrNull { it.id == id?.trim()?.uppercase() }
+        return (providers + onlineProviders).firstOrNull { it.id == id?.trim()?.uppercase() }
     }
 
     fun resolveChatEndpoint(providerId: String?, customEndpoint: String): String {
-        return find(providerId)?.chatEndpoint ?: customEndpoint.trim()
+        find(providerId)?.let { return it.chatEndpoint }
+        return normalizeOpenAiChatEndpoint(customEndpoint, preserveCustomRoute = true)
+    }
+
+    private val versionedApiPath = Regex("""(?i)/v[0-9]+(?:[a-z][a-z0-9]*)?$""")
+
+    fun normalizeOpenAiChatEndpoint(rawEndpoint: String, preserveCustomRoute: Boolean = false): String {
+        val trimmed = rawEndpoint.trim()
+        if (trimmed.isBlank()) return ""
+        val url = trimmed.toHttpUrlOrNull() ?: return trimmed
+        val trimmedPath = url.encodedPath.trimEnd('/')
+        val lowerPath = trimmedPath.lowercase()
+        if (lowerPath.endsWith("/translate") || lowerPath.endsWith(":generatecontent")) {
+            return trimmed
+        }
+        val normalizedPath = when {
+            lowerPath.endsWith("/chat/completions") -> trimmedPath
+            lowerPath.endsWith("/models") -> trimmedPath.dropLast("/models".length) + "/chat/completions"
+            trimmedPath.isEmpty() -> "/v1/chat/completions"
+            preserveCustomRoute && !versionedApiPath.containsMatchIn(trimmedPath) -> return trimmed
+            else -> "$trimmedPath/chat/completions"
+        }
+        return url.newBuilder().encodedPath(normalizedPath).build().toString()
+    }
+
+    fun normalizeOpenAiModelsEndpoint(rawEndpoint: String): String {
+        val trimmed = rawEndpoint.trim()
+        if (trimmed.isBlank()) return ""
+        val url = trimmed.toHttpUrlOrNull() ?: return trimmed.trimEnd('/') + "/models"
+        val trimmedPath = url.encodedPath.trimEnd('/')
+        val lowerPath = trimmedPath.lowercase()
+        val normalizedPath = when {
+            lowerPath.endsWith("/models") -> trimmedPath
+            lowerPath.endsWith("/chat/completions") -> trimmedPath.dropLast("/chat/completions".length) + "/models"
+            trimmedPath.isEmpty() -> "/v1/models"
+            else -> "$trimmedPath/models"
+        }
+        return url.newBuilder().encodedPath(normalizedPath).build().toString()
     }
 
     fun applyAuthentication(builder: Request.Builder, providerId: String?, apiKey: String) {

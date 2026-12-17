@@ -26,6 +26,7 @@ import org.skepsun.kototoro.list.ui.model.LoadingState
 import org.skepsun.kototoro.list.ui.model.toErrorState
 import org.skepsun.kototoro.parsers.model.Content
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerService
+import org.skepsun.kototoro.tracking.discovery.domain.TrackingDiscoveryScopeResolver
 import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteCatalog
 import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteCategory
 import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteDiscoveryService
@@ -88,11 +89,16 @@ class DiscoverCategoryViewModel @Inject constructor(
         currentSortOptionId = findCategoryMeta(service, categoryId)?.defaultSortOptionId
         canLoadMore = true
         // Show cached items instantly
-        val cached = cacheRepository.readCategoryCache(service, resolveCacheKey(categoryId))
-        if (cached != null && cached.isNotEmpty()) {
-            _items.value = cached
+        val cached = cacheRepository.readCategoryCache(
+            service,
+            resolveCacheKey(categoryId),
+            nsfwRestricted = appSettings.isNsfwContentDisabled,
+        )
+        val visible = TrackingDiscoveryScopeResolver.visibleRecommendations(cached.orEmpty(), spaceBrowseScope.groupTab.value)
+        if (visible.isNotEmpty()) {
+            _items.value = visible
             viewModelScope.launch {
-                _contentState.value = cached.toDiscoverModels()
+                _contentState.value = visible.toDiscoverModels()
             }
         } else {
             refresh()
@@ -162,7 +168,11 @@ class DiscoverCategoryViewModel @Inject constructor(
     fun getCurrentSortOptions(): List<TrackingSiteSortOption> {
         val service = currentService ?: return emptyList()
         val category = currentCategory ?: return emptyList()
-        return findCategoryMeta(service, category)?.sortOptions.orEmpty()
+        val tab = spaceBrowseScope.groupTab.value
+        return findCategoryMeta(service, category)?.sortOptions.orEmpty().filter { option ->
+            val target = option.targetCategoryId
+            target == null || tab == null || TrackingDiscoveryScopeResolver.isCategoryVisibleInTab(target, service, tab)
+        }
     }
 
     fun getSelectedSortOptionId(): String? = currentSortOptionId
@@ -181,7 +191,11 @@ class DiscoverCategoryViewModel @Inject constructor(
     fun refresh() {
         val service = currentService ?: return
         val category = currentCategory ?: return
-        cacheRepository.clearCategoryCache(service, resolveCacheKey(category))
+        cacheRepository.clearCategoryCache(
+            service,
+            resolveCacheKey(category),
+            nsfwRestricted = appSettings.isNsfwContentDisabled,
+        )
         _items.value = emptyList()
         _page.value = 0
         canLoadMore = true
@@ -224,6 +238,8 @@ class DiscoverCategoryViewModel @Inject constructor(
         }
 
         val filterSnapshot = filterCoordinator.snapshot()
+        // Captured with the request so a setting flipped mid-load can't file the page under the other cache key.
+        val nsfwRestricted = appSettings.isNsfwContentDisabled
         val result = runCatching {
             withContext(Dispatchers.IO) {
                 discoveryService.getTrending(
@@ -250,15 +266,20 @@ class DiscoverCategoryViewModel @Inject constructor(
             }
             val currentItems = if (isFirstPage) emptyList() else _items.value
             val seenRemoteIds = currentItems.mapTo(HashSet()) { it.remoteId }
-            val appendedItems = newItems.filter { seenRemoteIds.add(it.remoteId) }
-            // A list restored from the cache may hold several pages while paging restarts at the first, so a
-            // page of titles already shown moves on instead of ending the list.
-            if (!isFirstPage && appendedItems.isEmpty() && newItems.isNotEmpty() && skippedPages < MAX_SKIPPED_PAGES) {
+            val appendedItems = TrackingDiscoveryScopeResolver.visibleRecommendations(newItems, spaceBrowseScope.groupTab.value)
+                .filter { seenRemoteIds.add(it.remoteId) }
+            // A raw page containing only out-of-scope titles or restored duplicates isn't the end of the chart.
+            if (appendedItems.isEmpty() && newItems.isNotEmpty() && skippedPages < MAX_SKIPPED_PAGES) {
                 _page.value = pageRequested
                 loadData(service, category, pageRequested + 1, skippedPages + 1)
                 return@onSuccess
             }
             val updatedItems = currentItems + appendedItems
+            if (updatedItems.isEmpty()) {
+                _contentState.value = listOf(createEmptyState(service, category))
+                canLoadMore = false
+                return@onSuccess
+            }
             val hasMore = appendedItems.isNotEmpty()
 
             _items.value = updatedItems
@@ -267,7 +288,12 @@ class DiscoverCategoryViewModel @Inject constructor(
             canLoadMore = hasMore
             _page.value = pageRequested
             // Save to cache
-            cacheRepository.saveCategoryCache(service, resolveCacheKey(category), _items.value)
+            cacheRepository.saveCategoryCache(
+                service,
+                resolveCacheKey(category),
+                _items.value,
+                nsfwRestricted = nsfwRestricted,
+            )
 
         }.onFailure { error ->
             val models = _items.value.toDiscoverModels()
@@ -390,6 +416,8 @@ class DiscoverCategoryViewModel @Inject constructor(
 
     private suspend fun List<TrackingSiteItem>.toDiscoverModels(): List<ListModel> {
         val itemById = associateBy { it.remoteId }
+        // The synthetic TRACKING_ANILIST source is shared across anime and manga.
+        val isAnimeAiringSchedule = currentService == ScrobblerService.ANILIST && currentCategory == "al_anime_airing"
         val proxyContents = this.map { item ->
             Content(
                 id = item.remoteId,
@@ -430,6 +458,7 @@ class DiscoverCategoryViewModel @Inject constructor(
                     subtitle = secondaryTitle,
                     metadataTrackingService = item.service,
                     scoreText = scoreText,
+                    useEpisodeCount = isAnimeAiringSchedule,
                 )
             }
         }

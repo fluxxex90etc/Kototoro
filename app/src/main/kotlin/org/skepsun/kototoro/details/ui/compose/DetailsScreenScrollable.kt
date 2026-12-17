@@ -51,6 +51,9 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.res.painterResource
+import org.skepsun.kototoro.migration.data.FavouriteTitle
+import org.skepsun.kototoro.migration.ui.duplicate.duplicateSourceTitle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -109,7 +112,6 @@ import org.skepsun.kototoro.core.ui.compose.sharedCoverMemoryCacheKey
 import org.skepsun.kototoro.core.nav.PendingDetailsNavigation
 import org.skepsun.kototoro.core.util.FoldableUtils
 import org.skepsun.kototoro.core.ui.compose.rememberSafePainter
-import org.skepsun.kototoro.core.ui.compose.rememberResolvedSourceTitle
 import org.skepsun.kototoro.core.ui.util.ReversibleActionObserver
 import org.skepsun.kototoro.core.ui.compose.ImmersiveEdgeGradient
 import org.skepsun.kototoro.core.ui.compose.ImmersiveEdgeFeatherExtension
@@ -128,6 +130,7 @@ import org.skepsun.kototoro.details.ui.model.ContentBranch
 import org.skepsun.kototoro.details.ui.model.DetailsSourceOption
 import org.skepsun.kototoro.details.ui.model.DetailsSupplementAction
 import org.skepsun.kototoro.details.ui.model.HistoryInfo
+import org.skepsun.kototoro.details.ui.model.resolveVideoDetailsPlayback
 import org.skepsun.kototoro.core.ui.chapters.VideoEpisodePreviewItem
 import org.skepsun.kototoro.core.ui.chapters.VideoEpisodePreviewSection
 import org.skepsun.kototoro.core.ui.chapters.VideoLineOption
@@ -158,6 +161,7 @@ import org.skepsun.kototoro.favourites.ui.categories.select.compose.FavoriteCate
 import org.skepsun.kototoro.main.ui.compose.TopBarControlSurface
 import org.skepsun.kototoro.stats.ui.sheet.ContentStatsViewModel
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblingStatus
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.CancellationException
@@ -168,6 +172,7 @@ internal fun DetailsScrollableContent(
     mangaDetails: org.skepsun.kototoro.details.data.ContentDetails?,
     localSize: Long,
     historyInfo: HistoryInfo,
+    videoPlaybackCardColor: androidx.compose.ui.graphics.Color,
     favouriteCategories: Set<org.skepsun.kototoro.core.model.FavouriteCategory>,
     linkedTrackingItems: List<org.skepsun.kototoro.details.ui.model.LinkedTrackingItemUiModel>,
     readingStatus: ScrobblingStatus,
@@ -180,6 +185,8 @@ internal fun DetailsScrollableContent(
     supplementalMetadataProperties: List<Pair<String, String>>,
     supplementalSections: List<EntityRelationSection>,
     supplementalActions: List<DetailsSupplementAction>,
+    trackerCommentCount: Int = 0,
+    trackerReviewCount: Int = 0,
     resolvedContentType: ContentType?,
     resolvedMetadataLanguage: String?,
     resolvedReadingLanguage: String?,
@@ -187,6 +194,9 @@ internal fun DetailsScrollableContent(
     translatedTitle: String?,
     translatedDescription: String?,
     isShowingTranslation: Boolean,
+    panoramaEnabled: Boolean,
+    showSummaryCards: Boolean,
+    summaryCardBackdrop: Backdrop?,
     settings: org.skepsun.kototoro.core.prefs.AppSettings,
     collapseProgressProvider: () -> Float,
     coverVisualAlphaProvider: () -> Float,
@@ -195,6 +205,8 @@ internal fun DetailsScrollableContent(
     content: org.skepsun.kototoro.parsers.model.Content?,
     isTemporaryReadOnly: Boolean,
     isWorkDetails: Boolean,
+    savedElsewhere: FavouriteTitle? = null,
+    onOpenFavourite: (Long) -> Unit = {},
     /** Inline source-health warning (message + Migrate), null when the source is fine. */
     sourceHealthNotice: String? = null,
     onMigrateSource: () -> Unit = {},
@@ -211,6 +223,7 @@ internal fun DetailsScrollableContent(
     pendingAuthorSearch: (String, ContentSource) -> Unit,
     onInfoCardBoundsSync: (Float, Float) -> Unit,
     onFavoriteClick: () -> Unit,
+    onFavoriteLongClick: (() -> Unit)? = null,
     onSupplementalRelationClick: (EntityRelationItem) -> Unit,
     onOpenMetadataSourceSheet: () -> Unit,
     onOpenReadingSourceSheet: () -> Unit,
@@ -258,7 +271,15 @@ internal fun DetailsScrollableContent(
             TemporaryDetailsReadOnlyNotice(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .detailsReveal(RevealGroup.Metadata)
                     .padding(horizontal = outerHorizontalPadding, vertical = 8.dp),
+            )
+        }
+        if (savedElsewhere != null) {
+            OtherSourceFavouriteNotice(
+                source = org.skepsun.kototoro.core.model.ContentSource(savedElsewhere.source),
+                onClick = { onOpenFavourite(savedElsewhere.id) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = outerHorizontalPadding, vertical = 4.dp),
             )
         }
         if (sourceHealthNotice != null) {
@@ -268,17 +289,18 @@ internal fun DetailsScrollableContent(
                 onDisable = onDisableSourceNotice,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .detailsReveal(RevealGroup.Metadata)
                     .padding(horizontal = outerHorizontalPadding, vertical = 8.dp),
             )
         }
-        val currentEpisodeTitle = remember(chapters, historyInfo.history?.chapterId, selectedBranch, context) {
-            val targetId = historyInfo.history?.chapterId
-            val currentItem = if (targetId != null) {
-                chapters.firstOrNull { it.chapter.id == targetId }
+        val playback = remember(mangaDetails, selectedBranch, historyInfo, mediaStylePolicy, panoramaEnabled) {
+            if (mediaStylePolicy.useCenteredHeroHeader && panoramaEnabled && !historyInfo.isChapterMissing) {
+                resolveVideoDetailsPlayback(
+                    mangaDetails?.allChapters.orEmpty(), selectedBranch, historyInfo.history,
+                )
             } else {
-                chapters.firstOrNull { it.isCurrent }
+                null
             }
-            currentItem?.let { stripEpisodeLinePrefix(it.getTitle(context.resources), selectedBranch) }
         }
         val communityContent = remember(mangaDetails) { mangaDetails?.toContent() }
         val communityTrackerRefs = remember(linkedTrackingItems) {
@@ -320,7 +342,9 @@ internal fun DetailsScrollableContent(
             translatedTitle = translatedTitle,
             translatedDescription = translatedDescription,
             isShowingTranslation = isShowingTranslation,
-            panoramaEnabled = settings.isPanoramaCoverEnabled,
+            panoramaEnabled = panoramaEnabled,
+            showSummaryCards = showSummaryCards,
+            summaryCardBackdrop = summaryCardBackdrop,
             settings = settings,
             collapseProgressProvider = collapseProgressProvider,
             coverVisualAlphaProvider = coverVisualAlphaProvider,
@@ -330,7 +354,8 @@ internal fun DetailsScrollableContent(
             showWorkActions = isWorkActionEnabled,
             isWideAdaptiveLayout = isWideAdaptiveLayout,
             mediaStylePolicy = mediaStylePolicy,
-            currentEpisodeTitle = currentEpisodeTitle,
+            videoPlayback = playback,
+            videoPlaybackCardColor = videoPlaybackCardColor,
             canPlayVideo = isWorkActionEnabled && (chapters.isNotEmpty() || historyInfo.totalChapters > 0),
             canPlayFromFirst = isWorkActionEnabled && chapters.isNotEmpty(),
             canPlayIncognito = !historyInfo.isIncognitoMode,
@@ -342,6 +367,7 @@ internal fun DetailsScrollableContent(
             onInfoCardBoundsSync = onInfoCardBoundsSync,
             onCoverClick = { onActionClick(DetailsAction.OpenCover) },
             onFavoriteClick = onFavoriteClick,
+            onFavoriteLongClick = onFavoriteLongClick,
             onSourceClick = { onActionClick(DetailsAction.OpenSource(it)) },
             onTrackingSourceClick = { option ->
                 option.trackingService?.let { service ->
@@ -394,134 +420,171 @@ internal fun DetailsScrollableContent(
                 onActionClick(DetailsAction.ManageTrackingBinding(match.service, match.remoteId, match.title, match.url))
             },
         )
-        if (!preferLightweightFirstFrame &&
-            mediaStylePolicy.useInlineEpisodePreview &&
-            !isWideAdaptiveLayout &&
-            isWorkActionEnabled &&
-            (chapters.isNotEmpty() || historyInfo.totalChapters > 0)
-        ) {
-            val defaultLineLabel = stringResource(R.string.system_default)
-            val previewItems = remember(chapters, selectedBranch, context) {
-                chapters.map { item ->
-                    VideoEpisodePreviewItem(
-                        id = item.chapter.id,
-                        title = stripEpisodeLinePrefix(item.getTitle(context.resources), selectedBranch),
-                        subtitle = item.description,
-                        isCurrent = item.isCurrent,
-                        isWatched = !item.isUnread && !item.isCurrent,
-                    )
-                }
-            }
-            val lineOptions = remember(branches, defaultLineLabel) {
-                branches.map { branch ->
-                    VideoLineOption(
-                        branch = branch.name,
-                        label = branch.name ?: defaultLineLabel,
-                        isSelected = branch.isSelected,
-                    )
-                }
-            }
-            DetailsSectionDivider(
-                horizontalPadding = outerHorizontalPadding,
-                modifier = Modifier.padding(top = 12.dp),
-            )
-            VideoEpisodePreviewSection(
-                episodes = previewItems,
-                totalCount = chapters.size.coerceAtLeast(historyInfo.totalChapters),
-                lines = lineOptions,
-                isReversed = isChaptersReversed,
-                onSelectLine = onSelectBranch,
-                onToggleReverse = onToggleChaptersReversed,
-                onShowAllClick = { onActionClick(DetailsAction.ToggleList) },
-                onEpisodeClick = { episode -> onOpenChapter(episode.id) },
-                modifier = Modifier.padding(horizontal = outerHorizontalPadding, vertical = 12.dp),
-            )
-        }
-        if (!preferLightweightFirstFrame &&
-            mediaStylePolicy.style == DetailsMediaStyle.NOVEL &&
-            !isWideAdaptiveLayout &&
-            isWorkActionEnabled &&
-            chapters.isNotEmpty()
-        ) {
-            NovelCatalogSummary(
-                chapters = chapters,
-                totalCount = chapters.size.coerceAtLeast(historyInfo.totalChapters),
-                isReversed = isChaptersReversed,
-                horizontalPadding = outerHorizontalPadding,
-                onShowAll = { onActionClick(DetailsAction.ToggleList) },
-            )
-        }
-        if (!preferLightweightFirstFrame && communityContent != null) {
-            DetailsRatingHost(
-                content = communityContent,
-                community = communityState,
-                communityViewModel = communityViewModel,
-                trackerRefs = communityTrackerRefs,
-                sourceScore = sourceScore,
-                linkedTrackingItems = linkedTrackingItems,
-                trackerRating = unifiedRating,
-                onUpdateTrackerRating = onUpdateTrackerRating,
-                horizontalPadding = outerHorizontalPadding,
-                onSearchTitle = { title -> onActionClick(DetailsAction.SearchTitleEverywhere(title)) },
-                onOpenContent = { content -> onActionClick(DetailsAction.OpenContent(content)) },
-                modifier = Modifier.bringIntoViewRequester(ratingBringIntoView),
-            )
-        }
-        if (!preferLightweightFirstFrame && relatedContent.isNotEmpty()) {
-            DetailsRelatedContentSection(
-                items = relatedContent,
-                outerHorizontalPadding = outerHorizontalPadding,
-                onItemClick = { item ->
-                    onActionClick(DetailsAction.OpenContent(item.toContentWithOverride()))
-                },
-            )
-        }
-        if (visibleSupplementalSections.isNotEmpty()) {
-            DetailsRelationSections(
-                sections = visibleSupplementalSections,
-                outerHorizontalPadding = outerHorizontalPadding,
-                onItemClick = { item ->
-                    val service = item.trackingService
-                    val remoteId = item.remoteId
-                    when {
-                        item.type != null -> {
-                            onEntityClick(item)
-                        }
-                        service != null && remoteId != null -> {
-                            onActionClick(DetailsAction.OpenTrackingDetails(service, remoteId, item.url))
-                        }
-                        shouldOpenTrackingRelationSheet(item) -> {
-                            onSupplementalRelationClick(item)
-                        }
-                        !item.url.isNullOrBlank() -> {
-                            onSupplementalRelationClick(item)
-                        }
+        // This unbounded column can span many viewports. Apply opacity to
+        // the separate sections without rasterizing one tall intermediate layer.
+        Column(Modifier.detailsReveal(RevealGroup.Tags, modulateAlpha = true)) {
+            if (!preferLightweightFirstFrame &&
+                mediaStylePolicy.useInlineEpisodePreview &&
+                !isWideAdaptiveLayout &&
+                isWorkActionEnabled &&
+                (chapters.isNotEmpty() || historyInfo.totalChapters > 0)
+            ) {
+                val defaultLineLabel = stringResource(R.string.system_default)
+                val previewItems = remember(chapters, selectedBranch, context) {
+                    chapters.map { item ->
+                        VideoEpisodePreviewItem(
+                            id = item.chapter.id,
+                            title = stripEpisodeLinePrefix(item.getTitle(context.resources), selectedBranch),
+                            subtitle = item.description,
+                            isCurrent = item.isCurrent,
+                            isWatched = item.isDimmed && !item.isCurrent,
+                        )
                     }
-                },
-            )
-        }
-        if (!preferLightweightFirstFrame && entityRelationSections.isNotEmpty()) {
-            DetailsRelationSections(
-                sections = entityRelationSections,
-                outerHorizontalPadding = outerHorizontalPadding,
-                onItemClick = { item ->
-                    val service = item.trackingService
-                    val remoteId = item.remoteId
-                    when {
-                        item.type != null -> {
-                            onEntityClick(item)
-                        }
-                        service != null && remoteId != null -> {
-                            onActionClick(DetailsAction.OpenTrackingDetails(service, remoteId, item.url))
-                        }
-                        !item.url.isNullOrBlank() -> {
-                            onSupplementalRelationClick(item)
-                        }
+                }
+                val lineOptions = remember(branches, defaultLineLabel) {
+                    branches.map { branch ->
+                        VideoLineOption(
+                            branch = branch.name,
+                            label = branch.name ?: defaultLineLabel,
+                            isSelected = branch.isSelected,
+                        )
                     }
-                },
-            )
+                }
+                DetailsSectionDivider(
+                    horizontalPadding = outerHorizontalPadding,
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+                VideoEpisodePreviewSection(
+                    episodes = previewItems,
+                    totalCount = chapters.size.coerceAtLeast(historyInfo.totalChapters),
+                    lines = lineOptions,
+                    isReversed = isChaptersReversed,
+                    onSelectLine = onSelectBranch,
+                    onToggleReverse = onToggleChaptersReversed,
+                    onShowAllClick = { onActionClick(DetailsAction.ToggleList) },
+                    onEpisodeClick = { episode -> onOpenChapter(episode.id) },
+                    modifier = Modifier.padding(horizontal = outerHorizontalPadding, vertical = 12.dp),
+                )
+            }
+            if (!preferLightweightFirstFrame &&
+                mediaStylePolicy.style == DetailsMediaStyle.NOVEL &&
+                !isWideAdaptiveLayout &&
+                isWorkActionEnabled &&
+                chapters.isNotEmpty()
+            ) {
+                NovelCatalogSummary(
+                    chapters = chapters,
+                    totalCount = chapters.size.coerceAtLeast(historyInfo.totalChapters),
+                    isReversed = isChaptersReversed,
+                    horizontalPadding = outerHorizontalPadding,
+                    onShowAll = { onActionClick(DetailsAction.ToggleList) },
+                )
+            }
+            if (!preferLightweightFirstFrame && communityContent != null) {
+                DetailsRatingHost(
+                    content = communityContent,
+                    community = communityState,
+                    communityViewModel = communityViewModel,
+                    trackerRefs = communityTrackerRefs,
+                    sourceScore = sourceScore,
+                    linkedTrackingItems = linkedTrackingItems,
+                    trackerRating = unifiedRating,
+                    onUpdateTrackerRating = onUpdateTrackerRating,
+                    horizontalPadding = outerHorizontalPadding,
+                    onSearchTitle = { title -> onActionClick(DetailsAction.SearchTitleEverywhere(title)) },
+                    onOpenContent = { content -> onActionClick(DetailsAction.OpenContent(content)) },
+                    trackerCommentCount = trackerCommentCount,
+                    trackerReviewCount = trackerReviewCount,
+                    onOpenTrackerComments = { onActionClick(DetailsAction.ShowTrackerComments) },
+                    onOpenTrackerReviews = { onActionClick(DetailsAction.ShowTrackerReviews) },
+                    modifier = Modifier.bringIntoViewRequester(ratingBringIntoView),
+                )
+            }
+            if (!preferLightweightFirstFrame && relatedContent.isNotEmpty()) {
+                DetailsRelatedContentSection(
+                    items = relatedContent,
+                    outerHorizontalPadding = outerHorizontalPadding,
+                    onItemClick = { item ->
+                        onActionClick(DetailsAction.OpenContent(item.toContentWithOverride()))
+                    },
+                )
+            }
+            if (visibleSupplementalSections.isNotEmpty()) {
+                DetailsRelationSections(
+                    sections = visibleSupplementalSections,
+                    outerHorizontalPadding = outerHorizontalPadding,
+                    onItemClick = { item ->
+                        val service = item.trackingService
+                        val remoteId = item.remoteId
+                        when {
+                            item.type != null -> {
+                                onEntityClick(item)
+                            }
+                            service != null && remoteId != null -> {
+                                onActionClick(DetailsAction.OpenTrackingDetails(service, remoteId, item.url))
+                            }
+                            shouldOpenTrackingRelationSheet(item) -> {
+                                onSupplementalRelationClick(item)
+                            }
+                            !item.url.isNullOrBlank() -> {
+                                onSupplementalRelationClick(item)
+                            }
+                        }
+                    },
+                )
+            }
+            if (!preferLightweightFirstFrame && entityRelationSections.isNotEmpty()) {
+                DetailsRelationSections(
+                    sections = entityRelationSections,
+                    outerHorizontalPadding = outerHorizontalPadding,
+                    onItemClick = { item ->
+                        val service = item.trackingService
+                        val remoteId = item.remoteId
+                        when {
+                            item.type != null -> {
+                                onEntityClick(item)
+                            }
+                            service != null && remoteId != null -> {
+                                onActionClick(DetailsAction.OpenTrackingDetails(service, remoteId, item.url))
+                            }
+                            !item.url.isNullOrBlank() -> {
+                                onSupplementalRelationClick(item)
+                            }
+                        }
+                    },
+                )
+            }
         }
         Spacer(modifier = Modifier.height(bottomSpacerHeight))
+    }
+}
+
+@Composable
+private fun OtherSourceFavouriteNotice(source: ContentSource, onClick: () -> Unit, modifier: Modifier) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(painterResource(R.drawable.ic_heart), contentDescription = null, modifier = Modifier.size(18.dp))
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.details_possible_favourite), style = MaterialTheme.typography.labelMedium)
+                Text(
+                    text = duplicateSourceTitle(source),
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(painterResource(R.drawable.ic_arrow_forward), contentDescription = null, modifier = Modifier.size(18.dp))
+        }
     }
 }
 

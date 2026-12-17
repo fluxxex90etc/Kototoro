@@ -13,6 +13,7 @@ import org.skepsun.kototoro.core.db.MangaDatabase
 import org.skepsun.kototoro.core.parser.ContentRepository
 import org.skepsun.kototoro.local.data.LocalStorageCache
 import org.skepsun.kototoro.local.data.NovelCache
+import org.skepsun.kototoro.tsundoku.model.TsundokuNovelSource
 import org.skepsun.kototoro.local.epub.parseEpubChapterReference
 import org.skepsun.kototoro.local.epub.resolveEpubFile
 import org.skepsun.kototoro.core.util.ext.toMimeType
@@ -145,11 +146,12 @@ class NovelContentLoader @Inject constructor(
 
             // 1. 网络抓取（支持 Flow）
             if (prefetchedPages != null) {
-                val html = concatPagesHtml(prefetchedPages)
-                val sourceText = htmlToPlainText(html)
+                val markup = collectPagesHtml(prefetchedPages, captureStyles = true)
+                val sourceText = htmlToPlainText(markup.plainHtml)
                 send(processChapterText(sourceText, chapter, scopeName, replaceRulesEnabled, disabledReplaceRuleIds))
                 if (sourceText.isNotBlank() && !isErrorContent(sourceText)) {
                     saveToCache(cacheKey, sourceText)
+                    saveStyleHtml(chapter, markup.styleInput.orEmpty())
                 }
             } else {
                 repository.getChapterContent(chapter, nextChapterUrl)?.let { raw ->
@@ -159,44 +161,52 @@ class NovelContentLoader @Inject constructor(
                     send(processChapterText(sourceText, chapter, scopeName, replaceRulesEnabled, disabledReplaceRuleIds))
                     if (sourceText.isNotBlank() && !isErrorContent(sourceText)) {
                         saveToCache(cacheKey, sourceText)
+                        saveStyleHtml(chapter, raw.html)
                     }
                     return@withContext
                 }
-                var fullHtml = ""
+                var finalSourceText = ""
+                var finalStyleInput: String? = null
                 repository.getPagesFlow(chapter, nextChapterUrl).collect { currentPages ->
-                    val html = concatPagesHtml(currentPages)
-                    val sourceText = htmlToPlainText(html)
+                    val markup = collectPagesHtml(currentPages, captureStyles = true)
+                    val sourceText = htmlToPlainText(markup.plainHtml)
                     send(processChapterText(sourceText, chapter, scopeName, replaceRulesEnabled, disabledReplaceRuleIds))
-                    fullHtml = html
+                    finalSourceText = sourceText
+                    finalStyleInput = markup.styleInput
                 }
 
                 // 保存最终结果到缓存
-                val finalSourceText = htmlToPlainText(fullHtml)
                 if (finalSourceText.isNotBlank() && !isErrorContent(finalSourceText)) {
                     saveToCache(cacheKey, finalSourceText)
+                    saveStyleHtml(chapter, finalStyleInput.orEmpty())
                 }
             }
         }
     }.flowOn(Dispatchers.IO)
 
-    private fun concatPagesHtml(pages: List<ContentPage>): String {
-        val sb = StringBuilder()
+    private data class ChapterPageMarkup(val plainHtml: String, val styleInput: String?)
+
+    private fun concatPagesHtml(pages: List<ContentPage>): String =
+        collectPagesHtml(pages, captureStyles = false).plainHtml
+
+    private fun collectPagesHtml(pages: List<ContentPage>, captureStyles: Boolean): ChapterPageMarkup {
+        val plain = StringBuilder()
+        val styleInput = if (captureStyles) StringBuilder() else null
         pages.forEach { page ->
-            val html = if (page.url.startsWith("data:", ignoreCase = true)) {
-                // T4A.3 在线安全边界：data: 页面内容同样先清洗再进纯文本出口
-                NovelHtmlNormalizer.sanitize(decodeChapterHtml(page.url))
+            val fromDataUrl = page.url.startsWith("data:", ignoreCase = true)
+            val original = if (fromDataUrl) {
+                decodeChapterHtml(page.url)
             } else {
                 runCatching {
                     val uri = java.net.URI(page.url)
-                    readLocalHtmlFromUri(uri)?.let { h ->
-                        rewriteLocalImageSrc(h, uri)
-                    }
-                }.getOrNull()
+                    readLocalHtmlFromUri(uri)?.let { rewriteLocalImageSrc(it, uri) }
+                }.getOrNull().orEmpty()
             }
-            sb.append(html ?: "")
-            sb.append("\n")
+            // Keep the plain-text path exactly as before; source markup goes only through the styles sanitizer.
+            plain.appendLine(if (fromDataUrl) NovelHtmlNormalizer.sanitize(original) else original)
+            styleInput?.appendLine(original)
         }
-        return sb.toString()
+        return ChapterPageMarkup(plain.toString(), styleInput?.toString())
     }
 
     private suspend fun loadLocalEpubChapter(
@@ -319,6 +329,7 @@ class NovelContentLoader @Inject constructor(
                 android.util.Log.d("NovelContentLoader", ">>> loadChapterContentInternal: Loaded via getChapterContent. Length=${plainText.length}")
                 if (sourceText.isNotBlank() && !isErrorContent(sourceText)) {
                     saveToCache(cacheKey, sourceText)
+                    saveStyleHtml(chapter, raw.html)
                     android.util.Log.d("NovelContentLoader", ">>> loadChapterContentInternal: Saved to cache: $cacheKey")
                 }
                 return plainText
@@ -330,7 +341,8 @@ class NovelContentLoader @Inject constructor(
         val firstUrl = pages.firstOrNull()?.url
         android.util.Log.d("NovelContentLoader", ">>> loadChapterContentInternal: First page URL=${firstUrl?.take(100)}")
 
-        val html = if (firstUrl != null) NovelHtmlNormalizer.sanitize(decodeChapterHtml(firstUrl)) else ""
+        val rawHtml = if (firstUrl != null) decodeChapterHtml(firstUrl) else ""
+        val html = NovelHtmlNormalizer.sanitize(rawHtml)
         val sourceText = htmlToPlainText(html)
         val plainText = processChapterText(sourceText, chapter, scopeName, replaceRulesEnabled, disabledReplaceRuleIds)
 
@@ -339,6 +351,7 @@ class NovelContentLoader @Inject constructor(
         // 3. 保存到缓存
         if (sourceText.isNotBlank() && !isErrorContent(sourceText)) {
             saveToCache(cacheKey, sourceText)
+            saveStyleHtml(chapter, rawHtml)
             android.util.Log.d("NovelContentLoader", ">>> loadChapterContentInternal: Saved to cache: $cacheKey")
         }
 
@@ -529,9 +542,9 @@ class NovelContentLoader @Inject constructor(
 
                         // 2) 枚举图片 entries，按文件名建立映射并记录顺序
                         val acc = mutableListOf<String>()
-                        val iter = zip.entries().asIterator()
-                        while (iter.hasNext()) {
-                            val entry = iter.next()
+                        val entries = zip.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
                             if (!entry.isDirectory && entry.name.isImageName()) {
                                 acc.add(entry.name)
                                 val name = entry.name.substringAfterLast('/')
@@ -723,6 +736,29 @@ class NovelContentLoader @Inject constructor(
     }
 
     /**
+     * The source's own styling of an online chapter (bold, italics, headings, alignment, relative sizes), read from the
+     * copy saved beside its cached text; null for chapters fetched before it was kept or whose HTML styles nothing.
+     */
+    suspend fun loadChapterStyles(chapter: ContentChapter): NovelStyledText? = withContext(Dispatchers.IO) {
+        val file = cache.get(styleCacheKey(chapter)) ?: return@withContext null
+        val html = readTextFromFile(file)
+        if (html.isBlank()) return@withContext null
+        runCatching { novelHtmlToStyledText(html, keepImages = false) }.getOrNull()?.takeIf { styles ->
+            styles.tables.isNotEmpty() || styles.dividers.isNotEmpty() ||
+                styles.spans.isNotEmpty() ||
+                styles.paragraphs.any { it.heading > 0 || it.align != NovelTextAlign.START || it.quote }
+        }
+    }
+
+    /** Always written with the text, blank when unstyled, so a refreshed chapter never keeps stale styles. */
+    private suspend fun saveStyleHtml(chapter: ContentChapter, html: String) {
+        val styled = runCatching { NovelHtmlNormalizer.sanitizeForStyles(html) }.getOrDefault("")
+        saveToCache(styleCacheKey(chapter), styled)
+    }
+
+    private fun styleCacheKey(chapter: ContentChapter) = generateCacheKey(chapter) + "_styles"
+
+    /**
      * 清除所有小说缓存
      */
     suspend fun clearCache() {
@@ -734,7 +770,9 @@ class NovelContentLoader @Inject constructor(
      * 只使用章节ID，因为URL可能包含动态参数（时间戳、token等）
      */
     private fun generateCacheKey(chapter: ContentChapter): String {
-        // 只使用章节ID作为key，确保稳定性
+        // 只使用章节ID作为key，确保稳定性。
+        // Tsundoku 的 v2 缓存里存着整章挤成一段的正文（getChapterContent 曾转义 HTML），单独换版本让其失效。
+        if (chapter.source is TsundokuNovelSource) return "novel_chapter_source_v3_${chapter.id}"
         return "novel_chapter_source_v2_${chapter.id}"
     }
 

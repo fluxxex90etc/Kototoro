@@ -1,6 +1,46 @@
 import XCTest
 
 final class ProductFlowTests: XCTestCase {
+    /// No network or extension fixture is needed: a pinned local novel source exercises the same value route.
+    @MainActor
+    func testBrowsePinOpensSourceAndReturnsDirectlyToHome() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+                               "-browse.local.choice", "local", "-space.enabled", "YES", "-space.kind", "NOVEL",
+                               "-sources.layout", "list", "-sources.newOnly", "NO",
+                               "-sources.hiddenEcosystems", "MIHON,TSUNDOKU,ANIYOMI,JAR,TVBOX"]
+        app.launch()
+        app.openSourceCatalog()
+        let source = app.buttons["source.LOCAL_NOVEL"]
+        XCTAssertTrue(source.waitForExistence(timeout: 30), app.debugDescription)
+        let previouslyPinned = source.label.contains("已置顶")
+        if !previouslyPinned {
+            source.swipeRight()
+            tapMenuItem(app, "置顶")
+            let pinned = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@",
+                                                          "source.LOCAL_NOVEL", "已置顶")).firstMatch
+            XCTAssertTrue(pinned.waitForExistence(timeout: 10), app.debugDescription)
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let pin = app.buttons["browse.pin.LOCAL_NOVEL"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.buttons["browse.market"].exists)
+        pin.tap()
+        XCTAssertTrue(app.buttons["browse.importLocal"].waitForExistence(timeout: 15), app.debugDescription)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(pin.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.navigationBars["内容源"].exists)
+        app.buttons["browse.pins.all"].tap()
+        XCTAssertTrue(source.waitForExistence(timeout: 15), app.debugDescription)
+        if !previouslyPinned {
+            source.swipeRight()
+            tapMenuItem(app, "取消置顶")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            XCTAssertTrue(pin.waitForNonExistence(timeout: 10), app.debugDescription)
+        }
+    }
+
     @MainActor
     func testEnglishRecordsAndDownloadsAreLocalized() {
         let app = XCUIApplication()
@@ -185,8 +225,11 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(work.waitForExistence(timeout: 30), app.debugDescription)
         XCTAssertFalse(app.buttons["library.select"].exists, "Selection has no toolbar button of its own")
         work.press(forDuration: 0.8)
-        XCTAssertTrue(app.buttons["library.select"].waitForExistence(timeout: 5), app.debugDescription)
-        app.buttons["library.select"].tap()
+        // Context-menu actions keep only their label in the accessibility tree on iOS 27.
+        let selectMany = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+                                                          "library.select", "选择多个")).firstMatch
+        XCTAssertTrue(selectMany.waitForExistence(timeout: 5), app.debugDescription)
+        selectMany.tap()
         let done = app.navigationBars.buttons["library.selectDone"]
         XCTAssertTrue(done.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(work.isSelected)
@@ -195,6 +238,22 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(app.toolbars.buttons["library.selection.unfavourite"].isHittable,
                       "Nothing (tab bar, resume accessory) may cover the batch actions: \(app.debugDescription)")
         XCTAssertTrue(app.toolbars.buttons["library.selection.migrate"].exists)
+        let linkTracker = app.toolbars.buttons["library.selection.linkTracker"]
+        XCTAssertTrue(linkTracker.isHittable)
+        linkTracker.tap()
+        let aniList = app.buttons["library.catalogSite.2"]
+        let bangumi = app.buttons["library.catalogSite.5"]
+        let searchSites = app.buttons["library.searchTrackerSites"]
+        XCTAssertTrue(aniList.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(searchSites.isEnabled, "No queries before sites are chosen")
+        aniList.tap()
+        bangumi.tap()
+        XCTAssertTrue(aniList.isSelected)
+        XCTAssertTrue(bangumi.isSelected)
+        XCTAssertTrue(searchSites.isEnabled)
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(work.isSelected)
         XCTAssertFalse(app.mainTab("浏览").isHittable)
         XCTAssertFalse(app.buttons["library.more"].exists, "Selection replaces the toolbar's buttons")
         shot("Library selection toolbar")
@@ -204,9 +263,10 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(app.mainTab("浏览").waitForExistence(timeout: 5))
 
         app.buttons["library.more"].tap()
-        XCTAssertTrue(app.buttons["library.migrate"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.libraryMenuItem("library.migrate").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.libraryMenuItem("library.linkTracker").isEnabled)
         shot("Library more menu")
-        app.buttons["library.duplicates"].tap()
+        app.libraryMenuItem("library.duplicates").tap()
         let empty = app.descendants(matching: .any)["duplicates.empty"]
         let merge = app.buttons["duplicates.merge"].firstMatch
         let found = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in empty.exists || merge.exists }, object: nil)
@@ -229,7 +289,7 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(slider.waitForNonExistence(timeout: 5))
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let local = app.buttons["source.LOCAL"]
         for _ in 0..<5 where !local.waitForExistence(timeout: 3) { app.swipeUp() }
         XCTAssertTrue(local.exists, app.debugDescription)
@@ -264,11 +324,7 @@ final class ProductFlowTests: XCTestCase {
         let firstSource = "使用排序\(tag)甲"
         let secondSource = "使用排序\(tag)乙"
         app.mainTab("作品库").tap()
-        let add = app.buttons["category.add"]
-        XCTAssertTrue(add.waitForExistence(timeout: 30))
-        expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: add)
-        waitForExpectations(timeout: 30)
-        add.tap()
+        app.openLibraryMenuItem("category.add")
         let field = app.textFields["category.title"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap(); field.typeText(categoryName)
@@ -294,8 +350,7 @@ final class ProductFlowTests: XCTestCase {
             XCTAssertTrue(app.buttons["favourite.save"].waitForNonExistence(timeout: 10))
         }
         app.mainTab("作品库").tap()
-        app.buttons["library.more"].tap()
-        app.buttons["library.migrate"].tap()
+        app.openLibraryMenuItem("library.migrate")
         XCTAssertTrue(app.segmentedControls["migration.scope"].waitForExistence(timeout: 10))
         let emptySearch = app.pageSearchField()
         emptySearch.tap(); emptySearch.typeText("no-migration-match-\(tag)")
@@ -355,7 +410,7 @@ final class ProductFlowTests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Batch migration completed with two reviewed targets"; shot.lifetime = .keepAlways; self.add(shot)
         app.terminate(); app.launch()
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let browseSearch = app.pageSearchField()
         browseSearch.tap(); browseSearch.typeText(secondSource)
         let installedTarget = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
@@ -393,23 +448,24 @@ final class ProductFlowTests: XCTestCase {
     func testChangeSourcePickerRequiresASelectionAndFiltersByName() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-space.enabled", "NO"]
+        app.launchArguments = ["-space.enabled", "NO", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launch()
         let tag = String(UUID().uuidString.prefix(6))
         // The fixture names its two sites by the run tag, so each run imports a distinct pair.
         let originSource = "使用排序\(tag)甲"
         let targetSource = "使用排序\(tag)乙"
-        importVideoSite(app, url: "http://127.0.0.1:8765/usage-sites.json?run=\(tag)", title: nil)
+        importVideoSite(app, url: "http://127.0.0.1:8765/usage-sites.json?run=\(tag)&grid=1", title: nil)
         // The browse catalog reads imported sites on launch; searching right after the back navigation misses them.
         app.terminate(); app.launch()
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let search = app.pageSearchField()
         search.tap(); search.typeText(originSource)
         let source = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
                                                       "source.JSON_TVBOX_", originSource)).firstMatch
         XCTAssertTrue(source.waitForExistence(timeout: 15), app.debugDescription); source.tap()
         let work = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "source.content.")).firstMatch
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                  "source.content.", "测试动画")).firstMatch
         XCTAssertTrue(work.waitForExistence(timeout: 60), app.debugDescription)
         work.tap()
         XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 20), app.debugDescription)
@@ -453,6 +509,48 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["清空选择"].waitForExistence(timeout: 5), "Reopening keeps the answer")
         app.buttons["取消"].firstMatch.tap()
         XCTAssertTrue(app.navigationBars["换源"].waitForExistence(timeout: 5), "Cancelling keeps the search screen")
+
+        let expand = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "sourceChange.expand.")).firstMatch
+        XCTAssertTrue(expand.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertEqual(expand.label, "8 个结果")
+        XCTAssertEqual(expand.value as? String, "已收起")
+        func card(_ title: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                             "sourceChange.candidate.", title)).firstMatch
+        }
+        let first = card("测试动画 1")
+        let second = card("测试动画 2")
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(second.exists)
+        XCTAssertEqual(first.frame.minY, second.frame.minY, accuracy: 4)
+        XCTAssertFalse(card("测试动画 5").exists)
+        let compact = XCTAttachment(screenshot: app.screenshot())
+        compact.name = "Source change compact results"; compact.lifetime = .keepAlways; add(compact)
+
+        expand.tap()
+        let fourth = card("测试动画 4")
+        let opened = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            expand.value as? String == "已展开" && first.exists && second.exists && fourth.exists &&
+                abs(first.frame.minY - second.frame.minY) < 4 && fourth.frame.minY - first.frame.minY > 30
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [opened], timeout: 5), .completed, app.debugDescription)
+        let expanded = XCTAttachment(screenshot: app.screenshot())
+        expanded.name = "Source change expanded grid"; expanded.lifetime = .keepAlways; add(expanded)
+        let last = card("测试动画 8")
+        for _ in 0..<3 where !last.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(last.isHittable, "Vertical page scrolling reaches the last result")
+        for _ in 0..<3 where !expand.isHittable {
+            app.swipeDown()
+        }
+        XCTAssertTrue(expand.isHittable, app.debugDescription)
+        expand.tap()
+        XCTAssertTrue(card("测试动画 5").waitForNonExistence(timeout: 5))
+        XCTAssertEqual(expand.value as? String, "已收起")
+        first.tap()
+        XCTAssertTrue(app.navigationBars["确认换源"].waitForExistence(timeout: 10), app.debugDescription)
+
     }
 
     /// The scheduled update check (BackgroundUpdates.run, started by KOTOTORO_RUN_UPDATE_REFRESH) opens the shared
@@ -521,11 +619,7 @@ final class ProductFlowTests: XCTestCase {
         let names = ["待读 \(run)", "在读 \(run)", "合集 \(run)"]
         app.mainTab("作品库").tap()
         for name in names {
-            let addCategory = app.buttons["category.add"]
-            XCTAssertTrue(addCategory.waitForExistence(timeout: 30))
-            expectation(for: NSPredicate(format: "enabled == true"), evaluatedWith: addCategory)
-            waitForExpectations(timeout: 30)
-            addCategory.tap()
+            app.openLibraryMenuItem("category.add")
             let field = app.textFields["category.title"]
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             field.tap(); field.typeText(name)
@@ -707,7 +801,7 @@ final class ProductFlowTests: XCTestCase {
         app.terminate()
         app.launchEnvironment["KOTOTORO_SOURCE_DIAGNOSTICS"] = "1"
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         XCTAssertTrue(app.buttons["source.MIHON_524579092615598717"].waitForExistence(timeout: 90))
         let search = app.pageSearchField()
         for _ in 0..<4 where !search.waitForExistence(timeout: 3) { app.collectionViews.firstMatch.swipeDown(velocity: .fast) }
@@ -733,7 +827,7 @@ final class ProductFlowTests: XCTestCase {
         repositoryQuery: String = "copymanga-copy20", kind: String = "MIHON", sourceTitle: String? = nil) throws {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         guard app.buttons["source.MIHON_524579092615598717"].waitForExistence(timeout: 90) else {
             throw XCTSkip("Requires the real API JVM profile (online)")
         }
@@ -747,7 +841,7 @@ final class ProductFlowTests: XCTestCase {
         }, object: nil)
         wait(for: [imported], timeout: 90)
         XCTAssertFalse(app.descendants(matching: .any)["repository.error"].exists, app.debugDescription)
-        tabs.buttons["仓库"].tap()
+        app.openManagementTab("仓库")
         let repositorySearch = app.pageSearchField()
         XCTAssertTrue(repositorySearch.waitForExistence(timeout: 10))
         repositorySearch.tap(); repositorySearch.typeText(repositoryQuery + "\n")
@@ -775,7 +869,7 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["repository.status"].label.contains("已安装"))
         XCTAssertTrue(app.buttons["extension.details.\(kind):\(packageName)"].exists, app.debugDescription)
         app.terminate(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         XCTAssertTrue(app.buttons["source.MIHON_524579092615598717"].waitForExistence(timeout: 90))
         app.buttons["sources.repositories"].tap()
         // Another test may have left the persisted ecosystem filter on a different runtime.
@@ -794,7 +888,7 @@ final class ProductFlowTests: XCTestCase {
     @MainActor
     func testJarRepositoryShowsNameAndInstallsPlugin() throws {
         let app = XCUIApplication(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         let started = Date()
         guard app.buttons["source.MIHON_524579092615598717"].waitForExistence(timeout: 300) else {
             let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Extension runtime not ready"
@@ -812,6 +906,7 @@ final class ProductFlowTests: XCTestCase {
         }
     }
 
+    @MainActor
     private func installJarRepository(_ app: XCUIApplication, index: String, name: String?) {
         let encoded = index.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
         app.open(URL(string: "kototoro://add-repo?url=\(encoded)&kind=JAR")!)
@@ -824,7 +919,9 @@ final class ProductFlowTests: XCTestCase {
         wait(for: [imported], timeout: 90)
         XCTAssertFalse(app.descendants(matching: .any)["repository.error"].exists, "\(index): \(app.debugDescription)")
         if let name { XCTAssertTrue(app.staticTexts["repository.status"].label.contains(name), app.staticTexts["repository.status"].label) }
-        tabs.buttons["仓库"].tap()
+        let later = app.buttons["稍后"]
+        if later.waitForExistence(timeout: 2) { later.tap() }
+        app.openManagementTab("仓库")
         let repository = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "repository.row.JAR.\(index)")).firstMatch
         XCTAssertTrue(repository.waitForExistence(timeout: 30), "\(index): \(app.debugDescription)")
         repository.tap()
@@ -853,12 +950,12 @@ final class ProductFlowTests: XCTestCase {
     @MainActor
     func testRepositoryLinkConvertsApkOnDeviceAndPersistsInstallation() throws {
         let app = XCUIApplication(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         guard app.buttons["source.MIHON_524579092615598717"].waitForExistence(timeout: 90) else {
             throw XCTSkip("Requires the real API JVM profile and the local repository fixture")
         }
         app.buttons["sources.repositories"].tap()
-        XCTAssertTrue(app.segmentedControls["repository.tabs"].waitForExistence(timeout: 30))
+        app.openManagementTab("扩展")
         let refreshing = app.descendants(matching: .any)["repository.refreshing"]
         let refreshed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !refreshing.exists }, object: nil)
         wait(for: [refreshed], timeout: 90)
@@ -871,7 +968,7 @@ final class ProductFlowTests: XCTestCase {
         app.buttons["repository.import"].tap()
         let added = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !address.exists }, object: nil)
         wait(for: [added], timeout: 30)
-        app.segmentedControls["repository.tabs"].buttons["仓库"].tap()
+        app.openManagementTab("仓库")
         let repository = app.buttons["repository.row.MIHON.http://127.0.0.1:8766/index.min.json"]
         XCTAssertTrue(repository.waitForExistence(timeout: 30), app.debugDescription)
         repository.tap()
@@ -889,7 +986,7 @@ final class ProductFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["repository.status"].label.contains("已安装"))
         let screenshot = XCTAttachment(screenshot: app.screenshot()); screenshot.lifetime = .keepAlways; add(screenshot)
         app.terminate(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         XCTAssertTrue(app.buttons["source.MIHON_524579092615598717"].waitForExistence(timeout: 90), app.debugDescription)
         app.buttons["sources.repositories"].tap()
         let search = app.pageSearchField()
@@ -956,6 +1053,74 @@ final class ProductFlowTests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         app.tabBars.buttons["记录"].tap()
         XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "history.")).firstMatch.waitForExistence(timeout: 30))
+    }
+
+    @MainActor private func keepScreenshot(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    /// The Kototoro entry of the browse menu: a work read and favourited shows in the lead and the history row.
+    @MainActor
+    func testLocalBrowseShowsReadingAndFavourites() throws {
+        let app = XCUIApplication(); app.launch()
+        importVideoSite(app, url: "http://127.0.0.1:8765/api.php/provide/vod/", title: "本地页测试")
+        let search = app.pageSearchField()
+        XCTAssertTrue(search.waitForExistence(timeout: 10), app.debugDescription)
+        search.tap(); search.typeText("本地页测试")
+        let source = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                      "source.JSON_TVBOX_", "本地页测试")).firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 30), app.debugDescription); source.tap()
+        let item = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "source.content.")).firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 30)); item.tap()
+        XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 30))
+        let chapter = revealChapter(in: app, timeout: 30)
+        XCTAssertTrue(chapter.exists); chapter.tap()
+        let position = app.staticTexts["player.position"]
+        XCTAssertTrue(position.waitForExistence(timeout: 30))
+        let advanced = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            Int(position.label.components(separatedBy: " ").dropFirst().first ?? "") ?? 0 >= 4
+        }, object: nil)
+        wait(for: [advanced], timeout: 30)
+        playerControl(app, "player.close").tap()
+        app.terminate(); app.launch()
+        // With reading history the browse page opens on Kototoro's own page, without a choice made.
+        app.tabBars.buttons["浏览"].tap()
+        XCTAssertTrue(app.buttons["local.hero.resume"].waitForExistence(timeout: 30), app.debugDescription)
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "local.upNext."))
+            .firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["local.history.all"].exists)
+        XCTAssertTrue(app.buttons["local.suggestions.all"].waitForExistence(timeout: 10))
+        keepScreenshot(app, "Kototoro 页：头图与历史")
+        app.swipeUp()
+        keepScreenshot(app, "Kototoro 页：下半部分")
+    }
+
+    /// The tab bar folds away on scrolling down unless the setting is turned off; it is on by default.
+    @MainActor
+    func testTabBarMinimizeSettingIsOnByDefault() throws {
+        let app = XCUIApplication(); app.launch()
+        app.tabBars.buttons["设置"].tap()
+        let row = app.buttons["settings.tabBar"]
+        XCTAssertTrue(row.waitForExistence(timeout: 20), app.debugDescription)
+        row.tap()
+        let toggle = app.switches["settings.tabBar.minimize"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(toggle.value as? String, "1", "Minimizing on scroll is on by default")
+        func settles(on value: String) {
+            let reached = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                (toggle.value as? String) == value
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter().wait(for: [reached], timeout: 5), .completed, "The switch should read \(value)")
+        }
+        // The row spans the width; its switch sits at the trailing end.
+        func flip() { toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap() }
+        flip()
+        settles(on: "0")
+        flip()
+        settles(on: "1")
     }
 
     /// Resuming from the same details page that just played must continue, not restart (no relaunch in between).

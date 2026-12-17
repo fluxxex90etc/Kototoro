@@ -19,6 +19,15 @@ struct CategoryContent: Identifiable {
     var id: String { content.id }
 }
 
+/// The library's works after category, filter and search, with why an empty list is empty.
+struct LibraryResults {
+    var items: [ContentItem] = []
+    /// The category holds no works of this space before any filter or search.
+    var categoryEmpty = false
+    /// The filter alone leaves nothing (before the search applies).
+    var filterEmpty = false
+}
+
 /// New category (id nil) or rename of an existing one.
 private struct CategoryEditor: Identifiable {
     let id = UUID()
@@ -36,6 +45,10 @@ struct LibraryView: View {
     @AppStorage("library.kind") private var pageKind = ""
     @AppStorage(ContentSpace.key) private var space = ""
     @AppStorage(ContentSpace.enabledKey) private var spacesEnabled = true
+    @AppStorage(AdultContentFilter.Target.favourites.rawValue) private var hideAdultFavourites = false
+    /// Observed so the result count follows the same rule as the cards [ContentCollection] draws.
+    @ObservedObject private var tagFilter = TagFilterStore.shared
+    @ObservedObject private var customSpaces = CustomSpaceStore.shared
     @State private var selectedCategory: Int32?
     @State private var query = ""
     @State private var editor: CategoryEditor?
@@ -43,6 +56,7 @@ struct LibraryView: View {
     @State private var categoryContent: CategoryContent?
     @State private var managingCategories = false
     @State private var migrating = false
+    @State private var trackingScope: LibraryTrackingScope?
     @State private var findingDuplicates = false
     @State private var filtering = false
     @State private var shelf = LibraryShelfSelection()
@@ -57,7 +71,7 @@ struct LibraryView: View {
     @State private var swipeEdge: Edge = .trailing
     private final class ItemCache {
         var key: String = ""
-        var items: [ContentItem] = []
+        var results = LibraryResults()
     }
     @State private var itemCache = ItemCache()
 
@@ -90,6 +104,8 @@ struct LibraryView: View {
                     // and search drawer then expand and collapse against it at the end of a fling: the page shook and
                     // the search field never came out.
                     if library.schemaVersion != nil { categoryBar }
+                    // Only while a filter or the page search narrows the works: what narrows them and how many remain.
+                    if isNarrowed && !library.favourites.isEmpty && !kindFavourites.isEmpty { activeFilterBar }
                     MissingSourcesNotice().padding(.horizontal)
                     if !spacesEnabled && ContentKindPicker.isShown(availableKinds) {
                         ContentKindPicker(selection: $pageKind, available: availableKinds).padding(.horizontal)
@@ -102,7 +118,7 @@ struct LibraryView: View {
                         .id(selectedCategory)
                         .transition(.asymmetric(insertion: .move(edge: swipeEdge), removal: .opacity))
                 }
-                .padding(.top, 8)
+                .padding(.top, 4)
                 .padding(.bottom, 24)
             }
             // Swiping sideways over the works moves to the previous / next category, like the chips do.
@@ -112,6 +128,7 @@ struct LibraryView: View {
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(selecting ? String(localized: "已选择 \(selected.count) 部") : String(localized: "作品库"))
             .navigationBarTitleDisplayMode(.inline)
+            .incognitoNavigationSubtitle()
             // The system search field under the title; the search tab stays the app-wide search.
             .pageSearch(text: $query, prompt: String(localized: "搜索作品库"))
             .refreshable { await library.refresh() }
@@ -120,7 +137,7 @@ struct LibraryView: View {
                     selectionToolbar
                 } else {
                     ToolbarItem(placement: .topBarLeading) {
-                        if spacesEnabled { SpaceMenu() }
+                        if spacesEnabled { SpaceMenu(allTitle: String(localized: "全部媒体")) }
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button { filtering = true } label: {
@@ -139,13 +156,38 @@ struct LibraryView: View {
                             }
                         }
                         Menu {
-                            Button("换源 / 迁移", systemImage: "arrow.triangle.swap") {
-                                migrationSubset = nil
-                                migrating = true
+                            Section("分类") {
+                                Button("新建分类", systemImage: "folder.badge.plus") {
+                                    editor = CategoryEditor(title: "")
+                                }
+                                .disabled(library.isLoading)
+                                .accessibilityIdentifier("category.add")
+                                Button("管理分类", systemImage: "slider.horizontal.3") {
+                                    managingCategories = true
+                                }
+                                .disabled(library.isLoading)
+                                .accessibilityIdentifier("category.manage")
                             }
-                            .accessibilityIdentifier("library.migrate")
-                            Button("查找重复", systemImage: "square.on.square") { findingDuplicates = true }
-                                .accessibilityIdentifier("library.duplicates")
+                            Section("整理") {
+                                Button("选择", systemImage: "checkmark.circle") {
+                                    selected.removeAll()
+                                    selecting = true
+                                }
+                                .disabled(items.isEmpty)
+                                .accessibilityIdentifier("library.select")
+                                Button("换源 / 迁移", systemImage: "arrow.triangle.swap") {
+                                    migrationSubset = nil
+                                    migrating = true
+                                }
+                                .accessibilityIdentifier("library.migrate")
+                                Button("批量关联追踪网站", systemImage: "link") {
+                                    trackingScope = LibraryTrackingScope(works: items.map { $0.content })
+                                }
+                                .disabled(items.isEmpty || library.library == nil)
+                                .accessibilityIdentifier("library.linkTracker")
+                                Button("查找重复", systemImage: "square.on.square") { findingDuplicates = true }
+                                    .accessibilityIdentifier("library.duplicates")
+                            }
                         } label: {
                             Label("更多", systemImage: "ellipsis")
                         }
@@ -157,6 +199,11 @@ struct LibraryView: View {
             .navigationDestination(isPresented: $migrating) {
                 LibraryMigrationView(favourites: migrationSubset ?? kindFavourites.map(\.content))
             }
+            .sheet(item: $trackingScope) { scope in
+                if let tracking = library.library?.tracking {
+                    LibraryTrackingSheet(works: scope.works, tracking: tracking, accounts: library.trackingAccounts)
+                }
+            }
             .sheet(item: $editor) { CategoryEditorSheet(editor: $0) }
             .sheet(isPresented: $filtering) { LibraryFilterSheet(selection: $shelf, entries: kindFavourites) }
             .sheet(item: $categoryContent) { FavouriteCategoriesView(content: $0.content) }
@@ -167,6 +214,8 @@ struct LibraryView: View {
                 }
             }
             .onChange(of: selectedKind) { _, _ in selectedCategory = nil }
+            .sensoryFeedback(.selection, trigger: selectedCategory)
+            .sensoryFeedback(.selection, trigger: selecting)
             .confirmationDialog("删除分类？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                                 titleVisibility: .visible, presenting: deleting) { category in
                 Button("仅删除分类", role: .destructive) {
@@ -244,6 +293,12 @@ struct LibraryView: View {
             }
             .disabled(selected.isEmpty)
             .accessibilityIdentifier("library.selection.migrate")
+            Button("关联追踪") {
+                trackingScope = LibraryTrackingScope(works: selectedContents)
+            }
+            .accessibilityLabel("批量关联追踪网站")
+            .disabled(selected.isEmpty || library.library == nil)
+            .accessibilityIdentifier("library.selection.linkTracker")
             if let category = selectedCategory {
                 Button("移出分类", systemImage: "folder.badge.minus") {
                     let contents = selectedContents
@@ -284,14 +339,11 @@ struct LibraryView: View {
 
     /// Visible categories in one scrollable row with counts; long-press a chip to rename or delete it.
     private var categoryBar: some View {
-        HStack(spacing: 8) {
-            // Each glass container stays inside its own bounds: one spanning the scroll view would draw the chips'
-            // glass past the scroll edge and merge it with the actions.
-            ScrollViewReader { chips in
+        ScrollViewReader { chips in
             ScrollView(.horizontal, showsIndicators: false) {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
-                        chip(String(localized: "全部"), count: kindFavourites.count, selected: selectedCategory == nil) { select(nil) }
+                        chip(String(localized: "全部收藏"), count: kindFavourites.count, selected: selectedCategory == nil) { select(nil) }
                             .accessibilityIdentifier("category.all")
                             .id(Int32?.none)
                         ForEach(visibleCategories, id: \.id) { category in
@@ -306,30 +358,15 @@ struct LibraryView: View {
                             }
                         }
                     }
-                    .padding(.leading)
+                    .padding(.horizontal)
                     .padding(.vertical, 4)
                 }
             }
             .onChange(of: selectedCategory) { _, selected in
                 withAnimation(.snappy) { chips.scrollTo(selected, anchor: .center) }
             }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // Category actions stay at the trailing end, beside the categories rather than in the toolbar.
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button("添加分类", systemImage: "plus") { editor = CategoryEditor(title: "") }
-                        .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
-                        .disabled(library.isLoading)
-                        .accessibilityIdentifier("category.add")
-                    Button("管理分类", systemImage: "slider.horizontal.3") { managingCategories = true }
-                        .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
-                        .disabled(library.isLoading)
-                        .accessibilityIdentifier("category.manage")
-                }
-            }
-            .padding(.trailing)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -337,7 +374,7 @@ struct LibraryView: View {
         let button = Button(action: { withAnimation(.snappy) { action() } }) {
             HStack(spacing: 5) {
                 Text(title).lineLimit(1)
-                Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(selected ? .white.opacity(0.8) : .secondary)
+                Text("\(count)").font(.caption.monospacedDigit()).opacity(selected ? 0.8 : 0.65)
             }
         }
         if selected {
@@ -353,18 +390,20 @@ struct LibraryView: View {
 
     // MARK: Works
 
-    private var items: [ContentItem] {
+    /// The works of the current category after the filter and the search, and why an empty list is empty.
+    private var results: LibraryResults {
         let key = "\(library.recordsRevision)|\(selectedKind ?? "")|\(selectedCategory ?? -1)|\(sort.rawValue)|\(query)|\(shelf.hashValue)|\(downloads.revision)"
         if itemCache.key == key {
-            return itemCache.items
+            return itemCache.results
         }
         let text = query.trimmingCharacters(in: .whitespaces)
-        var baseEntries = selectedCategory.flatMap { collection.byCategory[$0] } ?? kindFavourites
+        let categoryEntries = selectedCategory.flatMap { collection.byCategory[$0] } ?? kindFavourites
+        var baseEntries = categoryEntries
+        let updates = library.updateChapterCounts
         if shelf.count > 0 {
             // Android's filter groups (shared rule): progress, downloads, chips, state, source, tags.
             let filter = shelf.filter
             let downloaded = downloads.keys
-            let updates = library.updateChapterCounts
             baseEntries = baseEntries.filter { entry in
                 let key = ContentMarks.key(entry.content)
                 return IosShelf.shared.accepts(filter: filter, content: entry.content,
@@ -386,10 +425,99 @@ struct LibraryView: View {
         case .title: entries.sorted { $0.content.title.localizedStandardCompare($1.content.title) == .orderedAscending }
         case .progress: entries.sorted { ($0.hasProgress ? $0.progress : -1) > ($1.hasProgress ? $1.progress : -1) }
         }
-        let computed = sorted.map { ContentItem(content: $0.content, progress: $0.hasProgress ? $0.progress : nil) }
+        let filtering = shelf.count > 0
+        let computed = sorted.map { entry in
+            var item = ContentItem(content: entry.content, progress: entry.hasProgress ? entry.progress : nil)
+            // Filtered results spell out the new chapters under the title; the cover keeps its counter.
+            if filtering, let count = updates[item.identity], count > 0 {
+                item.updateNote = Self.updateNote(count, kind: entry.content.mediaKind)
+            }
+            return item
+        }
+        let results = LibraryResults(items: computed, categoryEmpty: categoryEntries.isEmpty,
+                                     filterEmpty: filtering && baseEntries.isEmpty)
         itemCache.key = key
-        itemCache.items = computed
-        return computed
+        itemCache.results = results
+        return results
+    }
+
+    private var items: [ContentItem] { results.items }
+
+    /// New chapters as a reader of the kind counts them: episodes for videos, chapters for novels, 话 for comics.
+    static func updateNote(_ count: Int, kind: String) -> String {
+        switch kind {
+        case "VIDEO": String(localized: "\(count) 集更新")
+        case "NOVEL": String(localized: "\(count) 章更新")
+        default: String(localized: "\(count) 话更新")
+        }
+    }
+
+    private var trimmedQuery: String { query.trimmingCharacters(in: .whitespaces) }
+    private var isNarrowed: Bool { shelf.count > 0 || !trimmedQuery.isEmpty }
+
+    /// The cards the collection will actually draw, by its own visibility rule (tag blacklist, the favourites' adult
+    /// target and a custom Space's sources), so "N results" never disagrees with the grid.
+    private var visibleCount: Int {
+        let custom = ContentSpace.isCustom(space) ? ContentSpace.activeCustom() : nil
+        return ContentVisibility.shown(items, hideAdult: hideAdultFavourites, tagFilter: tagFilter, custom: custom,
+                                       sources: sources).count
+    }
+
+    /// The active conditions as removable chips, bound to the same selection as the filter sheet, and the count.
+    private var activeFilterBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if !trimmedQuery.isEmpty {
+                        removableChip(String(localized: "搜索“\(trimmedQuery)”"), id: "search") { query = "" }
+                    }
+                    ForEach(shelf.chips(sourceTitle: { sources.source(named: $0)?.title ?? $0 })) { chip in
+                        removableChip(chip.title, id: chip.id) { shelf = shelf.removing(chip.id) }
+                    }
+                }
+                .padding(.leading, 15)
+                .padding(.vertical, 2)
+            }
+            Text("\(visibleCount) 部结果")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.trailing, 15)
+                .accessibilityIdentifier("library.resultCount")
+        }
+        .transition(.opacity)
+    }
+
+    private func removableChip(_ title: String, id: String, remove: @escaping () -> Void) -> some View {
+        Button { withAnimation(.snappy) { remove() } } label: {
+            HStack(spacing: 4) {
+                Text(title).lineLimit(1)
+                Image(systemName: "xmark").font(.caption2.weight(.bold))
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 30)
+            .background(Color.accentColor.opacity(0.12), in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(String(localized: "移除条件：\(title)"))
+        .accessibilityIdentifier("library.filter.chip.\(id)")
+    }
+
+    private func clearFilterButton(prominent: Bool) -> some View {
+        Button("清除筛选") { withAnimation(.snappy) { shelf = LibraryShelfSelection() } }
+            .buttonStyle(.borderedProminent)
+            .tint(prominent ? .accentColor : .secondary)
+            .accessibilityIdentifier("library.empty.clearFilter")
+    }
+
+    private func clearSearchButton() -> some View {
+        Button("清除搜索") { withAnimation(.snappy) { query = "" } }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("library.empty.clearSearch")
     }
 
     @ViewBuilder
@@ -406,20 +534,44 @@ struct LibraryView: View {
             }
         } else if library.favourites.isEmpty {
             ContentUnavailableView("作品库是空的", systemImage: "books.vertical",
-                                   description: Text("在作品详情页点击收藏，作品会出现在这里；可以用右上角按钮新建分类来整理。"))
+                                   description: Text("在作品详情页点击收藏，作品会出现在这里；可以在右上角菜单中新建分类来整理。"))
                 .padding(.top, 60)
                 .accessibilityIdentifier("library.empty")
         } else if let runtime = sources.runtime {
-            let shown = items
+            let results = self.results
+            let shown = results.items
             if shown.isEmpty {
                 if kindFavourites.isEmpty {
                     SpaceEmptyView(what: String(localized: "收藏")).padding(.top, 40)
-                } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                } else if results.categoryEmpty {
                     ContentUnavailableView("这个分类还没有作品", systemImage: "folder",
                                            description: Text("在来源列表长按作品，或在详情页点收藏时选择分类。"))
                         .padding(.top, 40)
+                        .accessibilityIdentifier("library.empty.category")
+                } else if results.filterEmpty {
+                    ContentUnavailableView {
+                        Label("当前筛选没有匹配作品", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("移除部分条件，或清除筛选后查看这个分类的全部作品。")
+                    } actions: {
+                        clearFilterButton(prominent: true)
+                        if !trimmedQuery.isEmpty { clearSearchButton() }
+                    }
+                    .padding(.top, 40)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("library.empty.filter")
                 } else {
-                    ContentUnavailableView.search(text: query).padding(.top, 40)
+                    ContentUnavailableView {
+                        Label("没有找到“\(trimmedQuery)”", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("检查拼写，或换个关键词再试。")
+                    } actions: {
+                        clearSearchButton()
+                        if shelf.count > 0 { clearFilterButton(prominent: false) }
+                    }
+                    .padding(.top, 40)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("library.empty.search")
                 }
             } else {
                 ContentCollection(runtime: runtime, items: shown, mode: mode, identifierPrefix: "favourite.", gridSize: gridSize,
@@ -427,7 +579,7 @@ struct LibraryView: View {
                                   onSelect: { item in
                                       let key = ContentMarks.key(item.content)
                                       if !selected.insert(key).inserted { selected.remove(key) }
-                                  }) { item in
+                                  }, gridInset: 15, gridSpacing: 9) { item in
                     SourceDetailsView(runtime: runtime, content: item.content)
                 } actions: { item in
                     Button("整理分类", systemImage: "folder") { categoryContent = CategoryContent(content: item.content) }
@@ -645,6 +797,330 @@ struct HorizontalSwipeGesture: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ recognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
             other.view is UIScrollView && other is UIPanGestureRecognizer
+        }
+    }
+}
+
+private struct LibraryTrackingScope: Identifiable {
+    let id = UUID()
+    let works: [IosSourceContent]
+}
+
+private struct CatalogueProgress {
+    let site: String
+    let index: Int
+    let count: Int
+    var completed = 0
+    var total: Int?
+    var matched = 0
+    var failed = 0
+}
+
+private final class CatalogueListener: IosFavouriteSearchListener {
+    private let update: @MainActor (Int, Int, Int, Int) -> Void
+
+    init(_ update: @escaping @MainActor (Int, Int, Int, Int) -> Void) { self.update = update }
+
+    func onProgress(completed: Int32, total: Int32, matched: Int32, failed: Int32) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.update(Int(completed), Int(total), Int(matched), Int(failed)) }
+        }
+    }
+}
+
+private struct LibraryTrackingSheet: View {
+    let works: [IosSourceContent]
+    let tracking: IosTracking
+    @ObservedObject var accounts: TrackingAccountsModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var review: IosFavouriteReview?
+    @State private var cancellation: IosCancellation?
+    @State private var progress: CatalogueProgress?
+    @State private var chosenSites: Set<Int32> = []
+    @State private var personalPreview: IosPersonalFavouritePreview?
+    @State private var personalMode = false
+    @State private var personalSite: Int32?
+    @State private var selected: Set<String> = []
+    @State private var request: Task<Void, Never>?
+    @State private var applying = false
+    @State private var linked: Int?
+    @State private var failure: String?
+
+    private var publicSites: [IosTrackingSite] {
+        tracking.sites.filter { site in works.contains { site.supports(mediaKind: $0.mediaKind) } }
+    }
+
+    private var personalSites: [IosTrackingSite] {
+        publicSites.filter { $0.supportsAccount && accounts.accounts[$0.id] != nil }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if progress == nil, let failure { Text(failure).foregroundStyle(.secondary) }
+                if let progress {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(verbatim: "\(progress.site) · \(progress.index)/\(progress.count)")
+                                .font(.headline)
+                            if let total = progress.total {
+                                if total > 0 {
+                                    ProgressView(value: Double(progress.completed), total: Double(total))
+                                }
+                                Text("本批已查询 \(progress.completed)/\(total) · 匹配 \(progress.matched) · 失败 \(progress.failed)")
+                                    .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                            } else {
+                                ProgressView()
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("library.catalogProgress")
+                        Button("取消查询", role: .cancel) { cancelSearch() }
+                            .accessibilityIdentifier("library.cancelCatalogSearch")
+                    }
+                } else if request != nil {
+                    ProgressView()
+                } else if let review {
+                    catalogueResults(review)
+                } else if let linked {
+                    Text("已关联 \(linked) 部作品")
+                } else if let personalPreview {
+                    if personalPreview.matches.isEmpty {
+                        Text("个人追踪列表中没有找到唯一匹配。")
+                    } else {
+                        selectAll(personalPreview.matches)
+                        ForEach(personalPreview.matches, id: \.key) { match in matchRow(match, showSite: false) }
+                    }
+                } else if personalMode {
+                    Section {
+                        ForEach(personalSites, id: \.id) { site in
+                            Button(site.title) { searchPersonal(site.id) }
+                        }
+                    } header: {
+                        Text("仅匹配你已加入个人追踪列表的条目，不会修改网站上的状态或进度。")
+                    }
+                } else {
+                    Section {
+                        ForEach(publicSites, id: \.id) { site in
+                            Button {
+                                if !chosenSites.insert(site.id).inserted { chosenSites.remove(site.id) }
+                            } label: {
+                                Label(site.title, systemImage: chosenSites.contains(site.id) ? "checkmark.circle.fill" : "circle")
+                            }
+                            .accessibilityAddTraits(chosenSites.contains(site.id) ? .isSelected : [])
+                            .accessibilityIdentifier("library.catalogSite.\(site.id)")
+                        }
+                    } header: {
+                        Text("可选择多个网站，无需登录。每站每批最多查询 12 部作品，只在本机保存勾选的关联。")
+                    }
+                    if !personalSites.isEmpty {
+                        Section {
+                            Button("从我的追踪列表匹配", systemImage: "person.crop.circle") { personalMode = true }
+                                .accessibilityIdentifier("library.personalTrackerList")
+                        }
+                    }
+                }
+                if request == nil, personalMode, let personalSite, linked == nil {
+                    Button("刷新作品库") { searchPersonal(personalSite) }
+                }
+            }
+            .navigationTitle(personalMode ? String(localized: "从我的追踪列表匹配") : String(localized: "批量关联追踪网站"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if personalMode {
+                        Button("返回") { backFromPersonal() }.disabled(request != nil)
+                    } else {
+                        Button("关闭") { dismiss() }.disabled(applying)
+                    }
+                }
+                if !personalMode && review == nil {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("搜索所选网站") { search(publicSites.map(\.id).filter(chosenSites.contains), after: nil) }
+                            .disabled(chosenSites.isEmpty || request != nil)
+                            .accessibilityIdentifier("library.searchTrackerSites")
+                    }
+                } else if !selected.isEmpty {
+                    ToolbarItem(placement: .confirmationAction) {
+                        if personalMode {
+                            Button("关联 \(selected.count) 部") { apply() }.disabled(request != nil)
+                        } else {
+                            Button("保存 \(selected.count) 项关联") { apply() }.disabled(request != nil)
+                        }
+                    }
+                }
+            }
+        }
+        .task { await accounts.prepare(tracking) }
+        .interactiveDismissDisabled(applying)
+        .onDisappear {
+            if cancellation != nil { cancelSearch() } else { request?.cancel() }
+        }
+    }
+
+    @ViewBuilder
+    private func catalogueResults(_ review: IosFavouriteReview) -> some View {
+        if let linked { Text("已保存 \(linked) 项关联") }
+        if review.matches.isEmpty {
+            if linked == nil { Text("本批没有唯一匹配的结果。") }
+        } else {
+            let groups = Dictionary(grouping: review.matches, by: \.workKey)
+            let order = orderedWorks(review.matches)
+            Section {
+                selectAll(review.matches)
+            }
+            ForEach(order, id: \.self) { key in
+                if let rows = groups[key], let first = rows.first {
+                    Section {
+                        ForEach(rows, id: \.key) { match in
+                            matchRow(match, showSite: true)
+                        }
+                    } header: {
+                        Text(first.title)
+                    }
+                }
+            }
+        }
+        ForEach(review.sites, id: \.service) { page in
+            let title = page.title
+            Section {
+                Text("已查询 \(Int(page.searched)) · 失败 \(Int(page.failed)) · 剩余 \(Int(page.remaining))")
+                if page.remaining > 0 {
+                    Button("查询 \(title) 下一批") { search([page.service], after: review) }
+                }
+            } header: {
+                Text(title)
+            }
+        }
+    }
+
+    private func orderedWorks(_ rows: [IosFavouriteMatch]) -> [String] {
+        var seen = Set<String>()
+        return rows.map(\.workKey).filter { seen.insert($0).inserted }
+    }
+
+    private func selectAll(_ rows: [IosFavouriteMatch]) -> some View {
+        let keys = Set(rows.map(\.key))
+        let all = keys.isSubset(of: selected)
+        return Button(all ? String(localized: "取消全选") : String(localized: "全选")) {
+            selected = all ? [] : keys
+        }
+    }
+
+    private func matchRow(_ match: IosFavouriteMatch, showSite: Bool) -> some View {
+        Button {
+            if !selected.insert(match.key).inserted { selected.remove(match.key) }
+        } label: {
+            HStack {
+                Image(systemName: selected.contains(match.key) ? "checkmark.circle.fill" : "circle")
+                VStack(alignment: .leading) {
+                    Text(showSite ? match.siteTitle : match.title)
+                    Text("\(match.source) → \(match.remoteTitle) (#\(match.remoteId))")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if match.viaSiteLink {
+                        Text("已在详情页关联到此条目").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .accessibilityAddTraits(selected.contains(match.key) ? .isSelected : [])
+    }
+
+    private func backFromPersonal() {
+        failure = nil
+        linked = nil
+        selected.removeAll()
+        if personalSite != nil {
+            personalSite = nil
+            personalPreview = nil
+        } else {
+            personalMode = false
+        }
+    }
+
+    private func cancelSearch() {
+        request?.cancel()
+        cancellation?.cancel()
+        cancellation = nil
+        progress = nil
+        request = nil
+    }
+
+    private func search(_ sites: [Int32], after previous: IosFavouriteReview?) {
+        guard request == nil, !sites.isEmpty else { return }
+        let token = IosCancellation()
+        cancellation = token
+        request = Task { @MainActor in
+            defer {
+                if cancellation === token {
+                    cancellation = nil
+                    progress = nil
+                    request = nil
+                }
+            }
+            // Leave the previous review and its notices intact until the whole search finishes.
+            var joined = previous
+            var searchFailure: String?
+            for (offset, site) in sites.enumerated() {
+                guard !Task.isCancelled, let provider = tracking.sites.first(where: { $0.id == site }) else { return }
+                let index = offset + 1
+                progress = CatalogueProgress(site: provider.title, index: index, count: sites.count)
+                let listener = CatalogueListener { completed, total, matched, failed in
+                    guard cancellation === token, progress?.index == index else { return }
+                    progress = CatalogueProgress(site: provider.title, index: index, count: sites.count,
+                                                 completed: completed, total: total, matched: matched, failed: failed)
+                }
+                do {
+                    joined = try await tracking.previewFavouriteSite(service: site, contents: works, previous: joined,
+                                                                     cancellation: token, listener: listener)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    searchFailure = error.localizedDescription
+                }
+            }
+            guard !Task.isCancelled, cancellation === token else { return }
+            review = joined
+            failure = searchFailure
+            linked = nil
+        }
+    }
+
+    private func searchPersonal(_ service: Int32) {
+        personalSite = service
+        personalPreview = nil
+        failure = nil
+        linked = nil
+        selected.removeAll()
+        request = Task {
+            defer { request = nil }
+            do {
+                let result = try await accounts.previewPersonalFavourites(service: service, works: works)
+                guard !Task.isCancelled else { return }
+                selected = Set(result.matches.filter(\.viaSiteLink).map(\.key))
+                personalPreview = result
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+
+    private func apply() {
+        applying = true
+        failure = nil
+        let keys = Array(selected)
+        request = Task {
+            defer { applying = false; request = nil }
+            do {
+                if let personalPreview {
+                    linked = try await accounts.applyPersonalFavourites(preview: personalPreview, keys: keys)
+                } else if let review {
+                    linked = try await tracking.applyFavouriteLinks(review: review, keys: keys).intValue
+                    self.review = review.without(keys: keys)
+                }
+                selected.removeAll()
+            } catch {
+                failure = error.localizedDescription
+            }
         }
     }
 }

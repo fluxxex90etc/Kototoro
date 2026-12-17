@@ -26,8 +26,11 @@ class PublicTrackingApiTest {
             assertTrue(query.contains("sort: TIME"))
             val id = if (requests == 1) 21 else 22
             respond("""{"data":{"Page":{"pageInfo":{"hasNextPage":${requests == 1}},
-                "airingSchedules":[{"media":{"id":$id,"type":"ANIME","title":{"romaji":"Scheduled $id"}}},
-                {"media":{"id":21,"type":"ANIME","title":{"romaji":"Duplicate"}}}]}}}""")
+                "airingSchedules":[{"airingAt":${if (requests == 1) day.start else day.end - 1},
+                "media":{"id":$id,"type":"ANIME","title":{"romaji":"Scheduled $id"}}},
+                {"airingAt":${day.start},"media":{"id":21,"type":"ANIME","title":{"romaji":"Duplicate"}}},
+                {"airingAt":${day.start - 1},"media":{"id":23,"type":"ANIME","title":{"romaji":"Before"}}},
+                {"airingAt":${day.end},"media":{"id":24,"type":"ANIME","title":{"romaji":"Tomorrow"}}}]}}}""")
         }) { client ->
             val api = PublicTrackingApi(client)
             val items = api.recommendations(PublicTrackingSite.ANILIST, "VIDEO", "calendar", 2, 1, day)
@@ -124,6 +127,76 @@ class PublicTrackingApiTest {
                     api.recommendations(PublicTrackingSite.BANGUMI, "MANGA", "calendar", 2, 1)
                 }
             }
+        }
+    }
+
+    @Test
+    fun `book trends use recent activity and strictly separate manga from novels`() = runTest {
+        var requests = 0
+        withClient({ request ->
+            requests++
+            assertEquals("graphql.anilist.co", request.url.host)
+            val query = Json.parseToJsonElement((request.body as TextContent).text).jsonObject["query"]!!.jsonPrimitive.content
+            assertTrue(query.contains("sort: TRENDING_DESC"))
+            assertTrue(query.contains("type: MANGA"))
+            assertTrue(query.contains("isAdult: false"))
+            assertTrue(query.contains(if (requests == 1) "format_in: [MANGA, ONE_SHOT]" else "format: NOVEL"))
+            val rows = listOf(
+                Triple(1, "MANGA", 4), Triple(2, "ONE_SHOT", 3), Triple(3, "NOVEL", 2),
+                Triple(4, "MANGA", 0), Triple(5, "NOVEL", 0), Triple(6, "UNKNOWN", 9),
+            ).joinToString { (id, format, activity) ->
+                """{"id":$id,"type":"MANGA","format":"$format","trending":$activity,
+                    "title":{"romaji":"Book $id"},"coverImage":{"extraLarge":"https://example.invalid/$id.jpg"}}"""
+            }
+            respond("""{"data":{"Page":{"media":[$rows]}}}""")
+        }) { client ->
+            val api = PublicTrackingApi(client)
+            assertEquals(listOf(1L, 2L), api.bookTrends(PublicTrackingSite.ANILIST, "MANGA").map { it.remoteId })
+            val novels = api.bookTrends(PublicTrackingSite.ANILIST, "NOVEL")
+            assertEquals(listOf(3L), novels.map { it.remoteId })
+            assertEquals("NOVEL", novels.single().mediaKind)
+            assertTrue(api.bookTrends(PublicTrackingSite.ANILIST, "VIDEO").isEmpty())
+            assertTrue(api.bookTrends(PublicTrackingSite.BANGUMI, "MANGA").isEmpty())
+            assertEquals(2, requests)
+        }
+    }
+
+    @Test
+    fun `tracking candidates reflect exact media support`() {
+        for (kind in listOf("MANGA", "NOVEL")) {
+            assertTrue(PublicTrackingSite.MANGAUPDATES.supports(kind))
+            assertFalse(PublicTrackingSite.SIMKL.supports(kind))
+            assertFalse(PublicTrackingSite.TMDB.supports(kind))
+            assertTrue(PublicTrackingSite.DOUBAN.supports(kind))
+        }
+        assertTrue(PublicTrackingSite.SIMKL.supports("VIDEO"))
+        assertTrue(PublicTrackingSite.TMDB.supports("VIDEO"))
+        assertTrue(PublicTrackingSite.DOUBAN.supports("VIDEO"))
+        assertFalse(PublicTrackingSite.MANGAUPDATES.supports("VIDEO"))
+        assertTrue(PublicTrackingSite.entries.none { it.supports("ALL") })
+        for (site in PublicTrackingSite.entries) {
+            val expectedAccount = site != PublicTrackingSite.DOUBAN
+            assertEquals(expectedAccount, site.supportsAccount, "$site supportsAccount")
+            assertEquals(expectedAccount && site != PublicTrackingSite.TMDB, site.supportsProgress, "$site supportsProgress")
+        }
+    }
+
+    @Test
+    fun `bangumi returns all Saturday subjects in provider order and switches by weekday`() = runTest {
+        withClient({
+            val saturday = (1..9).joinToString { id ->
+                val title = if (id == 1) "名侦探柯南" else "Saturday $id"
+                """{"id":$id,"type":2,"name":"$title"}"""
+            }
+            respond("""[{"weekday":{"id":6},"items":[$saturday]},
+                {"weekday":{"id":7},"items":[{"id":71,"type":2,"name":"Sunday"}]}]""")
+        }) { client ->
+            val api = PublicTrackingApi(client)
+            val saturday = api.recommendations(PublicTrackingSite.BANGUMI, "VIDEO", "calendar", 6, 1)
+            val sunday = api.recommendations(PublicTrackingSite.BANGUMI, "VIDEO", "calendar", 7, 1)
+            assertEquals((1L..9L).toList(), saturday.map { it.remoteId })
+            assertEquals("名侦探柯南", saturday.first().title)
+            assertEquals(listOf(71L), sunday.map { it.remoteId })
         }
     }
 
@@ -243,6 +316,139 @@ class PublicTrackingApiTest {
         withClient({ respond("unavailable", HttpStatusCode.ServiceUnavailable) }) { client ->
             assertThrows(io.ktor.client.plugins.ServerResponseException::class.java) {
                 kotlinx.coroutines.runBlocking { PublicTrackingApi(client).details(PublicTrackingSite.BANGUMI, 42, "MANGA") }
+            }
+        }
+    }
+
+    @Test
+    fun `bangumi releases come from one search newest first and resolve series after the list is shown`() = runTest {
+        var searches = 0
+        val lookups = mutableListOf<Long>()
+        fun row(id: Int, date: String?, cover: Boolean = true) =
+            """{"id":$id,"type":1,"name":"卷 $id","date":${date?.let { "\"$it\"" }},
+                "images":${if (cover) """{"large":"https://image.invalid/$id"}""" else "null"}}"""
+        withClient({ request ->
+            assertEquals("mirror.invalid", request.url.host)
+            val path = request.url.encodedPath
+            if (path == "/v0/search/subjects") {
+                searches++
+                assertEquals("50", request.url.parameters["limit"])
+                val sent = (request.body as io.ktor.http.content.TextContent).text
+                assertTrue(""""air_date":[">=2026-12-07","<=2027-01-05"]""" in sent.replace(" ", ""), sent)
+                assertTrue(""""tag":["小说"]""" in sent.replace(" ", ""), sent)
+                // Heat order: not by date; one undated, one coverless, one before the window.
+                respond("""{"total":7,"data":[${listOf(
+                    row(3, "2026-12-31"), row(1, "2027-01-05"), row(95, null), row(4, "2026-12-07"),
+                    row(93, "2027-01-01", cover = false), row(2, "2027-01-02"), row(96, "2026-12-06"),
+                ).joinToString()}]}""")
+            } else {
+                val id = path.removeSuffix("/subjects").substringAfterLast('/').toLong()
+                lookups += id
+                when (id) {
+                    1L, 3L -> respond("""[{"id":7,"type":4,"relation":"系列"},{"id":8,"type":1,"relation":"前传"},
+                        {"id":500,"type":1,"relation":"系列"}]""")
+                    2L -> respond("[]")
+                    else -> respond("down", HttpStatusCode.ServiceUnavailable)
+                }
+            }
+        }) { client ->
+            val api = PublicTrackingApi(client, bangumiBaseUrl = "https://mirror.invalid/")
+            val partials = mutableListOf<List<Long>>()
+            val items = api.bookReleases(PublicTrackingSite.BANGUMI, "NOVEL", "2026-12-07", "2027-01-05",
+                onPartial = { partials += it.map { item -> item.remoteId } })
+            assertEquals(1, searches)
+            assertEquals(listOf(1L, 2L, 3L, 4L), items.map { it.remoteId })
+            assertEquals(listOf("2027-01-05", "2027-01-02", "2026-12-31", "2026-12-07"), items.map { it.releaseDate })
+            // The list is handed out once, before any series lookup, and the lookups follow.
+            assertEquals(listOf(listOf(1L, 2L, 3L, 4L)), partials)
+            assertEquals(listOf(500L, null, 500L, null), items.map { it.seriesId })
+            assertTrue(items.all { it.mediaKind == "NOVEL" && it.service == 5 })
+            assertEquals(setOf(1L, 2L, 3L, 4L), lookups.toSet())
+
+            lookups.clear()
+            val newest = api.bookReleases(PublicTrackingSite.BANGUMI, "NOVEL", "2026-12-07", "2027-01-05", limit = 1)
+            assertEquals(listOf(1L), newest.map { it.remoteId })
+            assertEquals(listOf(1L), lookups)
+        }
+    }
+
+    @Test
+    fun `book releases are offered for bangumi manga and novels`() = runTest {
+        withClient({ error("no request expected") }) { client ->
+            val api = PublicTrackingApi(client)
+            for (site in PublicTrackingSite.entries) {
+                for (kind in listOf("MANGA", "NOVEL", "VIDEO")) {
+                    val supported = site == PublicTrackingSite.BANGUMI && kind in listOf("MANGA", "NOVEL")
+                    assertEquals(supported, site.supportsBookReleases(kind))
+                    if (!supported) assertTrue(api.bookReleases(site, kind, "2026-11-06", "2026-12-05").isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `tmdb separates live action and anime sections`() = runTest {
+        val paths = mutableListOf<String>()
+        withClient({ request ->
+            paths += request.url.encodedPath + "?" + request.url.encodedQuery
+            when {
+                request.url.encodedPath.endsWith("/trending/all/day") -> respond(
+                    """{"page":1,"total_pages":1,"results":[
+                        {"id":1,"media_type":"tv","name":"Live Drama","genre_ids":[18],"first_air_date":"2026-12-01"},
+                        {"id":2,"media_type":"tv","name":"Anime Show","genre_ids":[16,18],"first_air_date":"2026-12-01"}
+                    ]}"""
+                )
+                request.url.encodedPath.endsWith("/discover/tv") -> respond(
+                    """{"page":1,"total_pages":1,"results":[
+                        {"id":2,"name":"Anime Show","genre_ids":[16],"first_air_date":"2026-11-01"}
+                    ]}"""
+                )
+                else -> error("Unexpected ${request.url}")
+            }
+        }) { client ->
+            val api = PublicTrackingApi(client, mapOf(PublicTrackingSite.TMDB.id to "test-key"))
+            val live = api.sectionPage(PublicTrackingSite.TMDB, "VIDEO", TrackingQuery(TrackingSectionIds.TRENDING, 1))
+            assertEquals(listOf("Live Drama"), live.items.map { it.title })
+
+            val anime = api.sectionPage(
+                PublicTrackingSite.TMDB,
+                "VIDEO",
+                TrackingQuery(TrackingSectionIds.AIRING_ANIME, 1, date = "2026-12-06"),
+            )
+            assertEquals(listOf("Anime Show"), anime.items.map { it.title })
+            assertTrue(paths.last().contains("with_genres=16"))
+            assertTrue(paths.last().contains("with_origin_country=JP"))
+            assertTrue(paths.last().contains("air_date.gte=2026-12-06"))
+            assertTrue(paths.last().contains("air_date.lte=2026-12-06"))
+            assertTrue("first_air_date.gte" !in paths.last())
+            assertEquals("2026-12-06", anime.items.single().releaseDate)
+        }
+    }
+
+    @Test
+    fun `douban manga excludes novel-marked books`() = runTest {
+        withClient({
+            respond(
+                """{"items":[
+                    {"id":"101","type":"book","title":"纯正漫画","tags":[{"name":"漫画"}],"pubdate":["2026-12-01"]},
+                    {"id":"102","type":"book","title":"某轻小说","tags":[{"name":"轻小说"},{"name":"小说"}],"card_subtitle":"作者 / 小说"}
+                ],"total":2}"""
+            )
+        }) { client ->
+            val api = PublicTrackingApi(client)
+            val page = api.sectionPage(PublicTrackingSite.DOUBAN, "MANGA", TrackingQuery(TrackingSectionIds.NEW_RELEASES, 1))
+            assertEquals(listOf("纯正漫画"), page.items.map { it.title })
+            assertEquals("2026-12-01", page.items.single().releaseDate)
+        }
+    }
+
+    @Test
+    fun `a failed release listing stays a failure`() = runTest {
+        withClient({ respond("down", HttpStatusCode.ServiceUnavailable) }) { client ->
+            assertThrows(io.ktor.client.plugins.ServerResponseException::class.java) {
+                kotlinx.coroutines.runBlocking {
+                    PublicTrackingApi(client).bookReleases(PublicTrackingSite.BANGUMI, "NOVEL", "2026-11-06", "2026-12-05")
+                }
             }
         }
     }

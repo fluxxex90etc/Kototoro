@@ -13,7 +13,6 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.skepsun.kototoro.core.prefs.AppSettings
-import eu.kanade.tachiyomi.network.await
 import java.io.ByteArrayOutputStream
 
 internal class GeminiEndToEndTranslator(
@@ -28,6 +27,10 @@ internal class GeminiEndToEndTranslator(
         sourceLang: String,
         targetLang: String,
     ): List<Pair<BubbleInput, String>> = withContext(Dispatchers.IO) {
+        if (!settings.isRemoteE2eApiAllowed()) {
+            log { "GeminiEndToEndTranslator: blocked because remote E2E endpoint is not consented" }
+            return@withContext emptyList()
+        }
         val endpoint = settings.readerE2eApiEndpoint.trim()
         val apiKey = settings.readerE2eApiKey.trim()
         val model = settings.readerE2eApiModel.trim().ifBlank { "gemini-2.0-flash" }
@@ -112,12 +115,10 @@ internal class GeminiEndToEndTranslator(
         }
 
         // Support Google's URL parameter key if no headers were expected
-        var finalUrl = endpoint
-        val trimmedEndpoint = endpoint.trimEnd('/')
-        if (isOpenAiFormat && !trimmedEndpoint.endsWith("/chat/completions")) {
-            finalUrl = "$trimmedEndpoint/chat/completions"
-        } else if (isOpenAiFormat) {
-            finalUrl = trimmedEndpoint // ensures no trailing slash breaks proxy routers
+        var finalUrl = if (isOpenAiFormat) {
+            TranslationApiProviderCatalog.normalizeOpenAiChatEndpoint(endpoint)
+        } else {
+            endpoint
         }
         if (!isOpenAiFormat && !endpoint.contains("key=")) {
             val separator = if (endpoint.contains("?")) "&" else "?"
@@ -152,11 +153,16 @@ internal class GeminiEndToEndTranslator(
 
         log { "GeminiEndToEndTranslator: Sending payload (size: ${payload.toString().length})" }
 
-        val result: Response? = runCatching {
-            okHttpClient.newCall(request).await()
-        }.onFailure {
-            log { "GeminiEndToEndTranslator network error: ${it.message}" }
-        }.getOrNull()
+        val result: Response? = try {
+            TranslationApiRetry.executeWithRetry(
+                okHttpClient, request, retryInference = settings.readerTranslationRetryEnabled,
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log { "GeminiEndToEndTranslator network error: ${e.message}" }
+            null
+        }
 
         if (result == null) return@withContext emptyList()
 

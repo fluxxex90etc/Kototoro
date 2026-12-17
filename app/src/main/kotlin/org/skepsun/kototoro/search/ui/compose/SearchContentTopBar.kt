@@ -78,7 +78,9 @@ internal fun SearchContentTopBar(
     onClearActiveQuery: () -> Unit,
     onQuickFilterOptionClick: (ListFilterOption) -> Unit,
     onToggleTag: (ContentTag, Boolean) -> Unit,
+    onJumpToPage: (() -> Unit)? = null,
     edgeBackdrop: Backdrop? = null,
+    pinnedRowModifier: Modifier = Modifier,
 ) {
     val extractedTags = remember(contentItems, selectedTags, availableTags) {
         buildSourcePinnedTags(
@@ -171,6 +173,7 @@ internal fun SearchContentTopBar(
                         onFilterClick = onFilterClick,
                         onResetFilterClick = onResetFilterClick,
                         onSettingsClick = onSettingsClick,
+                        onJumpToPage = onJumpToPage,
                         onListModeChange = onListModeChange,
                         onGridSizeChange = onGridSizeChange,
                         onShowDisplayOptionsSheet = { showDisplayOptionsSheet = true }
@@ -197,6 +200,7 @@ internal fun SearchContentTopBar(
             if (!searchMode) {
                 if (quickFilter != null) {
                     QuickFilterPinnedRow(
+                        modifier = pinnedRowModifier,
                         quickFilter = quickFilter,
                         activeQuery = activeQuery,
                         onClearActiveQuery = onClearActiveQuery,
@@ -204,6 +208,7 @@ internal fun SearchContentTopBar(
                     )
                 } else {
                     SourceTagsPinnedRow(
+                        modifier = pinnedRowModifier,
                         tags = extractedTags,
                         selectedTags = selectedTags,
                         activeQuery = activeQuery,

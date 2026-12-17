@@ -19,6 +19,7 @@ import org.skepsun.kototoro.parsers.model.ContentChapter
 import org.skepsun.kototoro.parsers.model.ContentSource
 import org.skepsun.kototoro.parsers.model.ContentType
 import org.skepsun.kototoro.parsers.model.NovelChapterContent
+import org.skepsun.kototoro.reader.novel.compose.projectNovelBookStructure
 
 /**
  * T0.4 基线测试：characterization 测试，固定当前 NovelContentLoader 对小说正文 HTML 的处理行为。
@@ -237,6 +238,24 @@ class NovelContentLoaderBaselineTest {
     }
 
     @Test
+    fun `online quotes and dividers project within the original reading block`() {
+        val input = "<hr><p>Intro</p><blockquote><b>Quote</b></blockquote><hr><p>After</p>"
+        val content = convert(input)
+        val blocks = buildNovelDocument(content)
+        val styleHtml = NovelHtmlNormalizer.sanitizeForStyles(input)
+        val styles = novelHtmlToStyledText(styleHtml, keepImages = false)
+
+        assertEquals("Intro\nQuoteAfter\n", content)
+        assertEquals(1, blocks.size)
+        val layout = projectNovelBookStructure(content, blocks, styles).getValue("text-0")
+        assertTrue(layout.dividerBefore)
+        assertEquals(listOf("Intro", "Quote", "After"), layout.sections.map { content.substring(it.sourceRange) })
+        assertEquals(listOf(false, true, false), layout.sections.map { it.quote })
+        assertEquals(listOf(false, false, true), layout.sections.map { it.dividerBefore })
+        assertTrue(layout.sections[1].paragraph.spans.single().style.bold)
+    }
+
+    @Test
     fun `image placeholder on its own line is typed IMAGE and skipped from translation`() {
         val content = "这里是插图说明：\n\n📷 [图片: images/pic1.jpg]\n\n然后继续阅读正文。"
         val paragraphs = NovelParagraphSplitter.split(content)
@@ -255,20 +274,21 @@ class NovelContentLoaderBaselineTest {
     }
 
     @Test
-    fun `text joined to an image placeholder by a single newline is swallowed into the IMAGE paragraph and short text is typed IMAGE`() {
-        // 现状：占位行后跟单换行 + 正文会把整块判为 IMAGE（正文从翻译输入中消失）；
-        // 少于 4 个字符的段落也一律判为 IMAGE（跳过翻译）。
+    fun `text joined to an image placeholder by a single newline is split into its own TEXT paragraph and short text is typed IMAGE`() {
+        // 占位行后跟单换行 + 正文时，占位行与正文拆成各自的段落，正文仍进入翻译输入；
+        // 少于 4 个字符的段落仍一律判为 IMAGE（跳过翻译）。
         val content = "这里是插图说明：\n\n📷 [图片: images/pic1.jpg]\n然后继续阅读正文。\n\n啊"
         val paragraphs = NovelParagraphSplitter.split(content)
         assertEquals(
             listOf(
                 NovelParagraph(0, NovelParagraphType.TEXT, "这里是插图说明："),
-                NovelParagraph(1, NovelParagraphType.IMAGE, "📷 [图片: images/pic1.jpg]\n然后继续阅读正文。"),
-                NovelParagraph(2, NovelParagraphType.IMAGE, "啊"),
+                NovelParagraph(1, NovelParagraphType.IMAGE, "📷 [图片: images/pic1.jpg]"),
+                NovelParagraph(2, NovelParagraphType.TEXT, "然后继续阅读正文。"),
+                NovelParagraph(3, NovelParagraphType.IMAGE, "啊"),
             ),
             paragraphs,
         )
-        assertEquals(listOf("这里是插图说明："), NovelParagraphSplitter.buildTranslationInput(paragraphs))
+        assertEquals(listOf("这里是插图说明：", "然后继续阅读正文。"), NovelParagraphSplitter.buildTranslationInput(paragraphs))
     }
 
     @Test

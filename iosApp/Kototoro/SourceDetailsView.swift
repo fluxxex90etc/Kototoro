@@ -333,18 +333,63 @@ enum DetailsTitlePolicy {
     }
 }
 
+/// The one details page of a work. Opened with a source work it lists its chapters at once; opened with a tracking-site
+/// work it shows the site's details straight away, then converges in place on a source work — the one already bound to
+/// that entry, or the source the reader picks from the background matches — without pushing another page. Either way
+/// a bound tracking work's characters, staff and related works are shown with it.
 struct SourceDetailsView: View {
+    @EnvironmentObject private var library: LibraryModel
+    @EnvironmentObject private var sources: SourcesModel
+    @StateObject private var entry: SourceDetailsEntry
+    private let runtime: IosSources?
+    private let autoResume: Bool
+
+    init(runtime: IosSources, content: IosSourceContent, autoResume: Bool = false) {
+        _entry = StateObject(wrappedValue: SourceDetailsEntry(content: content))
+        self.runtime = runtime
+        self.autoResume = autoResume
+    }
+
+    init(trackingItem: IosTrackingItem, tracking: IosTracking) {
+        _entry = StateObject(wrappedValue: SourceDetailsEntry(trackingItem: trackingItem, tracking: tracking))
+        runtime = nil
+        autoResume = false
+    }
+
+    var body: some View {
+        Group {
+            if let work = entry.work, let runtime = runtime ?? sources.runtime {
+                // A new work rebuilds the source part of the page (chapters, records, downloads) in place.
+                SourceWorkDetailsView(runtime: runtime, content: work, autoResume: autoResume, entry: entry)
+                    .id(ContentMarks.key(work))
+            } else if let item = entry.trackingItem, let tracking = entry.tracking {
+                TrackingWorkLanding(entry: entry, item: item, tracking: tracking)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onDisappear {
+            if entry.takeBoundChange() { Task { await library.refresh() } }
+        }
+    }
+
+    static func chapterSubtitle(_ chapter: IosSourceChapter) -> String? { SourceWorkDetailsView.chapterSubtitle(chapter) }
+
+    static func episodeTitle(_ chapter: IosSourceChapter) -> String { SourceWorkDetailsView.episodeTitle(chapter) }
+}
+
+/// The source work part of the details page: chapters, reading or playing, favourites, downloads and tracking.
+struct SourceWorkDetailsView: View {
     @EnvironmentObject private var library: LibraryModel
     @EnvironmentObject private var sources: SourcesModel
     @EnvironmentObject private var downloads: ReaderDownloadQueue
     @StateObject private var model: SourceDetailsModel
+    @ObservedObject private var entry: SourceDetailsEntry
+    @State private var relatedSelection: TrackingPreviewSelection?
+    @State private var entitySelection: TrackingEntitySelection?
     @AppStorage("community_enabled") private var communityEnabled = false
     @State private var playing: PlaybackRequest?
     @State private var reading: PlaybackRequest?
-    @State private var isTitleExpanded = false
-    @State private var isSummaryExpanded = false
-    /// Folded summary height and the height it needs: the toggle is offered exactly when three lines cut it off.
-    @State private var summaryHeights = (folded: CGFloat(0), full: CGFloat(0))
     @State private var previewingCover = false
     @State private var toastMessage: String?
     @State private var destinationBrowse: IosSource?
@@ -352,6 +397,53 @@ struct SourceDetailsView: View {
     @State private var browseInitialQuery: String?
     @State private var destinationGlobalSearchQuery: String?
     @State private var isFavourite = false
+    @State private var savedElsewhere: IosSourceContent?
+
+    private struct FavouriteLookup: Equatable {
+        let id: String
+        let title: String
+        let aliases: [String]
+        let revision: Int
+        let available: Bool
+    }
+
+    private var favouriteLookup: FavouriteLookup {
+        let item = model.details ?? model.content
+        return FavouriteLookup(id: item.id, title: item.title, aliases: item.altTitles,
+                               revision: library.recordsRevision, available: library.library != nil)
+    }
+
+    @ViewBuilder private var otherSourceNotice: some View {
+        if !isFavourite, let saved = savedElsewhere {
+            let source = sources.favouriteSourceTitle(for: saved, missing: library.missingSources)
+            Button { destinationDetails = saved } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "heart.fill")
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("可能已收藏其他来源的版本")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: source)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.forward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("details.otherSourceFavourite")
+        }
+    }
+
     @State private var savingFavourite = false
     @State private var recordError: String?
     @State private var resume: IosReadingPosition?
@@ -369,16 +461,207 @@ struct SourceDetailsView: View {
     @AppStorage("details.newestFirst") private var newestFirst = false
     /// "source" (default) or "number"; see SourceDetailsModel.orderByNumber.
     @AppStorage("details.chapterOrder") private var chapterOrder = "source"
-    @AppStorage(TagFilterStore.warningsKey) private var tagWarnings = true
+    @AppStorage("tracking.preferredSite") private var metadataSite = 5
+    @AppStorage("tracking.work.useMetadata") private var useMetadata = true
     @State private var headerReadVisible = true
+    /// Set by the header's rating button to scroll the rating section into view.
+    @State private var ratingScrollRequest: UUID?
+    /// Reported by the rating section; preferred over the source's score in the header, as on Android.
+    @State private var communityScore: Double?
+    @State private var feedbackRevision = 0
+    private static let ratingSectionID = "details.ratingSection"
     /// Opened from "continue reading": go straight on with the chapter being read, once.
     private let autoResume: Bool
     @State private var resumed = false
 
-    init(runtime: IosSources, content: IosSourceContent, autoResume: Bool = false) {
+    init(runtime: IosSources, content: IosSourceContent, autoResume: Bool, entry: SourceDetailsEntry) {
         _model = StateObject(wrappedValue: SourceDetailsModel(runtime: runtime, content: content))
         self.autoResume = autoResume
+        self.entry = entry
     }
+
+    /// The tracking work whose characters, staff and related works are shown: the one this page was opened with,
+    /// else the bound one used for display, else the first bound. An auto-matched recommendation is only a suggestion
+    /// until the reader accepts it, so its extras stay hidden until it is bound.
+    private var supplementItem: IosTrackingItem? {
+        entry.displayed ?? boundBindings.first { $0.key == boundSelectedKey } ?? boundBindings.first
+    }
+
+    @ViewBuilder private var trackingSupplement: some View {
+        if let tracking = library.library?.tracking, let item = supplementItem {
+            let characters = entry.people(for: item, characters: true)
+            let staff = entry.people(for: item, characters: false)
+            if !characters.isEmpty {
+                Section {
+                    TrackingPeopleRow(values: characters, title: item.castRailTitle,
+                                      inset: 0, origin: item, tracking: tracking, character: true) { entitySelection = $0 }
+                        .padding(.vertical, 6)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
+                }
+                .listRowSeparator(.hidden)
+            }
+            if !staff.isEmpty {
+                Section {
+                    TrackingPeopleRow(values: staff, title: String(localized: "创作者与制作人员"),
+                                      inset: 0, origin: item, tracking: tracking, character: false) { entitySelection = $0 }
+                        .padding(.vertical, 6)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
+                }
+                .listRowSeparator(.hidden)
+            }
+            if let supplement = entry.supplement {
+                if !supplement.related.isEmpty {
+                    Section {
+                        TrackingRelatedRow(values: supplement.related, title: String(localized: "关联作品"),
+                                           identifier: "related", inset: 0) {
+                            relatedSelection = TrackingPreviewSelection(item: $0, tracking: tracking)
+                        }
+                        .padding(.vertical, 6)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
+                    }
+                    .listRowSeparator(.hidden)
+                }
+                if !supplement.recommendations.isEmpty {
+                    Section {
+                        TrackingRelatedRow(values: supplement.recommendations, title: String(localized: "你可能也喜欢"),
+                                           identifier: "recommendations", inset: 0) {
+                            relatedSelection = TrackingPreviewSelection(item: $0, tracking: tracking)
+                        }
+                        .padding(.vertical, 6)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
+                    }
+                    .listRowSeparator(.hidden)
+                }
+            } else if let error = entry.supplementError {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                        Button("重试补充资料") {
+                            entry.loadSupplement(item, tracking: tracking, force: true)
+                        }
+                        .font(.subheadline)
+                    }
+                    .padding(.vertical, 6)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
+                .listRowSeparator(.hidden)
+            }
+        }
+    }
+
+    @ViewBuilder private var recommendedTrackingSection: some View {
+        if entry.trackingItem == nil, boundBindings.isEmpty, let tracking = library.library?.tracking {
+            if entry.isSearchingTracking && entry.recommendedTrackingItem == nil {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在自动检索关联追踪站作品…").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+                .listRowSeparator(.hidden)
+            } else if let rec = entry.recommendedTrackingItem {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles").font(.caption).foregroundStyle(Color.accentColor)
+                            Text("推荐关联 · \(rec.siteTitle)").font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Spacer(minLength: 0)
+                            if entry.recommendedTrackingMatches.count > 1 {
+                                Menu("切换匹配 (\(entry.recommendedTrackingMatches.count))") {
+                                    ForEach(entry.recommendedTrackingMatches, id: \.key) { candidate in
+                                        Button {
+                                            entry.selectRecommendedTracking(candidate, tracking: tracking)
+                                        } label: {
+                                            Text("\(candidate.title) · \(candidate.siteTitle)")
+                                        }
+                                    }
+                                }
+                                .font(.caption.weight(.medium))
+                                // Shares its List row with the associate button below.
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        HStack(spacing: 12) {
+                            TrackingCoverImage(urlString: rec.coverUrl) {
+                                Rectangle().fill(.quaternary)
+                            }
+                            .frame(width: 48, height: 70)
+                            .clipShape(.rect(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: rec.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                HStack(spacing: 8) {
+                                    if let year = rec.year { Text(verbatim: String(year.intValue)) }
+                                    if let score = rec.score, rec.scoreMax > 0 {
+                                        Label(String(format: "%.1f", score.floatValue / rec.scoreMax * 10),
+                                              systemImage: "star.fill")
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                Task {
+                                    await entry.acceptRecommendedTracking(
+                                        rec, for: model.details ?? model.content, useMetadata: useMetadata,
+                                        accounts: library.trackingAccounts, tracking: tracking
+                                    )
+                                    await refreshMetadata()
+                                }
+                            } label: {
+                                if entry.saving { ProgressView() }
+                                else { Text("关联").font(.subheadline.weight(.semibold)) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(entry.saving)
+                            .accessibilityIdentifier("details.tracking.acceptMatch")
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground).opacity(0.9), in: .rect(cornerRadius: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                }
+                .listRowSeparator(.hidden)
+            }
+        }
+    }
+
+    /// Which source the work is read or played from, and the way to another one. On every source work however the
+    /// page was reached; imported files have no other source.
+    @ViewBuilder private var sourceSwitch: some View {
+        if !model.content.isLocal {
+            Button { changingSource = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.left.arrow.right")
+                    Text(model.isVideo ? "切换播放源" : "切换阅读源").fontWeight(.medium)
+                    Spacer(minLength: 8)
+                    Text(sources.source(named: model.content.sourceName)?.title ?? model.content.sourceName)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                }
+                .font(.subheadline)
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(Color(.secondarySystemGroupedBackground).opacity(0.85), in: .rect(cornerRadius: 12))
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canChangeSource)
+            .accessibilityIdentifier("details.switchSource")
+        }
+    }
+
+    private var canChangeSource: Bool { library.library != nil && (model.details != nil || !model.isLoading) }
 
     private func resumeIfAsked() {
         guard autoResume, !resumed, let details = model.details,
@@ -389,17 +672,24 @@ struct SourceDetailsView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            detailsList
+                .onChange(of: ratingScrollRequest) { _, request in
+                    guard request != nil else { return }
+                    withAnimation(.snappy) { proxy.scrollTo(Self.ratingSectionID, anchor: .top) }
+                }
+        }
+    }
+
+    private var detailsList: some View {
         List {
             header
+            otherSourceNotice
             if let recordError { Text(recordError).foregroundStyle(.red) }
             if model.isLoading && model.details == nil {
-                ProgressView("正在读取详情…").frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                ProgressView("正在读取详情…").frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear).listRowSeparator(.hidden)
                     .accessibilityIdentifier("details.loading")
-            } else if model.isLoading {
-                // A cached or saved list is already shown and usable; the source is being asked again.
-                Label { Text("正在更新章节…") } icon: { ProgressView() }
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("details.updating")
             }
             if let error = model.error {
                 Section {
@@ -412,19 +702,56 @@ struct SourceDetailsView: View {
                 }
             }
             if let details = model.details {
+                if !boundBindings.isEmpty {
+                    Section {
+                        TrackingBindingsPanel(content: model.details ?? model.content, bindings: boundBindings,
+                                              selectedKey: boundSelectedKey, onAdd: { managingTracking = true }) {
+                            Task { await refreshMetadata() }
+                        }
+                    }
+                    .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+                } else {
+                    recommendedTrackingSection
+                }
                 chapterPreview(details)
                 if !model.isVideo && !bookmarks.isEmpty { bookmarkPreview(details) }
                 // After the chapters, as on Android: the community's view of the work, then what is related to it.
                 let community = communityEnabled && !shownContent.isNsfw ? library.library?.community : nil
-                if community != nil || shownContent.rating > 0 || !library.trackingAccounts.accounts.isEmpty {
-                    DetailsRatingSection(
-                        community: community, content: details,
-                        sourceTitle: sources.source(named: shownContent.sourceName)?.title,
-                        sourceScore: shownContent.rating > 0 ? Double(shownContent.rating) * 10 : nil,
-                        tracking: library.library?.tracking, trackingModel: library.trackingAccounts
+                DetailsRatingSection(
+                    community: community, content: details,
+                    sourceTitle: sources.source(named: shownContent.sourceName)?.title,
+                    sourceScore: details.sourceRating > 0 ? Double(details.sourceRating) * 10 : nil,
+                    siteScores: boundBindings.compactMap(DetailsSiteScore.init),
+                    tracking: library.library?.tracking, bindings: boundBindings, trackingModel: library.trackingAccounts,
+                    onCommunityScore: { communityScore = $0 },
+                    onPublished: {
+                        feedbackRevision += 1
+                        if let item = supplementItem, let tracking = library.library?.tracking {
+                            entry.loadSupplement(item, tracking: tracking, force: true)
+                        }
+                    }
+                ) {
+                    WorkCommunitySection(
+                        content: details,
+                        trackingItem: supplementItem,
+                        supplement: entry.supplement,
+                        tracking: library.library?.tracking,
+                        community: community,
+                        accountsModel: library.trackingAccounts,
+                        inset: 0,
+                        showsInlineComposer: false,
+                        feedbackRevision: feedbackRevision,
+                        onRefreshSupplement: {
+                            if let item = supplementItem, let tracking = library.library?.tracking {
+                                entry.loadSupplement(item, tracking: tracking, force: true)
+                            }
+                        }
                     )
                 }
+                .id(Self.ratingSectionID)
                 relatedSection
+                trackingSupplement
             }
         }
         .listStyle(.plain)
@@ -435,7 +762,12 @@ struct SourceDetailsView: View {
         .toolbar(.visible, for: .navigationBar)
         .toolbar(headerReadVisible ? .hidden : .visible, for: .bottomBar)
         .detailsPresence()
-        .modifier(DetailsBackdropModifier(runtime: model.runtime, work: shownContent))
+        .modifier(DetailsBackdropModifier(artwork: .work(model.runtime, shownContent)))
+        .task(id: favouriteLookup) {
+            let item = model.details ?? model.content
+            let result = try? await library.library?.duplicates.savedElsewhere(contents: [item])
+            if !Task.isCancelled { savedElsewhere = result }
+        }
         .refreshable { await refreshDetails() }
         .overlay(alignment: .top) {
             if let toast = toastMessage {
@@ -509,9 +841,13 @@ struct SourceDetailsView: View {
                     Button("追踪与资料", systemImage: "link") { managingTracking = true }
                         .disabled(library.library == nil)
                         .accessibilityIdentifier("details.tracking")
-                    Button("换源", systemImage: "arrow.triangle.swap") { changingSource = true }
-                        .disabled(library.library == nil || (model.details == nil && model.isLoading))
+                    if !model.content.isLocal {
+                        Button(model.isVideo ? "切换播放源" : "切换阅读源", systemImage: "arrow.left.arrow.right") {
+                            changingSource = true
+                        }
+                        .disabled(!canChangeSource)
                         .accessibilityIdentifier("details.changeSource")
+                    }
                     if let url = URL(string: model.content.publicUrl), url.scheme?.hasPrefix("http") == true {
                         Button("在浏览器中打开", systemImage: "safari") { UIApplication.shared.open(url) }
                     }
@@ -521,7 +857,8 @@ struct SourceDetailsView: View {
             }
         }
         .sheet(isPresented: $changingSource) {
-            SourceChangeView(runtime: model.runtime, content: model.details ?? model.content) { target in
+            SourceChangeView(runtime: model.runtime, content: model.details ?? model.content,
+                             preloadedMatches: entry.matcher.matches) { target in
                 model.changeContent(target)
                 metadataContent = nil
                 recordError = nil
@@ -532,11 +869,8 @@ struct SourceDetailsView: View {
         .sheet(isPresented: $managingTracking) {
             NavigationStack {
                 TrackingSitesView(content: model.details ?? model.content) {
-                    Task {
-                        await refreshMetadata()
-                        managingTracking = false
-                        toastMessage = shownContent.metadataSiteTitle.map { String(localized: "已使用 \($0) 资料") } ?? String(localized: "已恢复内容源资料")
-                    }
+                    // The sheet stays open so more sites can be bound; the page behind updates live.
+                    Task { await refreshMetadata() }
                 }
             }
         }
@@ -552,12 +886,33 @@ struct SourceDetailsView: View {
         .navigationDestination(item: $destinationDetails) { target in
             SourceDetailsView(runtime: model.runtime, content: target)
         }
+        .navigationDestination(item: $entitySelection) { selection in
+            TrackingEntityProfilePage(selection: selection)
+        }
+        .navigationDestination(item: $relatedSelection) { selection in
+            SourceDetailsView(trackingItem: selection.item, tracking: selection.tracking)
+        }
+        .task(id: supplementItem.map(TrackingEntityTrail.workID)) {
+            guard let item = supplementItem, let tracking = library.library?.tracking else { return }
+            await entry.loadEntityRails(item, tracking: tracking)
+        }
+        .task(id: supplementItem?.key) {
+            guard let item = supplementItem, let tracking = library.library?.tracking else { return }
+            entry.loadSupplement(item, tracking: tracking)
+        }
+        // How associating the chosen work went, said once it opens here.
+        .task(id: entry.bindNote) {
+            guard let note = entry.bindNote else { return }
+            entry.bindNote = nil
+            withAnimation { toastMessage = note }
+        }
         .navigationDestination(item: $destinationGlobalSearchQuery) { q in
             GlobalSearchView(query: .constant(q))
         }
         .onChange(of: reading == nil) { _, closed in if closed { Task { await refreshRecords() } } }
         .navigationDestination(isPresented: $showingAllChapters) {
-            DetailsChaptersView(model: model, resume: $resume, refresh: refreshDetails, refreshRecords: refreshRecords)
+            DetailsChaptersView(model: model, resume: $resume, refresh: refreshDetails, refreshRecords: refreshRecords,
+                                trackingEpisodes: entry.supplement?.episodes ?? [])
         }
         .navigationDestination(isPresented: $showingBookmarks) {
             DetailsBookmarksView(model: model, bookmarks: $bookmarks, refreshRecords: refreshRecords)
@@ -607,7 +962,13 @@ struct SourceDetailsView: View {
         } catch { recordError = error.localizedDescription }
     }
 
+    /// Every tracker the work is bound to, so the entry chip reflects more than the one shown.
+    @State private var boundBindings: [IosTrackingItem] = []
+    @State private var boundSelectedKey: String?
+    private var boundSiteTitles: [String] { boundBindings.map(\.siteTitle) }
+
     private func refreshMetadata() async {
+        entry.loadDetails()
         guard let tracking = library.library?.tracking else { return }
         let request = UUID()
         metadataRequest = request
@@ -616,6 +977,12 @@ struct SourceDetailsView: View {
             let result = try await tracking.decorate(content: original)
             guard original.id == model.content.id, metadataRequest == request else { return }
             metadataContent = result
+            boundBindings = (try? await tracking.bindings(content: original)) ?? []
+            boundSelectedKey = try? await tracking.selected(content: original)?.key
+            if entry.trackingItem == nil && boundBindings.isEmpty {
+                entry.autoMatchTracking(for: original, tracking: tracking,
+                                        preferredService: metadataSite, existingBindings: boundBindings)
+            }
         } catch { recordError = error.localizedDescription }
     }
 
@@ -636,6 +1003,7 @@ struct SourceDetailsView: View {
                 }
                 TrackingSyncBanner(content: model.details ?? model.content, tracking: library.library?.tracking,
                                    model: library.trackingAccounts)
+                sourceSwitch
             }
             .padding(.vertical, 6)
             .listRowBackground(Color.clear)
@@ -690,7 +1058,14 @@ struct SourceDetailsView: View {
                     .onTapGesture { previewingCover = true }
 
                 VStack(spacing: 6) {
-                    titleText(shown, centered: true)
+                    TrackingTitleLogo(
+                        urlString: supplementItem?.logoUrl ?? entry.supplement?.logoUrl,
+                        maxWidth: 240,
+                        maxHeight: 64,
+                        alignment: .center
+                    ) {
+                        titleText(shown, centered: true)
+                    }
 
                     if let alt = shown.altTitles.first, !alt.isEmpty {
                         Text(alt)
@@ -719,6 +1094,7 @@ struct SourceDetailsView: View {
                 HStack(spacing: 10) {
                     favouriteButton
                     copyTitleButton(shown)
+                    ratingButton(shown)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -757,7 +1133,14 @@ struct SourceDetailsView: View {
                 .onTapGesture { previewingCover = true }
 
             VStack(alignment: .leading, spacing: 8) {
-                titleText(shown, centered: false)
+                TrackingTitleLogo(
+                    urlString: supplementItem?.logoUrl ?? entry.supplement?.logoUrl,
+                    maxWidth: 200,
+                    maxHeight: 52,
+                    alignment: .leading
+                ) {
+                    titleText(shown, centered: false)
+                }
 
                 if let alt = shown.altTitles.first, !alt.isEmpty {
                     Text(alt)
@@ -776,6 +1159,7 @@ struct SourceDetailsView: View {
                     HStack(spacing: 8) {
                         copyTitleButton(shown)
                         favouriteButton
+                        ratingButton(shown)
                     }
                 }
             }
@@ -784,29 +1168,7 @@ struct SourceDetailsView: View {
     }
 
     private func titleText(_ shown: IosSourceContent, centered: Bool) -> some View {
-        // Tapping toggles between the folded three lines and at most six, like Android; a title that needs
-        // more stays ellipsized in both states, so it can never expand the header without bound. The text is
-        // not selectable: `textSelection` installs the text interaction that swallows this tap on a device,
-        // and the copy button already hands over the whole title. The stretched frame keeps the empty space
-        // to the right of a short last line tappable.
-        let title = DetailsTitlePolicy.rendered(shown.title)
-        return Text(title)
-            .font(centered ? .title2.weight(.bold) : .title3.weight(.bold))
-            .multilineTextAlignment(centered ? .center : .leading)
-            .lineSpacing(2)
-            .lineLimit(DetailsTitlePolicy.lineLimit(isExpanded: isTitleExpanded))
-            // Take the height the wrapped text needs at the proposed width. Without this the header lays the
-            // text out on one line and ellipsizes it, so a two- or three-line title could never be read.
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
-            .contentShape(.rect)
-            .onTapGesture {
-                withAnimation(.snappy) { isTitleExpanded.toggle() }
-            }
-            .accessibilityHint(isTitleExpanded ? Text("收起") : Text("展开"))
-            .accessibilityIdentifier("details.title")
-            // Applying tracking metadata replaces the title; the new one starts folded, as in Android.
-            .onChange(of: title) { _, _ in isTitleExpanded = false }
+        DetailsTitleText(title: shown.title, centered: centered, identifier: "details.title")
     }
 
     @ViewBuilder
@@ -839,12 +1201,20 @@ struct SourceDetailsView: View {
         }
     }
 
+    private func trackingChipTitle(_ shown: IosSourceContent) -> String {
+        let extra = boundSiteTitles.count - (shown.metadataSiteTitle == nil ? 0 : 1)
+        if let site = shown.metadataSiteTitle {
+            return extra > 0 ? String(localized: "追踪 · \(site) 等 \(boundSiteTitles.count) 个") : String(localized: "追踪 · \(site)")
+        }
+        return boundSiteTitles.isEmpty ? String(localized: "追踪与资料")
+            : String(localized: "已关联 \(boundSiteTitles.count) 个追踪网站")
+    }
+
     private func trackingChip(_ shown: IosSourceContent) -> some View {
         Button { managingTracking = true } label: {
             HStack(spacing: 5) {
                 Image(systemName: "text.book.closed").font(.caption2)
-                Text(shown.metadataSiteTitle.map { String(localized: "追踪 · \($0)") }
-                     ?? String(localized: "追踪与资料")).font(.caption.weight(.medium))
+                Text(trackingChipTitle(shown)).font(.caption.weight(.medium))
                 Image(systemName: "chevron.right").font(.caption2.weight(.bold)).imageScale(.small)
             }
             .padding(.horizontal, 9).padding(.vertical, 4)
@@ -871,6 +1241,25 @@ struct SourceDetailsView: View {
         .buttonStyle(.glass)
         .buttonBorderShape(.circle)
         .tint(.primary)
+    }
+
+    /// The score beside the quick actions, as on Android: the community's mean once the rating section has read it,
+    /// else the source's own. The section below has the breakdown and the reader's own rating, so a tap scrolls there.
+    @ViewBuilder
+    private func ratingButton(_ shown: IosSourceContent) -> some View {
+        if let score = communityScore ?? (shown.rating > 0 ? Double(shown.rating) * 10 : nil)
+            ?? boundBindings.compactMap(DetailsSiteScore.init).first?.score {
+            let value = score.formatted(.number.precision(.fractionLength(1)))
+            Button { ratingScrollRequest = UUID() } label: {
+                StarScore(value: value)
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.capsule)
+            .tint(.primary)
+            .accessibilityLabel("评分 \(value)")
+            .accessibilityIdentifier("details.rating")
+        }
     }
 
     private var favouriteButton: some View {
@@ -939,8 +1328,8 @@ struct SourceDetailsView: View {
         }
     }
 
-    /// Rating, status, chapters and author as one row of columns split by hairlines (the App Store's information
-    /// strip) in place of a boxed grid. Reading progress is on the read button.
+    /// Status, chapters (with how far in), author and language as one row of columns split by hairlines (the App
+    /// Store's information strip) in place of a boxed grid. The score is beside the quick actions.
     private func hasSummary(_ shown: IosSourceContent) -> Bool {
         !(shown.summary.map(Self.plainText) ?? "").isEmpty || !shown.tags.isEmpty
     }
@@ -948,22 +1337,24 @@ struct SourceDetailsView: View {
     private func metaStrip(_ shown: IosSourceContent) -> some View {
         let listed = model.isVideo ? model.visibleChapters : model.chapters
         // Top-aligned so a column without a detail line keeps its caption on the others' baseline.
-        return HStack(alignment: .top, spacing: 0) {
-            if shown.rating > 0 {
-                metaColumn("评分", value: (Double(shown.rating) * 10).formatted(.number.precision(.fractionLength(1)))) {
-                    CommunityStars(value: Double(shown.rating) * 5, size: 9)
-                }
-                metaDivider
+        // Once reading has started the column says how far in (Android's `current/total`), not only how many.
+        let readChapter = resume.flatMap { position in listed.firstIndex { $0.id == position.chapterId } }
+        let chaptersValue = listed.isEmpty ? "-" : readChapter.map { "\($0 + 1)/\(listed.count)" } ?? String(listed.count)
+        let language = sources.source(named: shown.sourceName)
+            .flatMap { source in
+                Locale.current.localizedString(forLanguageCode: source.locale)
+                    .flatMap { $0.lowercased() == source.locale.lowercased() ? nil : $0 }
             }
-            metaColumn("状态", value: shown.state.map(Self.stateTitle) ?? String(localized: "未知")) {
-                if let timeLeft {
-                    Text(timeLeft).accessibilityIdentifier("details.timeLeft")
-                }
-            }
+        return DetailsMetaStripLayout {
+            metaColumn("状态", value: shown.state.map(Self.stateTitle) ?? String(localized: "未知")) { EmptyView() }
             metaDivider
+            // The chevron marks the caption as the way into the chapter list; the line under the count is how much is
+            // left of it.
             Button { showingAllChapters = true } label: {
-                metaColumn(model.isVideo ? "剧集" : "章节", value: listed.isEmpty ? "-" : String(listed.count)) {
-                    Image(systemName: "chevron.right").imageScale(.small)
+                metaColumn(model.isVideo ? "剧集" : "章节", value: chaptersValue, opensList: true) {
+                    if let timeLeft {
+                        Text(timeLeft).accessibilityIdentifier("details.timeLeft")
+                    }
                 }
             }
             .buttonStyle(.plain)
@@ -971,32 +1362,20 @@ struct SourceDetailsView: View {
             .accessibilityIdentifier("details.meta.chapters")
             metaDivider
             authorColumn(shown)
+            // The source's language; a multi-language or unknown source has no column rather than a "-".
+            if let language {
+                metaDivider
+                metaColumn("语言", value: language) { EmptyView() }
+            }
         }
-        .padding(.vertical, 10)
-        .overlay(alignment: .top) { Divider() }
-        .overlay(alignment: .bottom) { Divider() }
     }
 
-    private var metaDivider: some View {
-        Divider().frame(height: 36)
-    }
+    private var metaDivider: some View { DetailsMetaDivider() }
 
-    private func metaColumn<Detail: View>(_ caption: LocalizedStringKey, value: String,
-                                          @ViewBuilder detail: () -> Detail) -> some View {
-        VStack(spacing: 3) {
-            Text(caption).font(.caption2).foregroundStyle(.secondary)
-            Text(verbatim: value)
-                .font(.headline)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            detail()
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 4)
-        .contentShape(.rect)
+    private func metaColumn<Detail: View>(_ caption: LocalizedStringKey, value: String, opensList: Bool = false,
+                                          valueLines: Int = 1,
+                                          @ViewBuilder detail: @escaping () -> Detail) -> some View {
+        DetailsMetaColumn(caption: caption, value: value, opensList: opensList, valueLines: valueLines, detail: detail)
     }
 
     @ViewBuilder
@@ -1020,7 +1399,7 @@ struct SourceDetailsView: View {
                     }
                 }
             } label: {
-                metaColumn("作者", value: value) { EmptyView() }
+                metaColumn("作者", value: value, valueLines: 2) { EmptyView() }
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("details.meta.author")
@@ -1073,77 +1452,8 @@ struct SourceDetailsView: View {
         }
     }
 
-    @ViewBuilder
     private func summaryContent(_ shown: IosSourceContent, showHeader: Bool) -> some View {
-        let summary = shown.summary.map(Self.plainText) ?? ""
-        let hasSummary = !summary.isEmpty
-        if hasSummary || !shown.tags.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                if showHeader {
-                    Text("简介")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.primary)
-                }
-
-                if hasSummary {
-                    // Selectable, so it takes no tap: on a device the text interaction swallows taps (see the
-                    // title). The button below expands it whenever three lines do not hold it all.
-                    Text(summary)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineSpacing(3)
-                        .lineLimit(isSummaryExpanded ? nil : 3)
-                        .textSelection(.enabled)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                            if !isSummaryExpanded { summaryHeights.folded = $0 }
-                        }
-                        .background(alignment: .topLeading) {
-                            Text(summary)
-                                .font(.callout)
-                                .lineSpacing(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .hidden()
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { summaryHeights.full = $0 }
-                                .accessibilityHidden(true)
-                        }
-                        .accessibilityIdentifier("details.summary")
-
-                    if isSummaryExpanded || summaryHeights.full > summaryHeights.folded + 1 {
-                        Button(isSummaryExpanded ? "收起" : "展开") {
-                            withAnimation { isSummaryExpanded.toggle() }
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("details.summary.toggle")
-                    }
-                }
-
-                if !shown.tags.isEmpty {
-                    FlowLayout(spacing: 6) {
-                        ForEach(shown.tags, id: \.self) { tag in
-                            // Android's sensitive-category highlight; a long press hides works with the tag.
-                            let warned = tagWarnings && IosTags.shared.isWarned(title: tag)
-                            Text(tag)
-                                .font(.caption)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(warned ? AnyShapeStyle(Color.orange.opacity(0.18))
-                                                   : AnyShapeStyle(Color(.tertiarySystemFill)), in: .capsule)
-                                .foregroundStyle(warned ? Color.orange : Color.primary)
-                                .accessibilityIdentifier(warned ? "details.tag.warning" : "details.tag")
-                                .contextMenu {
-                                    Button("加入标签黑名单", systemImage: "eye.slash") {
-                                        TagFilterStore.shared.add(title: tag)
-                                    }
-                                }
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        DetailsSummaryView(summary: shown.summary.map(Self.plainText) ?? "", tags: shown.tags, showHeader: showHeader)
     }
 
     @ViewBuilder
@@ -1244,6 +1554,10 @@ struct SourceDetailsView: View {
         let content = VStack(alignment: .leading, spacing: model.isVideo ? 10 : 12) {
             HStack(spacing: 12) {
                 Text(model.isVideo ? "剧集" : "章节").font(.title3.weight(.bold))
+                // A cached or saved list is already shown; refreshing it is signalled beside the section title.
+                if model.isLoading {
+                    ProgressView().controlSize(.small).accessibilityIdentifier("details.updating")
+                }
                 if model.isVideo && model.lines.count > 1 {
                     Picker("线路", selection: $model.selectedLine) {
                         ForEach(model.lines, id: \.self) { Text($0 ?? String(localized: "默认")).tag($0) }
@@ -1280,6 +1594,14 @@ struct SourceDetailsView: View {
             .buttonStyle(.borderless)
             .pickerStyle(.menu)
             .tint(model.isVideo ? .primary : .accentColor)
+            if model.isVideo, let episodes = entry.supplement?.episodes, !episodes.isEmpty {
+                let aired = TrackingEpisodeHelpers.airedCount(in: episodes)
+                if aired > all.count {
+                    Text("追踪站已播至第 \(aired) 集（当前来源更新至第 \(all.count) 集）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             if preview.isEmpty {
                 Text("暂无章节").foregroundStyle(.secondary).accessibilityIdentifier("details.empty")
@@ -1503,6 +1825,171 @@ struct SourceDetailsView: View {
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// The work title of a details page, shared by source and tracking works.
+struct DetailsTitleText: View {
+    let title: String
+    let centered: Bool
+    let identifier: String
+    @State private var expanded = false
+
+    var body: some View {
+        // Tapping toggles between the folded three lines and at most six, like Android; a title that needs
+        // more stays ellipsized in both states, so it can never expand the header without bound. The text is
+        // not selectable: `textSelection` installs the text interaction that swallows this tap on a device,
+        // and the copy button already hands over the whole title. The stretched frame keeps the empty space
+        // to the right of a short last line tappable.
+        let rendered = DetailsTitlePolicy.rendered(title)
+        Text(rendered)
+            .font(centered ? .title2.weight(.bold) : .title3.weight(.bold))
+            .multilineTextAlignment(centered ? .center : .leading)
+            .lineSpacing(2)
+            .lineLimit(DetailsTitlePolicy.lineLimit(isExpanded: expanded))
+            // Take the height the wrapped text needs at the proposed width. Without this the header lays the
+            // text out on one line and ellipsizes it, so a two- or three-line title could never be read.
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+            .contentShape(.rect)
+            .onTapGesture {
+                withAnimation(.snappy) { expanded.toggle() }
+            }
+            .accessibilityHint(expanded ? Text("收起") : Text("展开"))
+            .accessibilityIdentifier(identifier)
+            // Applying tracking metadata replaces the title; the new one starts folded, as in Android.
+            .onChange(of: rendered) { _, _ in expanded = false }
+    }
+}
+
+/// The information strip under the primary action: columns split by hairlines between two rules.
+struct DetailsMetaStripLayout<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        // Top-aligned so a column without a detail line keeps its caption on the others' baseline.
+        HStack(alignment: .top, spacing: 0, content: content)
+            .padding(.vertical, 10)
+            .overlay(alignment: .top) { Divider() }
+            .overlay(alignment: .bottom) { Divider() }
+    }
+}
+
+struct DetailsMetaDivider: View {
+    var body: some View { Divider().frame(height: 36) }
+}
+
+/// [valueLines] lets a long value such as several authors wrap under its caption before it shrinks.
+struct DetailsMetaColumn<Detail: View>: View {
+    let caption: LocalizedStringKey
+    let value: String
+    var opensList = false
+    var valueLines = 1
+    @ViewBuilder let detail: () -> Detail
+
+    var body: some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 2) {
+                Text(caption)
+                if opensList {
+                    Image(systemName: "chevron.right").imageScale(.small).fontWeight(.semibold)
+                }
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .font(.headline)
+                .lineLimit(valueLines)
+                .multilineTextAlignment(.center)
+                .minimumScaleFactor(0.7)
+            detail()
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 4)
+        .contentShape(.rect)
+    }
+}
+
+/// Synopsis and tags of a details page, shared by source and tracking works. [summary] is plain text.
+struct DetailsSummaryView: View {
+    let summary: String
+    let tags: [String]
+    let showHeader: Bool
+    @State private var expanded = false
+    /// Folded summary height and the height it needs: the toggle is offered exactly when three lines cut it off.
+    @State private var heights = (folded: CGFloat(0), full: CGFloat(0))
+    @AppStorage(TagFilterStore.warningsKey) private var tagWarnings = true
+
+    var body: some View {
+        if !summary.isEmpty || !tags.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                if showHeader {
+                    Text("简介")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.primary)
+                }
+
+                if !summary.isEmpty {
+                    // Selectable, so it takes no tap: on a device the text interaction swallows taps (see the
+                    // title). The button below expands it whenever three lines do not hold it all.
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(3)
+                        .lineLimit(expanded ? nil : 3)
+                        .textSelection(.enabled)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                            if !expanded { heights.folded = $0 }
+                        }
+                        .background(alignment: .topLeading) {
+                            Text(summary)
+                                .font(.callout)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .hidden()
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights.full = $0 }
+                                .accessibilityHidden(true)
+                        }
+                        .accessibilityIdentifier("details.summary")
+
+                    if expanded || heights.full > heights.folded + 1 {
+                        Button(expanded ? "收起" : "展开") {
+                            withAnimation { expanded.toggle() }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("details.summary.toggle")
+                    }
+                }
+
+                if !tags.isEmpty {
+                    FlowLayout(spacing: 6) {
+                        ForEach(tags, id: \.self) { tag in
+                            // Android's sensitive-category highlight; a long press hides works with the tag.
+                            let warned = tagWarnings && IosTags.shared.isWarned(title: tag)
+                            Text(tag)
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(warned ? AnyShapeStyle(Color.orange.opacity(0.18))
+                                                   : AnyShapeStyle(Color(.tertiarySystemFill)), in: .capsule)
+                                .foregroundStyle(warned ? Color.orange : Color.primary)
+                                .accessibilityIdentifier(warned ? "details.tag.warning" : "details.tag")
+                                .contextMenu {
+                                    Button("加入标签黑名单", systemImage: "eye.slash") {
+                                        TagFilterStore.shared.add(title: tag)
+                                    }
+                                }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

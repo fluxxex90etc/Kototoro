@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -49,10 +52,13 @@ import org.skepsun.kototoro.reader.core.VerticalReaderScene
 import org.skepsun.kototoro.reader.core.ViewportMotion
 import org.skepsun.kototoro.reader.core.VisibleNode
 import org.skepsun.kototoro.reader.image.ReaderImageAsset
+import org.skepsun.kototoro.reader.image.ReaderScaledBitmapCache
+import org.skepsun.kototoro.reader.image.ReaderScalingConfig
 import org.skepsun.kototoro.reader.image.TileGrid
 import org.skepsun.kototoro.reader.image.TileSpec
 import org.skepsun.kototoro.reader.image.TileSplit
 import org.skepsun.kototoro.reader.image.TileStore
+import org.skepsun.kototoro.reader.image.drawScaledReaderImage
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -73,6 +79,9 @@ fun ComposeSceneRenderer(
     scrollState: ComposeSceneScrollState = rememberComposeSceneScrollState(initialScrollY),
     placeholderColor: Color = Color.DarkGray,
     imageColorFilter: ColorFilter? = null,
+    scalingConfig: ReaderScalingConfig = ReaderScalingConfig.Default,
+    canvasScale: Float = 1f,
+    isZoomInteracting: Boolean = false,
     assetProvider: (PageId) -> ImageBitmap? = { null },
     readerAssetProvider: ((PageId) -> ReaderImageAsset?)? = null,
     tileStore: TileStore? = null,
@@ -93,7 +102,21 @@ fun ComposeSceneRenderer(
 
     AnimatedDrawBridgeLifecycle(animatedBridge)
 
+    // The gesture below outlives recompositions (it restarts only for a new scene or scroll state), so it reads
+    // the callbacks through these: otherwise a pull would act on the chapter state of when the scene was built.
+    val latestOnScrollProgressChanged by rememberUpdatedState(onScrollProgressChanged)
+    val latestOnMotionChanged by rememberUpdatedState(onMotionChanged)
+    val latestOnOverScroll by rememberUpdatedState(onOverScroll)
+    val latestOnReleaseOverScroll by rememberUpdatedState(onReleaseOverScroll)
+
     val coroutineScope = rememberCoroutineScope()
+    val scaledCache = remember(scalingConfig) {
+        if (scalingConfig.isDefault) null else ReaderScaledBitmapCache(coroutineScope)
+    }
+    DisposableEffect(scaledCache) {
+        onDispose { scaledCache?.clear() }
+    }
+    val scaledCacheRevisionState = scaledCache?.revision?.collectAsState()
     var flingJob by remember { mutableStateOf<Job?>(null) }
     val density = LocalDensity.current
     val decaySpec = remember(density) { splineBasedDecay<Float>(density) }
@@ -115,7 +138,7 @@ fun ComposeSceneRenderer(
                     flingJob?.cancel()
                     scrollState.isFlinging = false
                     if (wasFlinging) {
-                        onMotionChanged(ViewportMotion.Idle)
+                        latestOnMotionChanged(ViewportMotion.Idle)
                         down.consume()
                     }
 
@@ -149,7 +172,7 @@ fun ComposeSceneRenderer(
                             if (totalDisplacementY > touchSlop || totalDisplacementX > touchSlop) {
                                 dragStarted = true
                                 scrollState.isDragging = true
-                                onMotionChanged(
+                                latestOnMotionChanged(
                                     ViewportMotion(
                                         isDragging = true,
                                         timestampNanos = change.uptimeMillis * 1_000_000L,
@@ -168,8 +191,8 @@ fun ComposeSceneRenderer(
                             val desiredScroll = scrollState.scrollY + deltaY
                             val newScroll = desiredScroll.coerceIn(0f, maxScroll)
                             val overscrollDelta = desiredScroll - newScroll
-                            if (overscrollDelta != 0f && onOverScroll != null) {
-                                onOverScroll(overscrollDelta)
+                            if (overscrollDelta != 0f) {
+                                latestOnOverScroll?.invoke(overscrollDelta)
                             }
 
                             val motion = ViewportMotion(
@@ -179,12 +202,12 @@ fun ComposeSceneRenderer(
                                 timestampNanos = change.uptimeMillis * 1_000_000L,
                             )
                             scrollState.snapTo(newScroll)
-                            onMotionChanged(motion)
-                            onScrollProgressChanged(newScroll, maxScroll)
+                            latestOnMotionChanged(motion)
+                            latestOnScrollProgressChanged(newScroll, maxScroll)
                         }
                     } while (event.changes.any { it.pressed })
 
-                    onReleaseOverScroll?.invoke()
+                    latestOnReleaseOverScroll?.invoke()
 
                     if (dragStarted) {
                         scrollState.isDragging = false
@@ -193,7 +216,7 @@ fun ComposeSceneRenderer(
 
                         if (kotlin.math.abs(initialVelocityY) > 100f) {
                             scrollState.isFlinging = true
-                            onMotionChanged(
+                            latestOnMotionChanged(
                                 ViewportMotion(
                                     velocityX = 0f,
                                     velocityY = initialVelocityY,
@@ -221,8 +244,8 @@ fun ComposeSceneRenderer(
                                             timestampNanos = System.nanoTime(),
                                         )
                                         scrollState.snapTo(clamped)
-                                        onMotionChanged(motion)
-                                        onScrollProgressChanged(clamped, maxScroll)
+                                        latestOnMotionChanged(motion)
+                                        latestOnScrollProgressChanged(clamped, maxScroll)
                                         if (clamped <= 0f || clamped >= maxScroll) {
                                             cancelAnimation()
                                         }
@@ -231,21 +254,24 @@ fun ComposeSceneRenderer(
                                     // Fling was interrupted by a new touch down
                                 } finally {
                                     scrollState.isFlinging = false
-                                    onMotionChanged(ViewportMotion.Idle)
+                                    latestOnMotionChanged(ViewportMotion.Idle)
                                 }
                             }
                         } else {
-                            onMotionChanged(ViewportMotion.Idle)
+                            latestOnMotionChanged(ViewportMotion.Idle)
                         }
                     } else {
                         scrollState.isDragging = false
-                        onMotionChanged(ViewportMotion.Idle)
+                        latestOnMotionChanged(ViewportMotion.Idle)
                     }
                 }
             }
             .drawWithContent {
-                // DRAW PHASE: Read scrollState.scrollY here.
-                // Modifying scrollState schedules a redraw without triggering Composition or Layout!
+                scaledCache?.beginDraw()
+                // DRAW PHASE: Read scrollState.scrollY and scaledCacheRevisionState here.
+                // Modifying either schedules a redraw without triggering Composition or Layout!
+                @Suppress("UNUSED_EXPRESSION")
+                scaledCacheRevisionState?.value
                 val currentY = scrollState.scrollY
                 val vWidth = size.width
                 val vHeight = size.height
@@ -268,6 +294,10 @@ fun ComposeSceneRenderer(
                         assetProvider = assetProvider,
                         readerAssetProvider = readerAssetProvider,
                         animatedBridge = animatedBridge,
+                        scalingConfig = scalingConfig,
+                        scaledCache = scaledCache,
+                        isInteracting = scrollState.isDragging || scrollState.isFlinging || isZoomInteracting,
+                        canvasScale = canvasScale,
                     )
                 }
 
@@ -294,6 +324,10 @@ internal fun DrawScope.drawFrameNodes(
     readerAssetProvider: ((PageId) -> ReaderImageAsset?)? = null,
     animatedBridge: AnimatedDrawBridge? = null,
     screenPositionProvider: ((VisibleNode) -> Offset)? = null,
+    scalingConfig: ReaderScalingConfig = ReaderScalingConfig.Default,
+    scaledCache: ReaderScaledBitmapCache? = null,
+    isInteracting: Boolean = false,
+    canvasScale: Float = 1f,
 ) {
     val visiblePageIds = HashSet<PageId>(frame.visibleNodes.size)
     for (node in frame.visibleNodes) {
@@ -334,6 +368,10 @@ internal fun DrawScope.drawFrameNodes(
                 heightInt = heightInt,
                 imageColorFilter = imageColorFilter,
                 placeholderColor = placeholderColor,
+                scalingConfig = scalingConfig,
+                scaledCache = scaledCache,
+                isInteracting = isInteracting,
+                canvasScale = canvasScale,
             )
             continue
         }
@@ -363,12 +401,16 @@ internal fun DrawScope.drawFrameNodes(
 
         if (resolvedBitmap != null) {
             // Actual image loaded: draw seamlessly without any borders, dividers, or text overlays
-            drawImage(
+            drawScaledReaderImage(
                 image = resolvedBitmap,
                 dstOffset = IntOffset(leftInt, topInt),
                 dstSize = IntSize(widthInt, heightInt),
                 colorFilter = imageColorFilter,
-                filterQuality = if (authoritativeBitmap != null) FilterQuality.Medium else FilterQuality.Low,
+                scalingConfig = if (authoritativeBitmap != null) scalingConfig else ReaderScalingConfig.Default,
+                scaledCache = if (authoritativeBitmap != null) scaledCache else null,
+                isInteracting = isInteracting,
+                canvasScale = canvasScale,
+                defaultFilterQuality = if (authoritativeBitmap != null) FilterQuality.Medium else FilterQuality.Low,
             )
         } else {
             drawPlaceholder(
@@ -456,12 +498,11 @@ private fun DrawScope.drawTileLayer(
     imageColorFilter: ColorFilter?,
     tileStore: TileStore,
     drawOverview: Boolean,
-    /**
-     * Lattice areas another layer already covers at a higher density. The base layer skips them: a
-     * resident target tile paints over the same area, so uploading the base tile underneath it is
-     * pure texture traffic (a magnified page measured 42 tiles, about 98MB, per frame).
-     */
     skipLogicalRects: Set<IntRect> = emptySet(),
+    scalingConfig: ReaderScalingConfig = ReaderScalingConfig.Default,
+    scaledCache: ReaderScaledBitmapCache? = null,
+    isInteracting: Boolean = false,
+    canvasScale: Float = 1f,
 ): Boolean {
     val grid = layer.grid
     val orientation = grid.geometry.orientationDegrees
@@ -536,10 +577,20 @@ private fun DrawScope.drawTileLayer(
                 image = tileBitmap,
                 srcOffset = params.srcOffset,
                 srcSize = params.srcSize,
+                sampleOffset = params.sampleOffset,
+                sampleSize = params.sampleSize,
+                srcOriginX = params.srcOriginX,
+                srcOriginY = params.srcOriginY,
+                srcSpanWidth = params.srcSpanWidth,
+                srcSpanHeight = params.srcSpanHeight,
                 dstOffset = params.dstOffset,
                 dstSize = params.dstSize,
                 orientationDegrees = orientation,
                 colorFilter = imageColorFilter,
+                scalingConfig = scalingConfig,
+                scaledCache = scaledCache,
+                isInteracting = isInteracting,
+                canvasScale = canvasScale,
             )
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && Trace.isEnabled()) {
@@ -566,6 +617,10 @@ private fun DrawScope.drawTiledPage(
     heightInt: Int,
     imageColorFilter: ColorFilter?,
     placeholderColor: Color,
+    scalingConfig: ReaderScalingConfig = ReaderScalingConfig.Default,
+    scaledCache: ReaderScaledBitmapCache? = null,
+    isInteracting: Boolean = false,
+    canvasScale: Float = 1f,
 ) {
     val renderedBase = drawTileLayer(
         layer = asset.base,
@@ -586,6 +641,10 @@ private fun DrawScope.drawTiledPage(
         skipLogicalRects = asset.target
             ?.let { residentLatticeRects(it, node, asset.tileStore) }
             ?: emptySet(),
+        scalingConfig = scalingConfig,
+        scaledCache = scaledCache,
+        isInteracting = isInteracting,
+        canvasScale = canvasScale,
     )
 
     val renderedTarget = asset.target?.let { target ->
@@ -603,6 +662,10 @@ private fun DrawScope.drawTiledPage(
             imageColorFilter = imageColorFilter,
             tileStore = asset.tileStore,
             drawOverview = false,
+            scalingConfig = scalingConfig,
+            scaledCache = scaledCache,
+            isInteracting = isInteracting,
+            canvasScale = canvasScale,
         )
     } ?: false
 
@@ -626,16 +689,35 @@ private fun DrawScope.drawBitmapTransformed(
     dstSize: IntSize,
     orientationDegrees: Int,
     colorFilter: ColorFilter?,
+    scalingConfig: ReaderScalingConfig = ReaderScalingConfig.Default,
+    scaledCache: ReaderScaledBitmapCache? = null,
+    isInteracting: Boolean = false,
+    canvasScale: Float = 1f,
+    sampleOffset: IntOffset = srcOffset,
+    sampleSize: IntSize = srcSize,
+    srcOriginX: Float = srcOffset.x.toFloat(),
+    srcOriginY: Float = srcOffset.y.toFloat(),
+    srcSpanWidth: Float = srcSize.width.toFloat(),
+    srcSpanHeight: Float = srcSize.height.toFloat(),
 ) {
     if (orientationDegrees == 0) {
-        drawImage(
+        drawScaledReaderImage(
             image = image,
             srcOffset = srcOffset,
             srcSize = srcSize,
             dstOffset = dstOffset,
             dstSize = dstSize,
             colorFilter = colorFilter,
-            filterQuality = FilterQuality.Medium,
+            scalingConfig = scalingConfig,
+            scaledCache = scaledCache,
+            isInteracting = isInteracting,
+            canvasScale = canvasScale,
+            sampleOffset = sampleOffset,
+            sampleSize = sampleSize,
+            srcOriginX = srcOriginX,
+            srcOriginY = srcOriginY,
+            srcSpanWidth = srcSpanWidth,
+            srcSpanHeight = srcSpanHeight,
         )
     } else {
         val centerX = dstOffset.x + dstSize.width / 2f
@@ -643,14 +725,23 @@ private fun DrawScope.drawBitmapTransformed(
         withTransform({
             rotate(orientationDegrees.toFloat(), pivot = Offset(centerX, centerY))
         }) {
-            drawImage(
+            drawScaledReaderImage(
                 image = image,
                 srcOffset = srcOffset,
                 srcSize = srcSize,
                 dstOffset = dstOffset,
                 dstSize = dstSize,
                 colorFilter = colorFilter,
-                filterQuality = FilterQuality.Medium,
+                scalingConfig = scalingConfig,
+                scaledCache = scaledCache,
+                isInteracting = isInteracting,
+                canvasScale = canvasScale,
+                sampleOffset = sampleOffset,
+                sampleSize = sampleSize,
+                srcOriginX = srcOriginX,
+                srcOriginY = srcOriginY,
+                srcSpanWidth = srcSpanWidth,
+                srcSpanHeight = srcSpanHeight,
             )
         }
     }
@@ -680,6 +771,12 @@ internal object TiledPageDrawMath {
         val srcSize: IntSize,
         val dstOffset: IntOffset,
         val dstSize: IntSize,
+        val sampleOffset: IntOffset = srcOffset,
+        val sampleSize: IntSize = srcSize,
+        val srcOriginX: Float = srcOffset.x.toFloat(),
+        val srcOriginY: Float = srcOffset.y.toFloat(),
+        val srcSpanWidth: Float = srcSize.width.toFloat(),
+        val srcSpanHeight: Float = srcSize.height.toFloat(),
     )
 
     fun computeTileDrawParams(
@@ -709,6 +806,23 @@ internal object TiledPageDrawMath {
 
         if (srcW <= 0 || srcH <= 0) return null
 
+        // Expose decoded seam-padding pixels across internal tile boundaries while clamping
+        // strictly to real page, trim-margin, and double-page split edges.
+        val validPageEncoded = grid.geometry.mapLogicalToEncodedRegion(
+            IntRect.fromLtwh(splitOriginX, 0, grid.pageSize.width, grid.pageSize.height),
+        )
+        val validEncodedLeft = maxOf(spec.decodeRegion.left, validPageEncoded.left)
+        val validEncodedTop = maxOf(spec.decodeRegion.top, validPageEncoded.top)
+        val validEncodedRight = minOf(spec.decodeRegion.right, validPageEncoded.right)
+        val validEncodedBottom = minOf(spec.decodeRegion.bottom, validPageEncoded.bottom)
+
+        val sampleLeft = ((validEncodedLeft - spec.decodeRegion.left) / sampleSize).coerceIn(0, srcX)
+        val sampleTop = ((validEncodedTop - spec.decodeRegion.top) / sampleSize).coerceIn(0, srcY)
+        val sampleRight = ((validEncodedRight - spec.decodeRegion.left) / sampleSize)
+            .coerceIn(srcX + srcW, tileBitmapWidth)
+        val sampleBottom = ((validEncodedBottom - spec.decodeRegion.top) / sampleSize)
+            .coerceIn(srcY + srcH, tileBitmapHeight)
+
         val tileScreenLeft = screenLeft + spec.logicalRect.left * toScreenX
         val tileScreenTop = screenTop + spec.logicalRect.top * toScreenY
         val tileScreenWidth = spec.logicalRect.width * toScreenX
@@ -720,12 +834,72 @@ internal object TiledPageDrawMath {
         val dstBottom = (tileScreenTop + tileScreenHeight).roundToInt()
         val dstW = (dstRight - dstLeft).coerceAtLeast(1)
         val dstH = (dstBottom - dstTop).coerceAtLeast(1)
+        val resolvedDstRight = dstLeft + dstW
+        val resolvedDstBottom = dstTop + dstH
+
+        // Carry the exact continuous page-to-screen transform onto the tile's integer destination
+        // box so adjacent tiles evaluate the same subpixel source coordinates across odd-width or
+        // fractionally panned boundaries instead of rescaling each tile independently.
+        val safeToScreenX = toScreenX.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val safeToScreenY = toScreenY.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val adjLogLeft = contentLogical.left + (dstLeft - tileScreenLeft) / safeToScreenX
+        val adjLogRight = contentLogical.right + (resolvedDstRight - (tileScreenLeft + tileScreenWidth)) / safeToScreenX
+        val adjLogTop = contentLogical.top + (dstTop - tileScreenTop) / safeToScreenY
+        val adjLogBottom = contentLogical.bottom + (resolvedDstBottom - (tileScreenTop + tileScreenHeight)) / safeToScreenY
+
+        val geom = grid.geometry
+        val logW = geom.logicalSize.width.toFloat()
+        val logH = geom.logicalSize.height.toFloat()
+        val encLeft: Float
+        val encTop: Float
+        val encRight: Float
+        val encBottom: Float
+        when (geom.orientationDegrees) {
+            90 -> {
+                encLeft = geom.contentRect.left + adjLogTop
+                encRight = geom.contentRect.left + adjLogBottom
+                encTop = geom.contentRect.top + (logW - adjLogRight)
+                encBottom = geom.contentRect.top + (logW - adjLogLeft)
+            }
+            180 -> {
+                encLeft = geom.contentRect.left + (logW - adjLogRight)
+                encRight = geom.contentRect.left + (logW - adjLogLeft)
+                encTop = geom.contentRect.top + (logH - adjLogBottom)
+                encBottom = geom.contentRect.top + (logH - adjLogTop)
+            }
+            270 -> {
+                encLeft = geom.contentRect.left + (logH - adjLogBottom)
+                encRight = geom.contentRect.left + (logH - adjLogTop)
+                encTop = geom.contentRect.top + adjLogLeft
+                encBottom = geom.contentRect.top + adjLogRight
+            }
+            else -> {
+                encLeft = geom.contentRect.left + adjLogLeft
+                encRight = geom.contentRect.left + adjLogRight
+                encTop = geom.contentRect.top + adjLogTop
+                encBottom = geom.contentRect.top + adjLogBottom
+            }
+        }
+        val invSample = 1f / sampleSize.toFloat()
+        val srcOriginX = (encLeft - spec.decodeRegion.left) * invSample
+        val srcOriginY = (encTop - spec.decodeRegion.top) * invSample
+        val srcSpanWidth = ((encRight - encLeft) * invSample).coerceAtLeast(1e-4f)
+        val srcSpanHeight = ((encBottom - encTop) * invSample).coerceAtLeast(1e-4f)
 
         return TileDrawParams(
             srcOffset = IntOffset(srcX, srcY),
             srcSize = IntSize(srcW, srcH),
             dstOffset = IntOffset(dstLeft, dstTop),
             dstSize = IntSize(dstW, dstH),
+            sampleOffset = IntOffset(sampleLeft, sampleTop),
+            sampleSize = IntSize(
+                (sampleRight - sampleLeft).coerceAtLeast(srcW),
+                (sampleBottom - sampleTop).coerceAtLeast(srcH),
+            ),
+            srcOriginX = srcOriginX,
+            srcOriginY = srcOriginY,
+            srcSpanWidth = srcSpanWidth,
+            srcSpanHeight = srcSpanHeight,
         )
     }
 }

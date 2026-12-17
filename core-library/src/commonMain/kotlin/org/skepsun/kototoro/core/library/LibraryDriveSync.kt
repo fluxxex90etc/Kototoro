@@ -2,12 +2,14 @@ package org.skepsun.kototoro.core.library
 
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
-import kotlinx.coroutines.flow.toList
 import org.skepsun.kototoro.core.db.MangaDatabase
 import org.skepsun.kototoro.core.db.entity.MangaEntity
 import org.skepsun.kototoro.core.db.entity.MangaSourceEntity
 import org.skepsun.kototoro.parsers.network.CloudFlareProtection
+import org.skepsun.kototoro.sync.google.data.applySyncStats
+import org.skepsun.kototoro.sync.google.data.dumpSyncStats
 import org.skepsun.kototoro.sync.google.data.model.*
+import org.skepsun.kototoro.sync.google.domain.GoogleDriveSyncMerger
 import org.skepsun.kototoro.sync.google.domain.SyncContentStore
 import org.skepsun.kototoro.sync.google.domain.importSyncContent
 import org.skepsun.kototoro.tracker.data.mergeRestoredTrack
@@ -30,7 +32,7 @@ class LibraryDriveSync(private val database: MangaDatabase, private val sourceEd
             if (snapshot != null && sourceEdits != null) applySourceStates(snapshot.sourceStates, sourceEdits, applied)
             val history = database.getHistoryDao().findAllEntriesIncludingDeleted()
             val favourites = database.getFavouritesDao().findAllEntriesIncludingDeleted()
-            val stats = database.getStatsDao().dump().toList()
+            val stats = database.dumpSyncStats()
             val tracks = database.getTracksDao().dump()
             val logs = database.getTrackLogsDao().dump()
             val ids = (history.map { it.mangaId } + favourites.map { it.mangaId } + stats.map { it.mangaId } +
@@ -42,8 +44,10 @@ class LibraryDriveSync(private val database: MangaDatabase, private val sourceEd
                 categories = database.getFavouriteCategoriesDao().dump().map(::SyncFavouriteCategory),
                 history = history.map(::SyncHistory),
                 favourites = favourites.map(::SyncFavourite),
-                stats = stats.map(::SyncStats),
+                stats = stats,
                 feed = SyncFeedState(tracks.map(::SyncTrack), logs.map(::SyncTrackLog)),
+                trackingBindings = GoogleDriveSyncMerger
+                    .compactTrackingBindings(database.dumpDriveTrackingBindings() + snapshot?.trackingBindings.orEmpty()),
                 config = snapshot?.config,
                 repositories = snapshot?.repositories.orEmpty(),
                 sourceStates = if (sourceEdits == null) snapshot?.sourceStates.orEmpty() else {
@@ -90,7 +94,9 @@ class LibraryDriveSync(private val database: MangaDatabase, private val sourceEd
             "云端分类编号超出支持范围，已停止同步"
         }
         // Import before merging state: the same numeric id can identify different works on two devices.
-        val imported = importSyncContent(snapshot.content, contentStore())
+        val store = contentStore()
+        val imported = importSyncContent(snapshot.content, store)
+        database.applyDriveTrackingBindings(snapshot.trackingBindings, store)
         val categories = database.getFavouriteCategoriesDao()
         for (remote in snapshot.categories) {
             val local = categories.findIncludingDeleted(remote.id)
@@ -102,11 +108,7 @@ class LibraryDriveSync(private val database: MangaDatabase, private val sourceEd
         for (remote in snapshot.history) {
             val id = imported.localIdOf(remote.mangaId) ?: continue
             if (!database.getMangaDao().contains(id)) continue
-            val local = database.getHistoryDao().findIncludingDeleted(id)
-            if (local == null || remote.updatedAt > local.updatedAt ||
-                (remote.updatedAt == local.updatedAt && remote.deletedAt > local.deletedAt)) {
-                database.getHistoryDao().upsertSync(remote.toEntity(id))
-            }
+            database.applySyncedHistory(id, remote)
         }
         for (remote in snapshot.favourites) {
             val id = imported.localIdOf(remote.mangaId) ?: continue
@@ -120,9 +122,7 @@ class LibraryDriveSync(private val database: MangaDatabase, private val sourceEd
         }
         for (remote in snapshot.stats) {
             val id = imported.localIdOf(remote.mangaId) ?: continue
-            if (database.getMangaDao().contains(id) && database.getStatsDao().find(id, remote.startedAt) == null) {
-                database.getStatsDao().upsert(remote.toEntity(id))
-            }
+            if (database.getMangaDao().contains(id)) database.applySyncStats(remote, id)
         }
         for (remote in snapshot.feed.tracks) {
             val id = imported.localIdOf(remote.mangaId) ?: continue

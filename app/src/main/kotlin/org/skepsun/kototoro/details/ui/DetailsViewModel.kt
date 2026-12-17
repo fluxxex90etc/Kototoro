@@ -30,12 +30,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import org.skepsun.kototoro.core.util.ext.combine as extCombine
 import org.skepsun.kototoro.core.util.ext.sanitize
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
@@ -94,7 +96,7 @@ import org.skepsun.kototoro.details.ui.model.ContentBranch
 import org.skepsun.kototoro.details.ui.model.DetailsSourceOption
 import org.skepsun.kototoro.alternatives.domain.MigrateUseCase
 import org.skepsun.kototoro.details.ui.model.DetailsChapterSourceTab
-import org.skepsun.kototoro.details.ui.model.ChapterListItem.Companion.FLAG_DOWNLOADED
+import org.skepsun.kototoro.details.ui.model.withVideoDownloads
 import org.skepsun.kototoro.details.ui.model.findChapterByHistory
 import org.skepsun.kototoro.details.ui.pager.ChaptersPagesViewModel
 import org.skepsun.kototoro.discover.ui.details.LocalSearchState
@@ -142,7 +144,6 @@ import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteItem
 import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteItemDetails
 import org.skepsun.kototoro.core.parser.ContentDataRepository.MetadataSourceSelection as PersistedMetadataSourceSelection
 import javax.inject.Inject
-import kotlin.experimental.or
 import org.skepsun.kototoro.parsers.model.ContentType
 import org.skepsun.kototoro.details.ui.model.EntityRelationSection
 import org.skepsun.kototoro.details.ui.model.EntityRelationItem
@@ -153,6 +154,7 @@ import org.skepsun.kototoro.filter.ui.model.UiTagGroup
 import org.skepsun.kototoro.search.domain.ALL_SEARCH_CONTENT_KINDS
 import org.skepsun.kototoro.search.domain.ALL_SOURCE_TYPES
 import org.skepsun.kototoro.search.domain.SearchContentKind
+import org.skepsun.kototoro.search.domain.SearchFilters
 import org.skepsun.kototoro.search.domain.matches
 import org.skepsun.kototoro.space.domain.SpaceContentPolicy
 import org.skepsun.kototoro.space.domain.SpaceId
@@ -199,8 +201,6 @@ internal fun DetailsOrigin.initialContentIntentOrNull(): ContentIntent? = when (
 }
 
 private const val ENTITY_RELATION_SECTIONS_DEBOUNCE_MS = 120L
-private const val TRACKING_SUGGESTION_THRESHOLD = 0.9f
-private const val TRACKING_SUGGESTION_GAP_THRESHOLD = 0.03f
 private const val TRACKING_SUGGESTION_RESULT_LIMIT = 3
 private const val SOURCE_SEARCH_TIMEOUT_MS = 12_000L
 private const val READING_SEARCH_MAX_PARALLELISM = 4
@@ -541,9 +541,9 @@ class DetailsViewModel @Inject constructor(
     /** The content kinds last chosen for the reading search by the work's kind rather than by hand. */
     private var appliedDefaultReadingSearchKinds: Set<SearchContentKind>? = null
     private val readingSearchScopeFilters = MutableStateFlow(
-        // Shares the remembered choice with the search screen, so "hide empty sources" does not have to be
-        // ticked again in every source search.
-        ReadingSearchScopeFilterUiState(hideEmpty = settings.isSearchHideEmptySourcesEnabled),
+        // Tier 3: this panel's own scope. Deliberately not seeded from the persisted search scope nor from the
+        // global "hide empty" switch: switching source while reading a work must not read or write search state.
+        ReadingSearchScopeFilterUiState(),
     )
     private val readingSearchPrimaryUiState = combine(
         readingSearchSources,
@@ -600,15 +600,17 @@ class DetailsViewModel @Inject constructor(
         isChaptersReversed,
         isChaptersInGridView,
         isHideReadChapters,
+        isKeepReadChaptersDimmed,
         isMergeRepeatedChapters,
         showMergeRepeatedChapters,
         isDownloadedOnly,
         emptyReason,
-    ) { isChaptersReversed, isChaptersInGridView, isHideReadChapters, isMergeRepeatedChapters, showMergeRepeatedChapters, isDownloadedOnly, emptyReason ->
+    ) { isChaptersReversed, isChaptersInGridView, isHideReadChapters, isKeepReadChaptersDimmed, isMergeRepeatedChapters, showMergeRepeatedChapters, isDownloadedOnly, emptyReason ->
         ChaptersPaneControlsUiState(
             isChaptersReversed = isChaptersReversed,
             isChaptersInGridView = isChaptersInGridView,
             isHideReadChapters = isHideReadChapters,
+            isKeepReadChaptersDimmed = isKeepReadChaptersDimmed,
             isMergeRepeatedChapters = isMergeRepeatedChapters,
             showMergeRepeatedChapters = showMergeRepeatedChapters,
             isDownloadedOnly = isDownloadedOnly,
@@ -629,11 +631,19 @@ class DetailsViewModel @Inject constructor(
     private var allEnabledSourcesByName: Map<String, org.skepsun.kototoro.parsers.model.ContentSource> = emptyMap()
     @Volatile
     private var lastTranslateVisibilityRequest: TranslateVisibilityRequest? = null
-    private val activeSourcePreset = settings.observeAsFlow(
-        AppSettings.KEY_ACTIVE_SOURCE_PRESET_ID,
-    ) {
-        activeSourcePresetId
-    }.mapLatest { presetId ->
+    /**
+     * The preset that narrows the reading-source panel: a preset pinned in this panel ([ReadingSearchScopeFilterUiState.
+     * languagePresetId]) wins, otherwise the global browsing preset applies. Only read, never written.
+     */
+    private val effectiveReadingSearchPresetId: Flow<Long> = combine(
+        settings.observeAsFlow(AppSettings.KEY_ACTIVE_SOURCE_PRESET_ID) {
+            activeSourcePresetId
+        },
+        readingSearchScopeFilters.map { it.languagePresetId },
+    ) { globalPresetId, localPresetId ->
+        localPresetId ?: globalPresetId
+    }.distinctUntilChanged()
+    private val activeSourcePreset = effectiveReadingSearchPresetId.mapLatest { presetId ->
         if (presetId > 0L) {
             sourcePresetsRepository.getById(presetId)
         } else {
@@ -2719,7 +2729,9 @@ class DetailsViewModel @Inject constructor(
             mangaDetails = mangaDetails,
             favouriteCategories = favouriteCategories,
             historyInfo = historyInfo,
-            trackingSuggestion = trackingSuggestion,
+            trackingSuggestion = trackingSuggestion?.takeIf {
+                linkedTrackingItems.isEmpty() && it.localContent?.id == mangaDetails?.id
+            },
             linkedTrackingItems = linkedTrackingItems,
         )
     }.combine(unifiedRating) { header, unifiedRating ->
@@ -2787,11 +2799,7 @@ class DetailsViewModel @Inject constructor(
         if (initialContentIntentOverride?.mangaId?.takeIf { it != 0L } != null || intent.mangaId != 0L || intent.manga != null) {
             loadingJob = doLoad(force = false)
         }
-        scrobblingInfo
-            .onEach {
-                refreshTrackingMatchSuggestion()
-            }
-            .launchIn(viewModelScope + Dispatchers.Default)
+        observeTrackingSuggestions()
         launchJob(Dispatchers.Default + SkipErrors) {
             val manga = mangaDetails.firstOrNull { !it?.chapters.isNullOrEmpty() } ?: return@launchJob
             val h = history.firstOrNull()
@@ -2802,14 +2810,6 @@ class DetailsViewModel @Inject constructor(
         launchJob(Dispatchers.Default) {
             val manga = mangaDetails.firstOrNull { it != null && it.isLocal } ?: return@launchJob
             remoteContent.value = interactor.findRemote(manga.toContent())
-        }
-        launchJob(Dispatchers.Default) {
-            val content = resolveCurrentLocalContent() ?: return@launchJob
-            if (!content.isLocal) {
-                trackingMatchSuggestion.value = null
-                return@launchJob
-            }
-            refreshTrackingMatchSuggestion()
         }
         launchJob(Dispatchers.Default) {
             mangaDetails.filterNotNull().collect { details ->
@@ -3103,12 +3103,19 @@ class DetailsViewModel @Inject constructor(
 
     val trackingEditBusy = MutableStateFlow(false)
 
-    fun bindTrackingSource(item: TrackingSiteItem) {
+    fun bindTrackingSource(item: TrackingSiteItem) = bindTrackingSource(item, suggestion = null)
+
+    private fun bindTrackingSource(item: TrackingSiteItem, suggestion: TrackingSiteMatchResult?) {
         if (!trackingEditBusy.compareAndSet(false, true)) return
         launchJob(Dispatchers.IO) {
             try {
                 val localMangaId = ensureCurrentWorkContent() ?: return@launchJob
+                if (suggestion != null && suggestion.localContent?.id != localMangaId) return@launchJob
                 val details = trackingSiteDiscoveryService.getDetails(item.service, item.remoteId, item.url)
+                if (suggestion != null && (trackingMatchSuggestion.value !== suggestion ||
+                        currentObservedLocalMangaIdSnapshot() != localMangaId || hasTrackingBinding(localMangaId))) {
+                    return@launchJob
+                }
                 cacheTrackingDetails(details)
                 trackingSiteCacheRepository.saveDetails(details)
                 // Linking must preserve the remote entry's existing status, score and progress.
@@ -3181,42 +3188,28 @@ class DetailsViewModel @Inject constructor(
     }
 
     fun toggleReadingSearchSourceType(type: SourceType) {
-        readingSearchScopeFilters.update { current ->
-            val updated = current.sourceTypes.toMutableSet().apply {
-                if (!add(type)) {
-                    remove(type)
-                }
-            }.ifEmpty { ALL_SOURCE_TYPES }
-            current.copy(sourceTypes = updated)
-        }
+        readingSearchScopeFilters.update { it.withSourceTypeToggled(type) }
     }
 
     fun toggleReadingSearchContentKind(kind: SearchContentKind) {
-        readingSearchScopeFilters.update { current ->
-            val updated = current.contentKinds.toMutableSet().apply {
-                if (!add(kind)) {
-                    remove(kind)
-                }
-            }.ifEmpty { ALL_SEARCH_CONTENT_KINDS }
-            current.copy(contentKinds = updated)
-        }
+        readingSearchScopeFilters.update { it.withContentKindToggled(kind) }
     }
 
     fun setReadingSearchPinnedOnly(enabled: Boolean) {
-        readingSearchScopeFilters.update { it.copy(pinnedOnly = enabled) }
+        readingSearchScopeFilters.update { it.withPinnedOnly(enabled) }
     }
 
     fun setReadingSearchHideEmpty(enabled: Boolean) {
-        readingSearchScopeFilters.update { it.copy(hideEmpty = enabled) }
-        if (settings.isSearchHideEmptySourcesEnabled != enabled) {
-            settings.isSearchHideEmptySourcesEnabled = enabled
-        }
+        // Local to this panel only: the persisted search scope keeps its own "hide empty" choice.
+        readingSearchScopeFilters.update { it.withHideEmpty(enabled) }
     }
 
-    fun setActiveLanguagePreset(presetId: Long) {
-        if (settings.activeSourcePresetId != presetId) {
-            settings.activeSourcePresetId = presetId
-        }
+    /**
+     * Pins a language preset for the reading-source panel of this work only. [SearchFilters.PRESET_FOLLOW_GLOBAL]
+     * (or null) returns to following the global browsing preset. The global setting is never written.
+     */
+    fun setActiveLanguagePreset(presetId: Long?) {
+        readingSearchScopeFilters.update { it.withLanguagePreset(presetId) }
     }
 
     fun setReadingSearchSortOrder(sortOrder: SortOrder) {
@@ -3834,14 +3827,17 @@ class DetailsViewModel @Inject constructor(
     }
 
     fun bindTrackingMatch(match: TrackingSiteMatchResult) {
-        bindTrackingSource(TrackingSiteItem(
-            service = match.service, remoteId = match.remoteId, title = match.title, url = match.url,
-        ))
+        if (trackingMatchSuggestion.value !== match || linkedTrackingItems.value.isNotEmpty()) return
+        bindTrackingSource(
+            TrackingSiteItem(service = match.service, remoteId = match.remoteId, title = match.title, url = match.url),
+            suggestion = match,
+        )
     }
 
     fun ignoreTrackingSuggestion(match: TrackingSiteMatchResult) {
         launchJob(Dispatchers.Default) {
-            val content = resolveCurrentLocalContent() ?: return@launchJob
+            val content = match.localContent ?: return@launchJob
+            if (trackingMatchSuggestion.value !== match) return@launchJob
             dataRepository.setIgnoredTrackingSuggestion(
                 mangaId = content.id,
                 suggestion = org.skepsun.kototoro.core.parser.ContentDataRepository.IgnoredTrackingSuggestion(
@@ -3849,7 +3845,7 @@ class DetailsViewModel @Inject constructor(
                     remoteId = match.remoteId,
                 ),
             )
-            trackingMatchSuggestion.value = null
+            trackingMatchSuggestion.compareAndSet(match, null)
         }
     }
 
@@ -3906,6 +3902,21 @@ class DetailsViewModel @Inject constructor(
 
     fun setShowAllCategories(showAll: Boolean) {
         showAllPickerCategories.value = showAll
+    }
+
+    /**
+     * Saves the open title into the category chosen as the default one and returns true; returns false, changing
+     * nothing, when no default is set or it was deleted, so the caller falls back to the category dialog.
+     */
+    suspend fun saveToDefaultFavouriteCategory(): Boolean = kotlinx.coroutines.withContext(Dispatchers.Default) {
+        val defaultId = settings.defaultFavouriteCategoryId
+        if (defaultId == 0L) return@withContext false
+        val content = getContentOrNull() ?: return@withContext false
+        if (favouritesRepository.observeCategories().first().none { it.id == defaultId }) {
+            return@withContext false
+        }
+        favouritesRepository.addToCategory(defaultId, listOf(content))
+        true
     }
 
     fun setFavouriteCategory(categoryId: Long, isChecked: Boolean) {
@@ -4050,84 +4061,43 @@ class DetailsViewModel @Inject constructor(
         return service.name
     }
 
-    private fun refreshTrackingMatchSuggestion() {
-        launchJob(Dispatchers.Default) {
-            val content = resolveCurrentLocalContent() ?: return@launchJob
-            if (!content.isLocal) {
-                trackingMatchSuggestion.value = null
-                return@launchJob
-            }
-            if (selectedMetadataSource.value is MetadataSourceSelection.Tracking || linkedTrackingItems.value.isNotEmpty()) {
-                trackingMatchSuggestion.value = null
-                return@launchJob
-            }
-            val ignored = dataRepository.getIgnoredTrackingSuggestion(content.id)
-            val suggestions = findTrackingSuggestions(content)
-            val best = selectTrackingSuggestion(
-                candidates = suggestions,
-                preferredService = settings.preferredTrackingSite,
-                ignored = ignored,
-            )
-            trackingMatchSuggestion.value = best
-        }
-    }
+    // Eager state flows start with empty lists before Room has read this work's bindings.
+    private suspend fun hasTrackingBinding(id: Long): Boolean =
+        db.getTrackingSiteDao().findLinksByManga(id).isNotEmpty() ||
+            interactor.observeScrobblingInfo(id).first().isNotEmpty()
 
-    private suspend fun findTrackingSuggestions(content: Content): List<TrackingSiteMatchResult> {
-        val services = candidateTrackingSuggestionServices()
-        if (services.isEmpty()) {
-            return emptyList()
-        }
-        return services.flatMap { service ->
-            runCatchingCancellable {
-                withTimeout(8_000) {
+    private fun observeTrackingSuggestions() {
+        if (isTemporaryReadOnly || activeExternalOrigin is DetailsOrigin.TrackingItem ||
+            activeExternalOrigin is DetailsOrigin.TrackingEntity
+        ) return
+        launchJob(Dispatchers.Default + SkipErrors) {
+            combine(mangaDetails, activeMangaIdFlow, isWorkDetails, selectedMetadataSource, linkedTrackingItems) {
+                    details, activeId, work, selection, links ->
+                if (details == null || !details.isLoaded || !work || selection is MetadataSourceSelection.Tracking ||
+                    links.isNotEmpty() || (activeId != null && activeId != details.id)
+                ) return@combine null
+                val content = details.toContent()
+                if (settings.isIncognitoModeEnabled(content.isNsfw())) return@combine null
+                content to (currentDetailsContentType() ?: content.source.contentType)
+            }.distinctUntilChanged { old, new ->
+                old?.second == new?.second && old?.first?.id == new?.first?.id &&
+                    old?.first?.title == new?.first?.title && old?.first?.altTitles == new?.first?.altTitles
+            }.collectLatest { request ->
+                trackingMatchSuggestion.value = null
+                val (content, type) = request ?: return@collectLatest
+                if (hasTrackingBinding(content.id)) return@collectLatest
+                val ignored = dataRepository.getIgnoredTrackingSuggestion(content.id)
+                val services = suggestionServices(settings.preferredTrackingSite, type, metadataSearchServices.value)
+                trackingMatchSuggestion.value = findDetailsSuggestion(services, ignored?.let { it.serviceId to it.remoteId }) { site ->
                     trackingSiteMatcher.matchLocalContent(
-                        service = service,
+                        service = site,
                         content = content,
                         limit = TRACKING_SUGGESTION_RESULT_LIMIT,
                         persistAutoMatch = false,
+                        contentType = type,
                     )
                 }
-            }.getOrElse { emptyList() }
-        }.distinctBy { "${it.service.id}:${it.remoteId}" }
-    }
-
-    private fun candidateTrackingSuggestionServices(): List<ScrobblerService> {
-        val searchable = metadataSearchServices.value.ifEmpty {
-            ScrobblerService.entries.filter { service ->
-                trackingSiteDiscoveryService.getCapabilities(service).supportsSearch
             }
-        }
-        val preferred = settings.preferredTrackingSite
-        return buildList {
-            searchable.firstOrNull { it == preferred }?.let(::add)
-            addAll(searchable.filterNot { it == preferred })
-        }
-    }
-
-    private fun selectTrackingSuggestion(
-        candidates: List<TrackingSiteMatchResult>,
-        preferredService: ScrobblerService,
-        ignored: org.skepsun.kototoro.core.parser.ContentDataRepository.IgnoredTrackingSuggestion?,
-    ): TrackingSiteMatchResult? {
-        val filtered = candidates
-            .asSequence()
-            .filterNot(TrackingSiteMatchResult::isLinked)
-            .filter { it.confidence >= TRACKING_SUGGESTION_THRESHOLD }
-            .filterNot { candidate ->
-                ignored?.serviceId == candidate.service.id && ignored.remoteId == candidate.remoteId
-            }
-            .sortedWith(
-                compareByDescending<TrackingSiteMatchResult> { it.confidence }
-                    .thenByDescending { it.service == preferredService }
-                    .thenBy { it.title },
-            )
-            .toList()
-        val best = filtered.firstOrNull() ?: return null
-        val runnerUp = filtered.getOrNull(1) ?: return best
-        return if (best.confidence - runnerUp.confidence >= TRACKING_SUGGESTION_GAP_THRESHOLD) {
-            best
-        } else {
-            null
         }
     }
 
@@ -4154,7 +4124,7 @@ class DetailsViewModel @Inject constructor(
             ?: manga.filterNotNull().firstOrNull { it.id == mangaId }
             ?: return
         val previous = scrobbler.getScrobblingInfoOrNull(mangaId)
-        scrobbler.linkContent(
+        val initializeFromLocal = scrobbler.linkContent(
             mangaId,
             item.toScrobblerContent().copy(mediaType = contentType.toScrobblerMediaType()),
         )
@@ -4167,7 +4137,7 @@ class DetailsViewModel @Inject constructor(
             "Scrobbling info for manga $mangaId not found after linking target ${item.remoteId} " +
                 "(${item.service.name}, mediaType=${contentType.toScrobblerMediaType()})"
         }
-        if (scrobbler.preservesRemoteStateOnBinding) return
+        if (!initializeFromLocal) return
         val history = historyRepository.getOne(manga)
         scrobbler.updateScrobblingInfo(
             mangaId = mangaId,
@@ -4201,20 +4171,7 @@ class DetailsViewModel @Inject constructor(
         if (contentType != ContentType.VIDEO && contentType != ContentType.HENTAI_VIDEO) {
             return chapters
         }
-        val downloadedIds = videoDownloadIndex.getDownloadedChapterIds(manga.id)
-        if (downloadedIds.isEmpty()) return chapters
-        val downloadedOnly = isDownloadedOnly.value
-        return chapters.mapNotNull { item ->
-            val isDownloaded = item.chapter.id in downloadedIds || item.isDownloaded
-            if (downloadedOnly && !isDownloaded) {
-                return@mapNotNull null
-            }
-            if (isDownloaded && !item.isDownloaded) {
-                item.copy(flags = item.flags or FLAG_DOWNLOADED)
-            } else {
-                item
-            }
-        }
+        return chapters.withVideoDownloads(videoDownloadIndex.getDownloadedChapterUris(manga.id), isDownloadedOnly.value)
     }
 
     fun refreshLocalChapters() {

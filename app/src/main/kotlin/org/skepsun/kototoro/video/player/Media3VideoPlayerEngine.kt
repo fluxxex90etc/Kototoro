@@ -2,11 +2,13 @@ package org.skepsun.kototoro.video.player
 
 import android.content.Context
 import android.media.audiofx.LoudnessEnhancer
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -16,9 +18,13 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -26,22 +32,43 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
+import io.github.peerless2012.ass.media.AssHandler
+import io.github.peerless2012.ass.media.kt.withAssMkvSupport
+import io.github.peerless2012.ass.media.kt.withAssSupport
+import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
+import io.github.peerless2012.ass.media.type.AssRenderType
+import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.prefs.VideoDecoderMode
 import org.skepsun.kototoro.video.domain.PlaybackSubtitle
 import org.skepsun.kototoro.video.domain.SubtitleOrigin
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.net.URI
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.Dispatcher
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
@@ -65,19 +92,25 @@ class Media3VideoPlayerEngine(
         val requestedAtMs: Long,
     )
 
+    private val subtitleHttpClient by lazy { httpClient.forSubtitleLoading() }
     private val listeners = CopyOnWriteArraySet<VideoPlayerEngine.Listener>()
     private val handler = Handler(Looper.getMainLooper())
     private val trackSelector = DefaultTrackSelector(context)
-    private val subtitleParserFactory = DefaultSubtitleParserFactory()
-    private val renderersFactory = createRenderersFactory(context, decoderMode)
+    // libass renders ASS/SSA (embedded and external) as an overlay; other formats keep the Media3 text path.
+    private val assHandler = AssHandler(AssRenderType.OVERLAY_OPEN_GL)
+    private val subtitleParserFactory = AssSubtitleParserFactory(assHandler)
+    private val renderersFactory = createRenderersFactory(context, decoderMode).withAssSupport(assHandler)
     private val exoPlayer = ExoPlayer.Builder(context, renderersFactory)
         .setTrackSelector(trackSelector)
         .setSeekParameters(Media3PlaybackConfig.seekParameters())
         .setLoadControl(Media3PlaybackConfig.loadControl())
         .setLivePlaybackSpeedControl(Media3PlaybackConfig.livePlaybackSpeedControl())
         .build()
+        .also(assHandler::init)
     private val trackTargets = LinkedHashMap<String, TrackTarget>()
+    private val failedExternalSubtitleIds = CopyOnWriteArraySet<String>()
     private var currentRequest: PlaybackRequest? = null
+    private var loopbackDashPreparation: AniyomiLoopbackDashPreparation? = null
     private var lastDuration = C.TIME_UNSET
     private var lastIsPlaying = false
     private var fileLoadedForRequest: String? = null
@@ -102,7 +135,7 @@ class Media3VideoPlayerEngine(
 
     private val positionTicker = object : Runnable {
         override fun run() {
-            if (currentRequest != null) {
+            if (currentRequest != null && loopbackDashPreparation?.failureReported != true) {
                 val position = positionMs
                 listeners.forEach { it.onPositionChanged(position) }
             }
@@ -150,9 +183,13 @@ class Media3VideoPlayerEngine(
         playerView?.takeIf { it !== view }?.player = null
         playerView = view
         view.useController = false
-        view.subtitleView?.visibility = android.view.View.GONE
+        view.subtitleView?.visibility = View.GONE
         view.player = null
         view.player = exoPlayer
+    }
+
+    override fun attachAssSubtitleView(view: SubtitleView) {
+        view.withAssSupport(assHandler)
     }
 
     override fun setVideoSurface(surface: Surface?) {
@@ -169,13 +206,16 @@ class Media3VideoPlayerEngine(
 
     override fun load(request: PlaybackRequest) {
         currentRequest = request
+        loopbackDashPreparation = null
         currentError = null
         currentStatus = VideoPlaybackStatus.PREPARING
         fileLoadedForRequest = null
+        failedExternalSubtitleIds.clear()
         lastDuration = C.TIME_UNSET
         videoDecoderName = null
         droppedVideoFrameCount = 0
         pendingSeekDiagnostic = null
+        listeners.forEach { it.onSubtitleChanged(null) }
         val mediaSource = createMediaSource(request)
         exoPlayer.setMediaSource(mediaSource, request.startPositionMs.coerceAtLeast(0L))
         exoPlayer.prepare()
@@ -184,54 +224,92 @@ class Media3VideoPlayerEngine(
     }
 
     private fun createMediaSource(request: PlaybackRequest): MediaSource {
-        val safeHeaders = request.headers.filterKeys { key ->
-            !key.equals("Host", true) &&
-                !key.equals("Connection", true) &&
-                !key.equals("Content-Length", true)
-        }
-        val httpUpstream = OkHttpDataSource.Factory(httpClient)
-            .setDefaultRequestProperties(safeHeaders)
+        val interceptor = request.httpInterceptor
+        val aniyomiLoopback = if (request.allowAniyomiLoopbackDashCodecProbe &&
+            request.mediaKind == PlaybackMediaKind.DASH && interceptor == null
+        ) AniyomiLoopbackDashLocation.parse(request.uri.toString()) else null
+        val preparation = aniyomiLoopback?.let { AniyomiLoopbackDashPreparation(request.requestId) }
+        loopbackDashPreparation = preparation
+        return buildPlaybackMediaSource(
+            request = request,
+            createSubtitleSource = { track ->
+                createSubtitleMediaSource(
+                    track = track,
+                    headers = mergePlaybackTrackHeaders(
+                        primaryHeaders = request.headers,
+                        trackHeaders = track.headers,
+                        primaryUrl = request.uri.toString(),
+                        trackUrl = track.uri?.toString(),
+                    ),
+                    httpInterceptor = interceptor,
+                    requestId = request.requestId,
+                )
+            },
+            createStreamSource = { item, headers ->
+                // A merged external-audio child must neither use nor clear the primary's preparation.
+                val primaryPreparation = preparation?.takeIf { it.ownsMediaItem(item.mediaId) }
+                createStreamMediaSource(item, headers, interceptor, aniyomiLoopback, primaryPreparation)
+            },
+        )
+    }
+
+    private fun createStreamMediaSource(
+        item: MediaItem,
+        headers: Map<String, String>,
+        httpInterceptor: Interceptor? = null,
+        aniyomiLoopback: AniyomiLoopbackDashLocation? = null,
+        preparation: AniyomiLoopbackDashPreparation? = null,
+    ): MediaSource {
+        val httpUpstream = OkHttpDataSource.Factory(httpClient.withPlaybackInterceptor(httpInterceptor))
+            .setDefaultRequestProperties(headers)
         val defaultUpstream = DefaultDataSource.Factory(appContext, httpUpstream)
         val cachedFactory = CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(defaultUpstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val isNetworkUri = request.uri.scheme.equals("http", true) || request.uri.scheme.equals("https", true)
-        val dataSourceFactory: DataSource.Factory = if (isNetworkUri) {
+        val scheme = item.localConfiguration?.uri?.scheme
+        val isNetworkUri = scheme.equals("http", true) || scheme.equals("https", true)
+        // Plugin video interceptors may rewrite playlists, fetch dynamic keys, or deobfuscate
+        // segments per request, so bypass the disk cache to ensure the interceptor always runs.
+        val dataSourceFactory: DataSource.Factory = if (isNetworkUri && httpInterceptor == null) {
             cachedFactory
         } else {
             defaultUpstream
         }
+        if (aniyomiLoopback != null && preparation != null) {
+            return DashMediaSource.Factory(dataSourceFactory)
+                .setManifestParser(
+                    AniyomiLoopbackDashManifestParser.create(aniyomiLoopback, preparation::markQualifyingManifest),
+                )
+                .createMediaSource(item)
+        }
         val extractorsFactory = DefaultExtractorsFactory()
             .setFragmentedMp4ExtractorFlags(FragmentedMp4Extractor.FLAG_MERGE_FRAGMENTED_SIDX)
-        val sourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .withAssMkvSupport(subtitleParserFactory, assHandler)
+        return DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
             .setLiveTargetOffsetMs(Media3PlaybackConfig.PREFERRED_LIVE_OFFSET_MS)
-        val item = MediaItem.Builder()
-            .setMediaId(request.requestId)
-            .setUri(request.uri)
-            .setMimeType(request.mediaKind.mimeType())
-            .build()
-        val primary = sourceFactory.createMediaSource(item)
-        val subtitleSources = request.subtitles.map(::createSubtitleMediaSource)
-        val audioSources = request.externalAudio.map { track ->
-            sourceFactory.createMediaSource(
-                MediaItem.Builder()
-                    .setMediaId("${request.requestId}:audio:${track.url.hashCode()}")
-                    .setUri(track.url)
-                    .build(),
-            )
-        }
-        val mergedSources = listOf(primary) + subtitleSources + audioSources
-        return if (mergedSources.size == 1) primary else MergingMediaSource(*mergedSources.toTypedArray())
+            .createMediaSource(item)
     }
 
-    private fun createSubtitleDataSourceFactory(headers: Map<String, String>): DataSource.Factory {
-        val upstream = OkHttpDataSource.Factory(httpClient)
+    private fun createSubtitleDataSourceFactory(
+        headers: Map<String, String>,
+        httpInterceptor: Interceptor? = null,
+        onFailure: (Throwable) -> Unit,
+    ): DataSource.Factory {
+        val upstream = OkHttpDataSource.Factory(subtitleHttpClient.withPlaybackInterceptor(httpInterceptor))
             .setDefaultRequestProperties(headers.filterUnsafeRequestHeaders())
-        return DefaultDataSource.Factory(appContext, upstream)
+        val baseFactory = DefaultDataSource.Factory(appContext, upstream)
+        return DataSource.Factory {
+            FaultTolerantSubtitleDataSource(baseFactory.createDataSource(), onFailure)
+        }
     }
 
-    private fun createSubtitleMediaSource(track: PlaybackSubtitle): MediaSource {
+    private fun createSubtitleMediaSource(
+        track: PlaybackSubtitle,
+        headers: Map<String, String>,
+        httpInterceptor: Interceptor? = null,
+        requestId: String,
+    ): MediaSource {
         val configuration = subtitleConfiguration(track)
         val inputFormat = Format.Builder()
             .setId(configuration.id)
@@ -244,13 +322,40 @@ class Media3VideoPlayerEngine(
         check(subtitleParserFactory.supportsFormat(inputFormat)) {
             "Unsupported external subtitle MIME type: ${configuration.mimeType}"
         }
+        val reported = AtomicBoolean(false)
+        val reportFailure: (Throwable) -> Unit = { error ->
+            if (reported.compareAndSet(false, true)) {
+                handleExternalSubtitleFailure(requestId, track, error)
+            }
+        }
         val extractorsFactory = ExtractorsFactory {
-            arrayOf(SubtitleExtractor(subtitleParserFactory.create(inputFormat), inputFormat))
+            arrayOf(
+                FaultTolerantSubtitleExtractor(
+                    delegate = SubtitleExtractor(subtitleParserFactory.create(inputFormat), inputFormat),
+                    onFailure = reportFailure,
+                ),
+            )
         }
         return ProgressiveMediaSource.Factory(
-            createSubtitleDataSourceFactory(track.headers),
+            createSubtitleDataSourceFactory(headers, httpInterceptor, reportFailure),
             extractorsFactory,
         ).createMediaSource(MediaItem.fromUri(configuration.uri))
+    }
+
+    private fun handleExternalSubtitleFailure(requestId: String, track: PlaybackSubtitle, error: Throwable) {
+        val detail = describeSubtitleLoadError(error)
+        Log.w(
+            TAG,
+            "External subtitle load failed request=$requestId id=${track.id} " +
+                "url=${sanitizeUrlForLog(track.uri?.toString())}: $detail",
+            error,
+        )
+        handler.post {
+            if (currentRequest?.requestId != requestId) return@post
+            failedExternalSubtitleIds += track.id
+            listeners.forEach { it.onExternalSubtitleLoadFailed(track.id, detail) }
+            listeners.forEach { it.onSubtitleTracksChanged(getSubtitleTracks()) }
+        }
     }
 
     private fun subtitleConfiguration(track: PlaybackSubtitle): MediaItem.SubtitleConfiguration {
@@ -327,8 +432,14 @@ class Media3VideoPlayerEngine(
         exoPlayer.currentTracks.groups.filter { it.type == trackType }.forEachIndexed { groupIndex, group ->
             for (index in 0 until group.length) {
                 val format = group.getTrackFormat(index)
-                val configuredId = format.id?.takeIf(String::isNotBlank)
+                // Separate audio files can use the same container track ID.
+                val configuredId = if (trackType == C.TRACK_TYPE_AUDIO) {
+                    null
+                } else {
+                    resolvePlaybackSubtitleTrackId(format.id, externalSubtitleIds)
+                }
                 val id = configuredId ?: "track:$trackType:${group.mediaTrackGroup.id}:$groupIndex:$index"
+                if (trackType == C.TRACK_TYPE_TEXT && id in failedExternalSubtitleIds) continue
                 trackTargets[id] = TrackTarget(trackType, group, index)
                 result += VideoPlayerEngine.TrackInfo(
                     id = id,
@@ -384,6 +495,14 @@ class Media3VideoPlayerEngine(
             "audio-codec-name" -> audio?.codecs ?: audio?.sampleMimeType
             "video-params/w" -> video?.width?.takeIf { it > 0 }?.toString()
             "video-params/h" -> video?.height?.takeIf { it > 0 }?.toString()
+            "video-profile" -> video?.let { format ->
+                val depth = format.colorInfo?.lumaBitdepth?.takeIf { it > 0 }?.let { "${it}-bit" }
+                val bitrate = format.bitrate.takeIf { it > 0 }?.let { "${it / 1000} kbps" }
+                listOfNotNull(format.codecs, depth, bitrate).joinToString(" · ").ifBlank { null }
+            }
+            "dropped-frames" -> droppedVideoFrameCount.toString()
+            "playback-state" -> "$currentStatus (playWhenReady=${exoPlayer.playWhenReady}, " +
+                "buffered=${(exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)}ms)"
             "estimated-vf-fps", "video-params/fps", "container-fps" ->
                 video?.frameRate?.takeIf { it > 0f }?.toString()
             else -> null
@@ -392,6 +511,31 @@ class Media3VideoPlayerEngine(
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (!isCurrentRequestEvent()) return
+        val preparation = loopbackDashPreparation
+        if (preparation != null && fileLoadedForRequest != currentRequest?.requestId &&
+            isMissingLoopbackDashTracks(preparation, playbackState)
+        ) {
+            // Don't report file-loaded or episode completion for a stream with no A/V.
+            if (currentError == null) {
+                // Don't mutate ExoPlayer during its state callback. Re-check ownership and tracks.
+                handler.post {
+                    if (loopbackDashPreparation === preparation && currentError == null &&
+                        fileLoadedForRequest != currentRequest?.requestId &&
+                        isMissingLoopbackDashTracks(preparation, exoPlayer.playbackState)
+                    ) {
+                        val message = appContext.getString(R.string.video_loopback_dash_no_playable_tracks)
+                        preparation.failureReported = true
+                        currentError = message
+                        currentStatus = VideoPlaybackStatus.FAILED
+                        exoPlayer.pause()
+                        // Preserve the item's position, but don't let Play resume a trackless timeline.
+                        exoPlayer.stop()
+                        listeners.forEach { it.onLoopbackDashPreparationFailed(message) }
+                    }
+                }
+            }
+            return
+        }
         currentStatus = when (playbackState) {
             Player.STATE_IDLE -> if (currentError == null) VideoPlaybackStatus.IDLE else VideoPlaybackStatus.FAILED
             Player.STATE_BUFFERING -> VideoPlaybackStatus.BUFFERING
@@ -399,6 +543,7 @@ class Media3VideoPlayerEngine(
             Player.STATE_ENDED -> VideoPlaybackStatus.ENDED
             else -> VideoPlaybackStatus.IDLE
         }
+        listeners.forEach { it.onBufferingChanged(currentStatus == VideoPlaybackStatus.BUFFERING) }
         if (playbackState == Player.STATE_READY) {
             val requestId = currentRequest?.requestId
             if (requestId != null && fileLoadedForRequest != requestId) {
@@ -408,6 +553,17 @@ class Media3VideoPlayerEngine(
             dispatchDuration()
         }
         if (playbackState == Player.STATE_ENDED) listeners.forEach { it.onPlaybackEnded() }
+    }
+
+    private fun isMissingLoopbackDashTracks(preparation: AniyomiLoopbackDashPreparation, playbackState: Int): Boolean {
+        val tracks = exoPlayer.currentTracks
+        return preparation.hasNoPlayableTracks(
+            currentRequest?.requestId,
+            exoPlayer.currentMediaItem?.mediaId,
+            playbackState,
+            tracks.isTypeSelected(C.TRACK_TYPE_VIDEO),
+            tracks.isTypeSelected(C.TRACK_TYPE_AUDIO),
+        )
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -437,14 +593,30 @@ class Media3VideoPlayerEngine(
         val classified = Media3PlaybackErrorClassifier.classify(error)
         currentError = "${classified.category}: ${error.errorCodeName}: ${error.message.orEmpty()}".trim()
         currentStatus = VideoPlaybackStatus.FAILED
-        Log.w(TAG, "Playback failed request=${currentRequest?.requestId}: $currentError", error)
-        listeners.forEach { it.onPlaybackFailed(currentError) }
+        val httpError = error.findHttpResponseError()
+        val httpContext = httpError?.let {
+            " httpCode=${it.responseCode} url=${sanitizeUrlForLog(it.dataSpec.uri.toString())}"
+        }.orEmpty()
+        Log.w(TAG, "Playback failed request=${currentRequest?.requestId}: $currentError$httpContext", error)
+        listeners.forEach {
+            it.onBufferingChanged(false)
+            it.onPlaybackFailed(currentError)
+        }
     }
 
-    override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+    override fun onCues(cueGroup: CueGroup) {
         if (!isCurrentRequestEvent()) return
         val text = cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n").takeIf(String::isNotBlank)
-        listeners.forEach { it.onSubtitleTextChanged(text) }
+        listeners.forEach { it.onSubtitleChanged(text) }
+    }
+
+    override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+        val aspect = if (videoSize.width > 0 && videoSize.height > 0) {
+            videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+        } else {
+            0f
+        }
+        listeners.forEach { it.onVideoAspectChanged(aspect) }
     }
 
     override fun onRenderedFirstFrame() {
@@ -505,6 +677,7 @@ class Media3VideoPlayerEngine(
 
     override fun release() {
         handler.removeCallbacks(positionTicker)
+        loopbackDashPreparation = null
         pendingSeekDiagnostic = null
         loudnessEnhancer?.release()
         loudnessEnhancer = null
@@ -547,24 +720,308 @@ class Media3VideoPlayerEngine(
         else -> state.toString()
     }
 
-    private fun PlaybackMediaKind.mimeType(): String? = when (this) {
-        PlaybackMediaKind.HLS -> MimeTypes.APPLICATION_M3U8
-        PlaybackMediaKind.DASH -> MimeTypes.APPLICATION_MPD
-        PlaybackMediaKind.PROGRESSIVE,
-        PlaybackMediaKind.AUTO,
-        PlaybackMediaKind.TORRENT,
-        -> null
-    }
-
-    private fun Map<String, String>.filterUnsafeRequestHeaders(): Map<String, String> = filterKeys { key ->
-        !key.equals("Host", true) &&
-            !key.equals("Connection", true) &&
-            !key.equals("Content-Length", true)
-    }
-
     private companion object {
         const val TAG = "Media3Player"
         const val POSITION_TICK_MS = 250L
         const val SEEK_FRAME_DIAGNOSTIC_TIMEOUT_MS = 2_500L
     }
+}
+
+@OptIn(UnstableApi::class)
+internal fun buildPlaybackMediaSource(
+    request: PlaybackRequest,
+    createSubtitleSource: (PlaybackSubtitle) -> MediaSource,
+    createStreamSource: (MediaItem, Map<String, String>) -> MediaSource,
+): MediaSource {
+    val primaryItem = MediaItem.Builder()
+        .setMediaId(request.requestId)
+        .setUri(request.uri)
+        .setMimeType(request.mediaKind.mimeType())
+        .build()
+    val primary = createStreamSource(primaryItem, request.headers.filterUnsafeRequestHeaders())
+    if (request.subtitles.isEmpty() && request.externalAudio.isEmpty()) return primary
+
+    val subtitles = request.subtitles.map(createSubtitleSource)
+    val audio = request.externalAudio.mapIndexed { index, track ->
+        val item = MediaItem.Builder()
+            .setMediaId("${request.requestId}:audio:$index")
+            .setUri(track.url)
+            .build()
+        // Aniyomi tracks lack their own headers. Cloudstream supplies a separate header map per track.
+        createStreamSource(item, (track.headers ?: request.headers).filterUnsafeRequestHeaders())
+    }
+    return MergingMediaSource(*(listOf(primary) + subtitles + audio).toTypedArray())
+}
+
+private fun PlaybackMediaKind.mimeType(): String? = when (this) {
+    PlaybackMediaKind.HLS -> MimeTypes.APPLICATION_M3U8
+    PlaybackMediaKind.DASH -> MimeTypes.APPLICATION_MPD
+    PlaybackMediaKind.PROGRESSIVE,
+    PlaybackMediaKind.AUTO,
+    PlaybackMediaKind.TORRENT,
+    -> null
+}
+
+internal fun OkHttpClient.withPlaybackInterceptor(interceptor: Interceptor?): OkHttpClient =
+    if (interceptor == null) {
+        this
+    } else {
+        newBuilder()
+            .addInterceptor(interceptor)
+            .build()
+    }
+
+/**
+ * Playback waits for every merged subtitle source to open, so subtitle requests get much shorter
+ * timeouts than the video. The separate [Dispatcher] keeps hanging subtitle calls from queueing
+ * behind each other (queue time is not covered by any timeout) or occupying the video's slots.
+ */
+internal fun OkHttpClient.forSubtitleLoading(
+    connectTimeoutMs: Long = SUBTITLE_CONNECT_TIMEOUT_MS,
+    readTimeoutMs: Long = SUBTITLE_READ_TIMEOUT_MS,
+    callTimeoutMs: Long = SUBTITLE_CALL_TIMEOUT_MS,
+): OkHttpClient = newBuilder()
+    .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+    .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+    .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+    .dispatcher(
+        Dispatcher().apply {
+            maxRequests = SUBTITLE_MAX_CONCURRENT_REQUESTS
+            maxRequestsPerHost = SUBTITLE_MAX_CONCURRENT_REQUESTS
+        },
+    )
+    .build()
+
+private const val SUBTITLE_CONNECT_TIMEOUT_MS = 5_000L
+private const val SUBTITLE_READ_TIMEOUT_MS = 6_000L
+private const val SUBTITLE_CALL_TIMEOUT_MS = 20_000L
+private const val SUBTITLE_MAX_CONCURRENT_REQUESTS = 32
+
+internal fun mergePlaybackTrackHeaders(
+    primaryHeaders: Map<String, String>,
+    trackHeaders: Map<String, String>?,
+    primaryUrl: String? = null,
+    trackUrl: String? = null,
+): Map<String, String> {
+    val inheritCredentials = isSameHost(primaryUrl, trackUrl)
+    val safePrimary = primaryHeaders.filterUnsafeRequestHeaders().filterKeys { key ->
+        inheritCredentials || !isCredentialRequestHeader(key)
+    }
+    if (trackHeaders.isNullOrEmpty()) return safePrimary
+    val merged = LinkedHashMap<String, String>(safePrimary)
+    trackHeaders.filterUnsafeRequestHeaders().forEach { (key, value) ->
+        merged.keys.removeAll { it.equals(key, ignoreCase = true) }
+        merged[key] = value
+    }
+    return merged
+}
+
+private fun isCredentialRequestHeader(key: String): Boolean =
+    key.equals("Cookie", ignoreCase = true) ||
+        key.equals("Authorization", ignoreCase = true) ||
+        key.equals("Proxy-Authorization", ignoreCase = true)
+
+private fun isSameHost(firstUrl: String?, secondUrl: String?): Boolean {
+    val firstHost = extractHost(firstUrl) ?: return false
+    val secondHost = extractHost(secondUrl) ?: return false
+    return firstHost.equals(secondHost, ignoreCase = true)
+}
+
+private fun extractHost(rawUrl: String?): String? {
+    if (rawUrl.isNullOrBlank()) return null
+    return runCatching { URI(rawUrl).host?.takeIf(String::isNotBlank) }.getOrNull()
+}
+
+internal fun resolvePlaybackSubtitleTrackId(
+    rawFormatId: String?,
+    externalSubtitleIds: Set<String>,
+): String? {
+    val configured = rawFormatId?.takeIf(String::isNotBlank) ?: return null
+    if (configured in externalSubtitleIds) return configured
+    // MergingMediaSource prefixes child track IDs with "<childIndex>:" (e.g. "2:subtitle:<uuid>").
+    val stripped = configured.substringAfter(':', missingDelimiterValue = "")
+    if (stripped.isNotEmpty() && stripped in externalSubtitleIds) return stripped
+    return configured
+}
+
+internal fun sanitizeUrlForLog(rawUrl: String?): String {
+    if (rawUrl.isNullOrBlank()) return "<empty>"
+    return rawUrl.substringBefore('?').substringBefore('#')
+}
+
+@OptIn(UnstableApi::class)
+private fun Throwable.findHttpResponseError(): HttpDataSource.InvalidResponseCodeException? {
+    var cursor: Throwable? = this
+    var depth = 0
+    while (cursor != null && depth++ < 8) {
+        if (cursor is HttpDataSource.InvalidResponseCodeException) return cursor
+        cursor = cursor.cause
+    }
+    return null
+}
+
+@OptIn(UnstableApi::class)
+private fun describeSubtitleLoadError(error: Throwable): String {
+    val httpError = error.findHttpResponseError()
+    return if (httpError != null) {
+        "HTTP ${httpError.responseCode}"
+    } else {
+        error.message?.takeIf(String::isNotBlank) ?: error::class.simpleName.orEmpty()
+    }
+}
+
+/**
+ * Wraps an external subtitle [DataSource] so network/HTTP errors on one subtitle track resolve
+ * cleanly to an empty stream instead of failing the entire [MergingMediaSource], while preserving
+ * load cancellation ([InterruptedIOException] / thread interruption) and bounded transient retries.
+ * A retry is only started within [retryWindowMs] of the first attempt: quick failures are retried,
+ * while an unresponsive server costs a single timeout.
+ */
+@OptIn(UnstableApi::class)
+internal class FaultTolerantSubtitleDataSource(
+    private val delegate: DataSource,
+    private val onFailure: (Throwable) -> Unit,
+    private val maxTransientRetries: Int = DEFAULT_SUBTITLE_TRANSIENT_RETRIES,
+    private val retryDelayMs: Long = DEFAULT_SUBTITLE_RETRY_DELAY_MS,
+    private val retryWindowMs: Long = DEFAULT_SUBTITLE_RETRY_WINDOW_MS,
+) : DataSource {
+    private var failed = false
+    private var lastUri: Uri? = null
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        delegate.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        failed = false
+        lastUri = dataSpec.uri
+        val startedAtNs = System.nanoTime()
+        for (attempt in 0..maxTransientRetries) {
+            try {
+                return delegate.open(dataSpec)
+            } catch (error: IOException) {
+                runCatching { delegate.close() }
+                if (error.isSubtitleLoadCancellation()) throw error
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNs)
+                if (attempt < maxTransientRetries && elapsedMs < retryWindowMs && error.isRetryableSubtitleError()) {
+                    if (retryDelayMs > 0L) {
+                        try {
+                            Thread.sleep(retryDelayMs)
+                        } catch (interrupted: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw InterruptedIOException("Subtitle retry interrupted").apply {
+                                initCause(interrupted)
+                            }
+                        }
+                    }
+                    continue
+                }
+                failed = true
+                onFailure(error)
+                return 0L
+            }
+        }
+        return 0L
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (failed) return C.RESULT_END_OF_INPUT
+        return try {
+            delegate.read(buffer, offset, length)
+        } catch (error: IOException) {
+            if (error.isSubtitleLoadCancellation()) throw error
+            failed = true
+            onFailure(error)
+            C.RESULT_END_OF_INPUT
+        }
+    }
+
+    override fun getUri(): Uri? = delegate.uri ?: lastUri
+
+    override fun close() {
+        runCatching { delegate.close() }
+    }
+
+    private companion object {
+        const val DEFAULT_SUBTITLE_TRANSIENT_RETRIES = 2
+        const val DEFAULT_SUBTITLE_RETRY_DELAY_MS = 200L
+        const val DEFAULT_SUBTITLE_RETRY_WINDOW_MS = 3_000L
+    }
+}
+
+/**
+ * Media3's OkHttpDataSource wraps every failure, and an interrupt during open() clears the thread's
+ * interrupt flag, so the cause chain has to be searched. Socket and OkHttp/Okio deadline timeouts
+ * are also [InterruptedIOException]s but are ordinary failures.
+ */
+private fun IOException.isSubtitleLoadCancellation(): Boolean {
+    if (Thread.currentThread().isInterrupted) return true
+    val interrupted = generateSequence<Throwable>(this) { it.cause }
+        .take(8)
+        .firstOrNull { it is InterruptedIOException }
+        ?: return false
+    return interrupted !is SocketTimeoutException &&
+        interrupted.message != "timeout" &&
+        interrupted.message != "deadline reached"
+}
+
+@OptIn(UnstableApi::class)
+private fun IOException.isRetryableSubtitleError(): Boolean {
+    val httpError = findHttpResponseError() ?: return true
+    return httpError.responseCode !in 400..499
+}
+
+/**
+ * Wraps [SubtitleExtractor] so malformed or empty-after-error external subtitle payloads finish
+ * cleanly as an empty track instead of failing the parent [MergingMediaSource].
+ */
+@OptIn(UnstableApi::class)
+internal class FaultTolerantSubtitleExtractor(
+    private val delegate: Extractor,
+    private val onFailure: (Throwable) -> Unit,
+) : Extractor {
+    private var initSucceeded = false
+    private var failed = false
+
+    override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
+
+    override fun init(output: ExtractorOutput) {
+        try {
+            delegate.init(output)
+            initSucceeded = true
+        } catch (error: Throwable) {
+            if (error is InterruptedException) throw error
+            failed = true
+            onFailure(error)
+            output.seekMap(SeekMap.Unseekable(C.TIME_UNSET))
+            output.endTracks()
+        }
+    }
+
+    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+        if (failed) return Extractor.RESULT_END_OF_INPUT
+        return try {
+            delegate.read(input, seekPosition)
+        } catch (error: Throwable) {
+            if (error is InterruptedException) throw error
+            if (error is IOException && error.isSubtitleLoadCancellation()) throw error
+            failed = true
+            onFailure(error)
+            Extractor.RESULT_END_OF_INPUT
+        }
+    }
+
+    override fun seek(position: Long, timeUs: Long) {
+        if (!failed && initSucceeded) delegate.seek(position, timeUs)
+    }
+
+    override fun release() {
+        delegate.release()
+    }
+}
+
+private fun Map<String, String>.filterUnsafeRequestHeaders(): Map<String, String> = filterKeys { key ->
+    !key.equals("Host", true) &&
+        !key.equals("Connection", true) &&
+        !key.equals("Content-Length", true)
 }

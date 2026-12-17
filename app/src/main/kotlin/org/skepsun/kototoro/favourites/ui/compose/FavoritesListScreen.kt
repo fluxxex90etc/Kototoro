@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Alignment
@@ -56,10 +57,14 @@ fun KototoroFavoritesListScreen(
     modifier: Modifier = Modifier,
     /** TV only: anchor for DOWN from the category tabs (the sort control heads the quick-filter row). */
     quickFilterFocusRequester: FocusRequester? = null,
+    /** Video scope (the anime space): the shelf reads "continue watching". */
+    isVideoScope: Boolean = false,
+    onBulkTrackingLinkSelection: ((Set<Long>) -> Unit)? = null,
 ) {
     // The state holder is the favourites container, handed in as a per-category slice:
     // there is no page-level ViewModel and no space binding to do here (Phase 6).
     val quickFilter by listHost.topQuickFilter.collectAsStateWithLifecycle()
+    val videoSortLabels by listHost.isVideoContent.collectAsStateWithLifecycle()
     val isTvPresentation = LocalUiPresentationConfig.current.isTv
     val shelf by listHost.shelf.collectAsStateWithLifecycle()
     val gridScale by listHost.gridScale.collectAsStateWithLifecycle()
@@ -70,10 +75,40 @@ fun KototoroFavoritesListScreen(
         ReorderDialog(items, onDismissRequest = { orderItems = null }, onSave = listHost::saveOrder)
     }
     val canReorder = categoryId != org.skepsun.kototoro.core.model.FavouriteCategory.NO_ID
+    // Folders: the open folder window, and the works waiting for a "move to folder" choice.
+    var openFolder by rememberSaveable(categoryId) { mutableStateOf<String?>(null) }
+    var pendingFolderMove by remember(categoryId) { mutableStateOf<Set<Long>?>(null) }
+    val openDetails: (Content, String?) -> Unit = { content, sharedKey ->
+        if (onNavigateToDetails != null) {
+            onNavigateToDetails(content, sharedKey)
+        } else {
+            appRouter.openResolvedDetails(content, sharedElementKey = sharedKey)
+        }
+    }
+    openFolder?.let { folder ->
+        FavoritesFolderWindow(
+            listHost = listHost,
+            folder = folder,
+            onOpenDetails = { content -> openFolder = null; openDetails(content, null) },
+            onDismiss = { openFolder = null },
+        )
+    }
+    pendingFolderMove?.let { ids ->
+        FavouriteFolderPickerDialog(
+            folders = remember(ids) { listHost.folderNames() },
+            canRemove = remember(ids) { listHost.isInFolder(ids) },
+            onConfirm = { folder ->
+                listHost.moveToFolder(ids, folder)
+                pendingFolderMove = null
+            },
+            onDismiss = { pendingFolderMove = null },
+        )
+    }
     val sortControl: (@Composable () -> Unit)? = if (sortOrders.isNotEmpty()) {
         {
             SortOrderControl(
                 sortOrders = sortOrders,
+                videoSortLabels = videoSortLabels,
                 selectedSortOrder = selectedSortOrder,
                 onSortOrderSelected = onSortOrderSelected,
                 compact = true,
@@ -129,6 +164,7 @@ fun KototoroFavoritesListScreen(
                     listMode = listMode,
                     sharedElementInstanceKey = shelfInstanceKey,
                     summaryTrailing = sortControl.takeIf { sortInSummary },
+                    isVideoScope = isVideoScope,
                     onItemClick = { item, _, sharedKey ->
                         if (onNavigateToDetails != null) {
                             onNavigateToDetails(item.manga, sharedKey)
@@ -140,11 +176,8 @@ fun KototoroFavoritesListScreen(
             }
         },
         showRemoveOption = true,
-        preferredSelectionInlineActions = listOf(
-            SelectionAction.PIN,
-            SelectionAction.REMOVE,
-            SelectionAction.SAVE,
-        ),
+        // Keep batch binding in the labelled menu, even when an extra icon would fit.
+        preferredSelectionInlineActions = listOf(SelectionAction.PIN, SelectionAction.REMOVE, SelectionAction.SAVE),
         removeSelectionActionTitleRes = R.string.remove_from_favourites,
         onTopBarOverrideChanged = onTopBarOverrideChanged,
         onFilterRailOverrideChanged = {},
@@ -155,12 +188,22 @@ fun KototoroFavoritesListScreen(
         pullRefreshEnabled = true,
         showScrollbar = true,
         pullRefreshAction = { listHost.checkForUpdates() },
-        onNavigateToDetails = { _, content, sharedKey ->
-            if (onNavigateToDetails != null) {
-                onNavigateToDetails(content, sharedKey)
+        onNavigateToDetails = { item, content, sharedKey ->
+            val folder = if (item.folderSize > 0) listHost.folderOfCard(item.id) else null
+            if (folder != null) {
+                openFolder = folder
             } else {
-                appRouter.openResolvedDetails(content, sharedElementKey = sharedKey)
+                openDetails(content, sharedKey)
             }
+        },
+        expandSelectionIds = listHost::expandFolderSelection,
+        onMoveToFolderSelection = if (listHost.supportsFolders) {
+            { ids -> pendingFolderMove = ids }
+        } else {
+            null
+        },
+        onBindTrackingSelection = onBulkTrackingLinkSelection?.let { open ->
+            { entityIds -> open(listHost.resolveSelectionToMangaIds(entityIds)) }
         },
         onRemoveSelection = { ids -> listHost.removeFromFavourites(ids) },
         onPinSelection = { ids -> listHost.togglePinned(ids) },

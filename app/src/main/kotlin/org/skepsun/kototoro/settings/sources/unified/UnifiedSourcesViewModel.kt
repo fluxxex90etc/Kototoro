@@ -46,6 +46,7 @@ import org.skepsun.kototoro.core.util.ext.getDisplayMessage
 import org.skepsun.kototoro.core.db.entity.JsonSourceEntity
 import org.skepsun.kototoro.core.db.entity.JsonSourceType
 import org.skepsun.kototoro.core.extensions.GlobalExtensionManager
+import org.skepsun.kototoro.extensions.repo.MAX_REPOSITORY_PROBE_BYTES
 import org.skepsun.kototoro.core.extensions.SourceInputIntent
 import org.skepsun.kototoro.core.extensions.countSourceEntries
 import org.skepsun.kototoro.core.extensions.detectSourceInput
@@ -64,6 +65,7 @@ import org.skepsun.kototoro.core.ui.BaseViewModel
 import org.skepsun.kototoro.core.util.ext.getDisplayMessage
 import org.skepsun.kototoro.explore.data.ContentSourcesRepository
 import org.skepsun.kototoro.explore.data.SourceAvailabilityRepository
+import org.skepsun.kototoro.extensions.runtime.ExternalExtensionReloadGate
 import org.skepsun.kototoro.extensions.runtime.LocalApkExtensionSupport
 import org.skepsun.kototoro.extensions.install.ExtensionInstallDownloadState
 import org.skepsun.kototoro.extensions.install.ExtensionInstallMode
@@ -255,6 +257,14 @@ class UnifiedSourcesViewModel @Inject constructor(
     private val _events = MutableSharedFlow<UnifiedSourcesEvent>(extraBufferCapacity = 1)
     val events: SharedFlow<UnifiedSourcesEvent> = _events.asSharedFlow()
     val updateAllInProgress: StateFlow<Boolean> = batchUpdateState.inProgress
+    private var holdsReloadGate = false
+
+    /**
+     * Packages the running batch already updated (package id → repo version installed). The batch
+     * reloads once at the end, so until then these rows are shown as installed from this map; a later,
+     * newer repo version no longer matches and shows as an update again.
+     */
+    private val batchUpdatedVersions = MutableStateFlow<Map<String, Long>>(emptyMap())
 
     init {
         // Process restoration of a deep link: 5A writes these keys into saved state before
@@ -383,9 +393,10 @@ class UnifiedSourcesViewModel @Inject constructor(
     val uiState: StateFlow<UnifiedSourcesUiState> = combine(
         baseSourcesUiState,
         _enabledOverrides,
-    ) { state, enabledOverrides ->
+        batchUpdatedVersions,
+    ) { state, enabledOverrides, batchUpdated ->
         pruneAgreedEnabledOverrides(state, enabledOverrides)
-        state.withEnabledOverrides(enabledOverrides)
+        state.withEnabledOverrides(enabledOverrides).withBatchUpdatedPackages(batchUpdated)
     }.distinctUntilChanged().stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -766,50 +777,64 @@ class UnifiedSourcesViewModel @Inject constructor(
         }
     }
 
-    /**
-     * The daily add entry: one address, no kind question.
-     *
-     * [loadRepositoryText] fetches (or opens) the body, the shared rules say which format it is, and the screen then
-     * continues down the ordinary add path for that kind — same third-party notice, same install policy. An address
-     * whose body says nothing recognisable keeps the manual kind picker instead of a guess, because the wrong parser
-     * fails much later and much less clearly.
-     */
+    /** Recognition is read-only. The normal add flow still owns disclosure, trust and installation. */
     fun resolveSourceAddress(url: String, title: String? = null) {
         launchLoadingJob(Dispatchers.IO) {
-            val cleanUrl = url.trim()
-            if (cleanUrl.isBlank()) return@launchLoadingJob
+            val input = url.trim()
+            if (input.isBlank()) return@launchLoadingJob
+            val uri = Uri.parse(input)
+            val link = if (uri.host == "add-repo" && uri.scheme in setOf("kototoro", "tachiyomi", "aniyomi", "anikku")) {
+                UnifiedAddRepoDeepLinkParser.fromUri(uri)
+            } else null
+            val cleanUrl = link?.url ?: input
             if (detectSourceInput(cleanUrl) == SourceInputIntent.EXTENSION_FILE) {
                 emitMessage(appContext.getString(R.string.unified_sources_address_is_file))
                 return@launchLoadingJob
             }
-            // A protobuf index names its format by itself, and it is binary: reading it as text would only produce
-            // garbage for the sniffer to reject.
-            resolveSourceKindWithoutBody(cleanUrl)?.let { kind ->
-                _events.emit(UnifiedSourcesEvent.SourceAddressResolved(kind, cleanUrl, title))
+            if (cleanUrl.repositoryHttpUrl() == null) {
+                emitMessage(appContext.getString(R.string.extension_repo_invalid_url_message))
                 return@launchLoadingJob
             }
-            val body = runCatching { loadRepositoryText(cleanUrl) }
-                .getOrElse { error ->
-                    emitMessage(error.getDisplayMessage(appContext.resources))
-                    return@launchLoadingJob
+            val explicit = link?.kind ?: link?.let { UnifiedAddRepoDeepLinkParser.kindFromScheme(uri.scheme) }
+            var missingStatus: Int? = null
+            val result = try {
+                resolveRepositoryAddress(cleanUrl, explicit) { candidate ->
+                    legadoHttpClient.get(candidate).use { response ->
+                        missingStatus = response.code.takeIf { it == 404 || it == 410 }
+                        if (missingStatus != null) return@use null
+                        require(response.isSuccessful) {
+                            appContext.getString(R.string.unified_sources_http_error, response.code)
+                        }
+                        val source = response.body.source()
+                        require(!source.request(MAX_REPOSITORY_PROBE_BYTES + 1L)) {
+                            appContext.getString(R.string.unified_sources_address_unrecognised)
+                        }
+                        source.readByteArray()
+                    }
                 }
-            val kind = resolveSourceKindForBody(body)
-            if (kind == null) {
-                emitMessage(appContext.getString(R.string.unified_sources_address_unrecognised))
-                _events.emit(UnifiedSourcesEvent.SourceAddressUnrecognised)
-            } else {
-                val names = previewSourceNames(kind, body, cleanUrl)
-                val count = if (names.isNotEmpty()) names.size else countSourceEntries(body)
-                _events.emit(
-                    UnifiedSourcesEvent.SourceAddressResolved(
-                        kind = kind,
-                        url = cleanUrl,
-                        title = title,
-                        previewCount = count,
-                        previewNames = names,
-                    ),
-                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emitMessage(e.getDisplayMessage(appContext.resources))
+                _events.emit(UnifiedSourcesEvent.SourceAddressUnrecognised(cleanUrl, title))
+                return@launchLoadingJob
             }
+            if (result == null) {
+                emitMessage(missingStatus?.let { appContext.getString(R.string.unified_sources_http_error, it) }
+                    ?: appContext.getString(R.string.unified_sources_address_unrecognised))
+                _events.emit(UnifiedSourcesEvent.SourceAddressUnrecognised(cleanUrl, title))
+                return@launchLoadingJob
+            }
+            val names = result.preview?.let { previewSourceNames(result.kind, it, result.url) }.orEmpty()
+            _events.emit(
+                UnifiedSourcesEvent.SourceAddressResolved(
+                    kind = result.kind,
+                    url = result.url,
+                    title = title,
+                    previewCount = if (names.isNotEmpty()) names.size else result.preview?.let { countSourceEntries(it) } ?: 0,
+                    previewNames = names,
+                ),
+            )
         }
     }
 
@@ -883,6 +908,7 @@ class UnifiedSourcesViewModel @Inject constructor(
                     return false
                 }
                 val packageItem = fetchAvailableLegadoPackage(cleanUrl, title)
+                settings.setRepositoryCustomName(repositoryIdForAction(kind, cleanUrl), title)
                 settings.legadoRepoUrls = settings.legadoRepoUrls + cleanUrl
                 availableJsonPackages.update { packages ->
                     (packages.filterNot { it.repositoryId == packageItem.repositoryId } + packageItem)
@@ -906,6 +932,7 @@ class UnifiedSourcesViewModel @Inject constructor(
                     return false
                 }
                 val packageItem = fetchAvailableTvBoxPackage(cleanUrl, title)
+                settings.setRepositoryCustomName(repositoryIdForAction(kind, cleanUrl), title)
                 settings.tvBoxRepoUrls = settings.tvBoxRepoUrls + cleanUrl
                 availableJsonPackages.update { packages ->
                     (packages.filterNot { it.repositoryId == packageItem.repositoryId } + packageItem)
@@ -914,7 +941,7 @@ class UnifiedSourcesViewModel @Inject constructor(
                 emitMessage(appContext.getString(R.string.unified_sources_repository_added))
                 true
             }
-            UnifiedSourceKind.LNREADER -> addLnReaderRepository(cleanUrl)
+            UnifiedSourceKind.LNREADER -> addLnReaderRepository(cleanUrl, title)
             UnifiedSourceKind.CLOUDSTREAM,
             UnifiedSourceKind.MIHON,
             UnifiedSourceKind.ANIYOMI,
@@ -1034,10 +1061,11 @@ class UnifiedSourcesViewModel @Inject constructor(
             UnifiedSourceKind.LEGADO -> {
                 if (settings.legadoRepoUrls.containsRepositoryUrl(repository.url)) {
                     settings.legadoRepoUrls = settings.legadoRepoUrls.withoutRepositoryUrl(repository.url)
+                    settings.setRepositoryCustomName(repository.id, null)
                     availableJsonPackages.update { packages ->
                         packages.filterNot { it.repositoryId == repository.id }
                     }
-                    emitMessage(appContext.getString(R.string.unified_sources_repository_deleted))
+                    deleteImportedJsonRepositorySources(repository, ready)
                 } else {
                     deleteImportedJsonRepositorySources(repository, ready)
                 }
@@ -1045,10 +1073,11 @@ class UnifiedSourcesViewModel @Inject constructor(
             UnifiedSourceKind.TVBOX -> {
                 if (settings.tvBoxRepoUrls.containsRepositoryUrl(repository.url)) {
                     settings.tvBoxRepoUrls = settings.tvBoxRepoUrls.withoutRepositoryUrl(repository.url)
+                    settings.setRepositoryCustomName(repository.id, null)
                     availableJsonPackages.update { packages ->
                         packages.filterNot { it.repositoryId == repository.id }
                     }
-                    emitMessage(appContext.getString(R.string.unified_sources_repository_deleted))
+                    deleteImportedJsonRepositorySources(repository, ready)
                 } else {
                     deleteImportedJsonRepositorySources(repository, ready)
                 }
@@ -1058,6 +1087,7 @@ class UnifiedSourcesViewModel @Inject constructor(
             }
             UnifiedSourceKind.LNREADER -> {
                 settings.lnReaderRepoUrls = settings.lnReaderRepoUrls - repository.url
+                settings.setRepositoryCustomName(repository.id, null)
                 refreshAvailableLnReaderPackages()
                 emitMessage(appContext.getString(R.string.unified_sources_repository_deleted))
             }
@@ -1103,10 +1133,15 @@ class UnifiedSourcesViewModel @Inject constructor(
             // External repositories are only added after the trust dialog; keep the old one until then.
             pendingRepositoryEdit = if (awaitsTrust) oldRepository to ready else null
             val replacing = if (awaitsTrust && oldRepository.kind == newKind) externalBaseUrlFor(oldRepository) else null
+            // The dialog is prefilled with the current name. For a URL-list repository that never got a custom
+            // one, an untouched value is derived from the old URL and must not stick to the new one.
+            val keepsDerivedName = trimmedName == oldRepository.name &&
+                isUrlListRepository(oldRepository) &&
+                oldRepository.id !in settings.repositoryCustomNames
             val added = addRepositoryFromUrlImpl(
                 newKind,
                 trimmedUrl,
-                trimmedName.takeIf { it.isNotBlank() },
+                trimmedName.takeIf { it.isNotBlank() && !keepsDerivedName },
                 true,
                 replacingExternalBaseUrl = replacing,
             )
@@ -1127,21 +1162,8 @@ class UnifiedSourcesViewModel @Inject constructor(
         when (repository.kind) {
             UnifiedSourceKind.LEGADO,
             UnifiedSourceKind.TVBOX -> {
-                val isUrlListRepo = if (repository.kind == UnifiedSourceKind.LEGADO) {
-                    settings.legadoRepoUrls.containsRepositoryUrl(repository.url)
-                } else {
-                    settings.tvBoxRepoUrls.containsRepositoryUrl(repository.url)
-                }
-                if (isUrlListRepo) {
-                    val packageItem = if (repository.kind == UnifiedSourceKind.LEGADO) {
-                        fetchAvailableLegadoPackage(repository.url, newName)
-                    } else {
-                        fetchAvailableTvBoxPackage(repository.url, newName)
-                    }
-                    availableJsonPackages.update { packages ->
-                        (packages.filterNot { it.repositoryId == repository.id } + packageItem)
-                            .sortedBy { it.name.lowercase() }
-                    }
+                if (isUrlListRepository(repository)) {
+                    settings.setRepositoryCustomName(repository.id, newName)
                 } else {
                     jsonSourceManager.observeAllJsonSources()
                         .first()
@@ -1154,8 +1176,29 @@ class UnifiedSourcesViewModel @Inject constructor(
                         }
                 }
             }
-            else -> Unit // These repositories take their name from the remote index; nothing to rename in place.
+            UnifiedSourceKind.LNREADER -> settings.setRepositoryCustomName(repository.id, newName)
+            UnifiedSourceKind.CLOUDSTREAM,
+            UnifiedSourceKind.MIHON,
+            UnifiedSourceKind.ANIYOMI,
+            UnifiedSourceKind.IREADER,
+            UnifiedSourceKind.JAR,
+            UnifiedSourceKind.TSUNDOKU -> {
+                // External repositories keep their name in the database; updating the row makes
+                // the Room-backed catalog flow emit the new name to the UI.
+                val type = repository.kind.toExternalExtensionType() ?: return
+                val baseUrl = externalBaseUrlFor(repository) ?: return
+                extensionRepoRepository.rename(type, baseUrl, newName)
+            }
+            UnifiedSourceKind.NATIVE,
+            UnifiedSourceKind.JS -> Unit
         }
+    }
+
+    private fun isUrlListRepository(repository: UnifiedSourceRepositoryItem): Boolean = when (repository.kind) {
+        UnifiedSourceKind.LEGADO -> settings.legadoRepoUrls.containsRepositoryUrl(repository.url)
+        UnifiedSourceKind.TVBOX -> settings.tvBoxRepoUrls.containsRepositoryUrl(repository.url)
+        UnifiedSourceKind.LNREADER -> true
+        else -> false
     }
 
     private suspend fun restoreCapturedSourceState(newRepositoryId: String, captured: List<UnifiedSourceItem>) {
@@ -1601,14 +1644,16 @@ class UnifiedSourcesViewModel @Inject constructor(
         fromBatch: Boolean,
         enableAfterInstall: Boolean?,
     ) {
-        if (item.kind.isHotReloadableExternalKind()) {
+        // A running batch reloads once when it ends (finishBatchReload), not after every package (#778).
+        val deferReload = fromBatch && updateAllInProgress.value
+        if (!deferReload && item.kind.isHotReloadableExternalKind()) {
             reloadExternalExtensionManagers(item.kind.toExternalExtensionType())
             refreshPackageCatalog(
                 refreshRepositories = false,
                 showLoading = false,
                 reloadInstalledExtensions = false,
             )
-        } else if (item.kind == UnifiedSourceKind.CLOUDSTREAM) {
+        } else if (!deferReload && item.kind == UnifiedSourceKind.CLOUDSTREAM) {
             refreshPackageCatalog(
                 refreshRepositories = false,
                 showLoading = false,
@@ -1621,7 +1666,11 @@ class UnifiedSourcesViewModel @Inject constructor(
         if (enableAfterInstall != null && packageSources.isNotEmpty()) {
             contentSourcesRepository.setSourcesEnabled(packageSources, enableAfterInstall)
         }
-        emitMessage(appContext.getString(R.string.unified_sources_package_installed))
+        if (deferReload) {
+            item.versionCode?.let { version -> batchUpdatedVersions.update { it + (item.id to version) } }
+        } else {
+            emitMessage(appContext.getString(R.string.unified_sources_package_installed))
+        }
         if (fromBatch) {
             handleBatchNextAction(batchUpdateState.finishCurrentInstall())
         }
@@ -1666,7 +1715,31 @@ class UnifiedSourcesViewModel @Inject constructor(
             viewModelScope.launch { emitMessage(appContext.getString(R.string.no_extension_updates_available)) }
             return
         }
+        if (!holdsReloadGate) {
+            holdsReloadGate = true
+            ExternalExtensionReloadGate.hold()
+        }
         handleBatchNextAction(batchUpdateState.nextAction())
+    }
+
+    /** Ends the batch's hold on package reloads and reloads the installed extensions once. */
+    private fun finishBatchReload() {
+        if (!holdsReloadGate) return
+        holdsReloadGate = false
+        ExternalExtensionReloadGate.release()
+        refreshPackageCatalog(
+            refreshRepositories = false,
+            showLoading = false,
+            reloadInstalledExtensions = true,
+        )
+    }
+
+    override fun onCleared() {
+        if (holdsReloadGate) {
+            holdsReloadGate = false
+            ExternalExtensionReloadGate.release(requestReload = true)
+        }
+        super.onCleared()
     }
 
     private fun cancelUpdateAll() {
@@ -1674,6 +1747,7 @@ class UnifiedSourcesViewModel @Inject constructor(
             return
         }
         batchUpdateState.cancel(installService::cancelDownload)
+        finishBatchReload()
         viewModelScope.launch { emitMessage(appContext.getString(R.string.extension_update_all_cancelled)) }
     }
 
@@ -1681,6 +1755,7 @@ class UnifiedSourcesViewModel @Inject constructor(
         when (action) {
             ExtensionBatchUpdateStateMachine.NextAction.None -> Unit
             ExtensionBatchUpdateStateMachine.NextAction.Completed -> {
+                finishBatchReload()
                 viewModelScope.launch { emitMessage(appContext.getString(R.string.extension_update_all_complete)) }
             }
             is ExtensionBatchUpdateStateMachine.NextAction.InstallNext -> {
@@ -1748,12 +1823,13 @@ class UnifiedSourcesViewModel @Inject constructor(
         }
     }
 
-    private suspend fun addLnReaderRepository(url: String): Boolean {
+    private suspend fun addLnReaderRepository(url: String, title: String?): Boolean {
         val current = settings.lnReaderRepoUrls
         if (url in current) {
             emitMessage(appContext.getString(R.string.unified_sources_repository_already_exists))
             return false
         }
+        settings.setRepositoryCustomName(repositoryIdForAction(UnifiedSourceKind.LNREADER, url), title)
         settings.lnReaderRepoUrls = current + url
         refreshAvailableLnReaderPackages()
         emitMessage(appContext.getString(R.string.unified_sources_repository_added))
@@ -2121,7 +2197,11 @@ class UnifiedSourcesViewModel @Inject constructor(
         val handledInstalledKeys = LinkedHashSet<String>()
         val availablePackages = availableExtensions.map { extension ->
             val installedKey = extension.type.normalizePackageNameForMatching(extension.pkgName)
-            val installedPackage = installedByKey[installedKey]
+            val installedPackage = installedByKey[installedKey]?.takeUnless { installed ->
+                // Cloudstream/JAR plugins carry no signature, so a same-named build from another repository would
+                // silently replace the one installed. Pin an installed plugin to the repository it came from.
+                extension.isForeignToInstalledRepository(installed)
+            }
             if (installedPackage != null) {
                 handledInstalledKeys += installedKey
             }
@@ -2152,6 +2232,7 @@ class UnifiedSourcesViewModel @Inject constructor(
         val installedBySourceId = installedLnReaderPackages.associateBy { it.id.substringAfterLast(':') }
         val handledPluginIds = LinkedHashSet<String>()
         val handledInstalledIds = LinkedHashSet<String>()
+        val repositoryNames = repositories.associate { it.id to it.name }
         val availablePackages = availablePlugins.map { available ->
             val plugin = available.plugin
             val installedPackage = installedByPluginId[plugin.id]
@@ -2160,10 +2241,11 @@ class UnifiedSourcesViewModel @Inject constructor(
                 handledPluginIds += plugin.id
                 handledInstalledIds += installedPackage.id
             }
-            available.toUnifiedPackageItem(
+            val item = available.toUnifiedPackageItem(
                 installedPackage = installedPackage,
                 isInstalling = installingPackageIds.contains(available.packageId),
             )
+            repositoryNames[item.repositoryId]?.let { item.copy(repositoryName = it) } ?: item
         }
         val installedWithoutCatalogMatch = packages.filterNot { item ->
             item.kind == UnifiedSourceKind.LNREADER && (item.packageName in handledPluginIds || item.id in handledInstalledIds)
@@ -2181,12 +2263,23 @@ class UnifiedSourcesViewModel @Inject constructor(
         val installedById = packages
             .filter { it.kind == UnifiedSourceKind.LEGADO || it.kind == UnifiedSourceKind.TVBOX }
             .associateBy { it.id }
+        val repositoryNames = repositories.associate { it.id to it.name }
         val mergedPackages = availablePackages.map { available ->
-            installedById[available.id]?.copy(
-                repositoryId = available.repositoryId,
-                repositoryName = available.repositoryName,
-                jsonPayload = available.jsonPayload,
-            ) ?: available
+            val name = repositoryNames[available.repositoryId]
+            val named = if (name == null) {
+                available
+            } else {
+                available.copy(
+                    name = name,
+                    repositoryName = name,
+                    jsonPayload = available.jsonPayload?.copy(sourceTitle = name),
+                )
+            }
+            installedById[named.id]?.copy(
+                repositoryId = named.repositoryId,
+                repositoryName = named.repositoryName,
+                jsonPayload = named.jsonPayload,
+            ) ?: named
         }
         val availableIds = availablePackages.mapTo(HashSet()) { it.id }
         return copy(
@@ -2194,6 +2287,12 @@ class UnifiedSourcesViewModel @Inject constructor(
                 .sortedWith(packageItemComparator)
                 .withUniquePackageIds(),
         )
+    }
+
+    private fun RepoAvailableExtension.isForeignToInstalledRepository(installed: UnifiedSourcePackageItem): Boolean {
+        if (type != ExternalExtensionType.CLOUDSTREAM && type != ExternalExtensionType.JAR) return false
+        val installedRepoId = installed.repositoryId ?: return false
+        return installedRepoId != repositoryIdForAction(installed.kind, repoUrl)
     }
 
     private fun RepoAvailableExtension.toUnifiedPackageItem(
@@ -2234,6 +2333,7 @@ class UnifiedSourcesViewModel @Inject constructor(
             installProgressPercent = downloadState?.progressPercent,
             installLocation = installedPackage?.installLocation,
             installPayload = this,
+            sourceWebsites = installedPackage?.sourceWebsites.orEmpty(),
         )
     }
 
@@ -2266,6 +2366,9 @@ class UnifiedSourcesViewModel @Inject constructor(
             state = state,
             installedVersionName = installedPackage?.versionName,
             lnReaderPayload = plugin,
+            sourceWebsites = installedPackage?.sourceWebsites ?: listOfNotNull(
+                declaredSourceWebsite(plugin.name) { plugin.site },
+            ),
         )
     }
 
@@ -2876,18 +2979,7 @@ private fun normalizeRepositoryUrlForAction(url: String): String {
         .trimEnd('/')
 }
 
-private fun String.isMacCmsApiUrlForAction(): Boolean {
-    val uri = runCatching { Uri.parse(trim()) }.getOrNull() ?: return false
-    if (uri.scheme.isNullOrBlank() || uri.host.isNullOrBlank()) {
-        return false
-    }
-    val path = "/" + uri.path.orEmpty().trimStart('/').lowercase()
-    return path.startsWith("/api.php/provide/vod") ||
-        path.startsWith("/index.php/api/vod") ||
-        path.startsWith("/api/vod") ||
-        path.startsWith("/provide/vod") ||
-        path.contains(".php/provide/vod")
-}
+private fun String.isMacCmsApiUrlForAction() = resolveSourceKindWithoutBody(this) == UnifiedSourceKind.TVBOX
 
 private fun repositoryTitleForAction(url: String, fallback: String): String {
     val uri = runCatching { Uri.parse(url) }.getOrNull()
@@ -2915,6 +3007,31 @@ private fun resolveRepositoryLocationTypeForAction(locator: String): UnifiedRepo
  * Merges optimistic enabled-state overrides into a ready state so toggle feedback does
  * not depend on the catalog rebuild. See [UnifiedSourcesViewModel._enabledOverrides].
  */
+internal fun UnifiedSourcesUiState.Ready.withBatchUpdatedPackages(
+    updated: Map<String, Long>,
+): UnifiedSourcesUiState.Ready {
+    if (updated.isEmpty()) return this
+    val mergedAll = allPackages.withBatchUpdatedPackages(updated)
+    val mergedVisible = packages.withBatchUpdatedPackages(updated)
+    if (mergedAll === allPackages && mergedVisible === packages) return this
+    return copy(allPackages = mergedAll, packages = mergedVisible)
+}
+
+internal fun List<UnifiedSourcePackageItem>.withBatchUpdatedPackages(
+    updated: Map<String, Long>,
+): List<UnifiedSourcePackageItem> {
+    fun UnifiedSourcePackageItem.isUpdated() =
+        state == UnifiedSourcePackageState.UPDATE_AVAILABLE && versionCode != null && updated[id] == versionCode
+    if (none { it.isUpdated() }) return this
+    return map { item ->
+        if (item.isUpdated()) {
+            item.copy(state = UnifiedSourcePackageState.INSTALLED, installedVersionName = item.versionName)
+        } else {
+            item
+        }
+    }
+}
+
 internal fun UnifiedSourcesUiState.Ready.withEnabledOverrides(
     overrides: Map<String, Boolean>,
 ): UnifiedSourcesUiState.Ready {

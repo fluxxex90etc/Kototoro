@@ -407,8 +407,9 @@ object IosNovelStyle {
     val lineSpacingStep: Float = NovelReaderLimits.LINE_SPACING_STEP
     val maxParagraphSpacing: Int = NovelReaderLimits.PARAGRAPH_SPACING_RANGE.endInclusive.toInt()
     val defaultMargin: Int = NovelReaderLimits.DEFAULT_MARGIN
-    val minMargin: Int = NovelReaderLimits.MARGIN_RANGE.first
-    val maxMargin: Int = NovelReaderLimits.MARGIN_RANGE.last
+    val minHorizontalMargin: Int = NovelReaderLimits.HORIZONTAL_MARGIN_RANGE.first
+    val minVerticalMargin: Int = NovelReaderLimits.VERTICAL_MARGIN_RANGE.first
+    val maxMargin: Int = NovelReaderLimits.VERTICAL_MARGIN_RANGE.last
     val marginStep: Int = NovelReaderLimits.MARGIN_STEP
     val themes: List<String> = NovelReaderThemePreset.entries.map { it.name }
 
@@ -457,10 +458,20 @@ class IosSourceContent internal constructor(
     val suggestionReason: String? = null,
 ) {
     private val display = value.withTrackingMetadata(metadata)
+
+    /** The genre a taste or explore suggestion was asked for, named as Android's reason line names it. */
+    fun suggestionReasonLabel(language: String, traditional: Boolean): String? =
+        suggestionReason?.takeIf { it.isNotBlank() }?.let {
+            org.skepsun.kototoro.suggestions.domain.suggestionReasonLabel(it, language, traditional)
+        }
     val usesTrackingCover: Boolean get() = !metadata?.coverUrl.isNullOrBlank()
     val metadataSiteTitle: String? get() = metadata?.service?.let(::trackingSiteTitle)
     val id: String get() = value.id.toString()
     val sourceName: String get() = value.source.name
+
+    fun favouriteSourceTitle(installed: String?, restored: String?): String =
+        org.skepsun.kototoro.migration.domain.CrossSourceFavourite.sourceTitle(sourceName, installed, restored)
+
     val contentType: String get() = value.source.contentType
     val mediaKind: String get() = mediaKindOf(value.source.contentType)
     val isLocal: Boolean get() = LocalSourceRuntime.owns(sourceName)
@@ -471,6 +482,8 @@ class IosSourceContent internal constructor(
     val altTitles: List<String> get() = display.altTitles.filter { it.isNotBlank() && it != display.title }
     /** 0…1 as on Android; negative when the source has no rating. */
     val rating: Float get() = display.rating
+    /** The source's own rating, whatever tracking work's data the page shows. */
+    val sourceRating: Float get() = value.rating
     /** ONGOING / FINISHED / ABANDONED / PAUSED / UPCOMING / RESTRICTED, when known. */
     val state: String? get() = value.state?.takeIf(String::isNotBlank)
     val contentRating: String? get() = value.contentRating?.takeIf(String::isNotBlank)
@@ -720,14 +733,27 @@ class IosSources(
         val reply = Json.parseToJsonElement(manage("""{"managementVersion":1,"operation":"list"}""")).jsonObject
         val titles = reply["sourceTitles"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content }.orEmpty()
         val groups = HashMap<String, Pair<String, Int>>()
+        val activeOwners = reply["activePluginOwners"]?.jsonObject.orEmpty()
+            .mapValues { it.value.jsonPrimitive.content }
+        val unresolvedPlugins = HashSet<String>()
         reply["installed"]?.jsonArray.orEmpty().forEach { element ->
             val item = element.jsonObject
             val packageName = item["packageName"]?.jsonPrimitive?.content ?: return@forEach
             val languages = item["languages"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }.distinct().size
-            item["sourceIds"]?.jsonArray.orEmpty().forEach { id ->
-                groups.getOrPut(id.jsonPrimitive.content) { packageName to maxOf(languages, 1) }
+            item["sourceIds"]?.jsonArray.orEmpty().forEach sources@ { id ->
+                val name = id.jsonPrimitive.content
+                if (item["ecosystem"]?.jsonPrimitive?.content == "JAR") {
+                    val active = activeOwners[name]
+                    if (active != null && active != packageName) return@sources
+                    if (active == null && groups[name]?.first?.let { it != packageName } == true) {
+                        // Older hosts enumerate all providers in install order, not in runtime priority order.
+                        unresolvedPlugins.add(name)
+                    }
+                }
+                groups.getOrPut(name) { packageName to maxOf(languages, 1) }
             }
         }
+        unresolvedPlugins.forEach(groups::remove)
         ManagementInfo(titles, groups)
     } catch (error: kotlin.coroutines.cancellation.CancellationException) {
         throw error

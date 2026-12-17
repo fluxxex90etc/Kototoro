@@ -3,6 +3,8 @@ package org.skepsun.kototoro.settings.sources.unified
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.source.online.HttpSource
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -162,13 +164,16 @@ class UnifiedSourceCatalogRepository @Inject constructor(
         val tvBoxRepos = settings.observeAsFlow(AppSettings.KEY_TVBOX_REPOS) {
             tvBoxRepoUrls
         }
+        val customNames = settings.observeAsFlow(AppSettings.KEY_REPOSITORY_CUSTOM_NAMES) {
+            repositoryCustomNames
+        }
         return combine(
-            externalRepos,
+            combine(externalRepos, customNames, ::Pair),
             lnReaderRepos,
             legadoRepos,
             tvBoxRepos,
             database.getJsonSourceDao().observeAll(),
-        ) { external, lnReader, legado, tvBox, jsonSources ->
+        ) { (external, names), lnReader, legado, tvBox, jsonSources ->
             val configured = external.map { it.toUnifiedRepositoryItem(isPreset = false) } +
                 lnReader.map { url ->
                     val preset = UnifiedRecommendedRepositories.all.firstOrNull { item ->
@@ -231,7 +236,9 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                 } +
                 jsonSources.toJsonRepositoryItems()
 
-            configured.distinctBy { it.id }.withPresetRepositories()
+            configured.distinctBy { it.id }
+                .map { item -> names[item.id]?.let { item.copy(name = it) } ?: item }
+                .withPresetRepositories()
         }.catch { e ->
             Log.e("UnifiedSourceCatalog", "Error in observeRepositories flow", e)
             emit(emptyList())
@@ -263,6 +270,9 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                             isNsfw = extension.isNsfw,
                             sourceCount = extension.sources.size,
                             sourceNames = extension.sources.map { it.name },
+                            sourceWebsites = sourceWebsites(extension.sources.mapNotNull { source ->
+                                declaredSourceWebsite(source.name) { (source as? HttpSource)?.baseUrl }
+                            }),
                             installLocation = if (extension.isManagedLocal) {
                                 UnifiedSourcePackageInstallLocation.LOCAL_APK
                             } else {
@@ -288,6 +298,9 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                             isNsfw = extension.isNsfw,
                             sourceCount = extension.sources.size,
                             sourceNames = extension.sources.map { it.name },
+                            sourceWebsites = sourceWebsites(extension.sources.mapNotNull { source ->
+                                declaredSourceWebsite(source.name) { (source as? AnimeHttpSource)?.baseUrl }
+                            }),
                             installLocation = if (extension.isManagedLocal) {
                                 UnifiedSourcePackageInstallLocation.LOCAL_APK
                             } else {
@@ -338,6 +351,9 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                             isNsfw = extension.isNsfw,
                             sourceCount = extension.sources.size,
                             sourceNames = extension.sources.map { it.name },
+                            sourceWebsites = sourceWebsites(extension.sources.mapNotNull { source ->
+                                declaredSourceWebsite(source.name) { (source as? HttpSource)?.baseUrl }
+                            }),
                             installLocation = if (extension.isManagedLocal) {
                                 UnifiedSourcePackageInstallLocation.LOCAL_APK
                             } else {
@@ -388,9 +404,7 @@ class UnifiedSourceCatalogRepository @Inject constructor(
             cloudstreamRuntimeManager.sources,
             flowOf(appContext.getSharedPreferences("cloudstream_plugin_versions", Context.MODE_PRIVATE)),
         ) { runtimeSources, versionPrefs ->
-            val sourceNamesByPackage = runtimeSources
-                .groupBy { it.pluginPackageName }
-                .mapValues { (_, sources) -> sources.map { it.displayName }.distinct().sorted() }
+            val sourcesByPackage = runtimeSources.groupBy { it.pluginPackageName }
             val pluginsDir = java.io.File(java.io.File(appContext.filesDir, "cloudstream"), "plugins")
             // Index file name -> package once per emission (first match wins, as before); the old
             // per-file scan copied the whole prefs map for every plugin file.
@@ -407,6 +421,8 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                     val packageName = packageByFileName[file.name]
                         ?: file.nameWithoutExtension
                     val storedVersion = versionPrefs.getLong(packageName, 1L)
+                    val packageSources = sourcesByPackage[packageName].orEmpty()
+                    val sourceNames = packageSources.map { it.displayName }.distinct().sorted()
                     UnifiedSourcePackageItem(
                         id = packageId(UnifiedSourceKind.CLOUDSTREAM, packageName),
                         kind = UnifiedSourceKind.CLOUDSTREAM,
@@ -421,8 +437,11 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                         language = versionPrefs.getString("${packageName}:lang", null),
                         isInstalled = true,
                         isNsfw = false,
-                        sourceCount = sourceNamesByPackage[packageName]?.size ?: 0,
-                        sourceNames = sourceNamesByPackage[packageName].orEmpty(),
+                        sourceCount = sourceNames.size,
+                        sourceNames = sourceNames,
+                        sourceWebsites = sourceWebsites(packageSources.mapNotNull { source ->
+                            declaredSourceWebsite(source.displayName) { source.api.mainUrl }
+                        }),
                         iconUrl = versionPrefs.getString("${packageName}:icon", null),
                     )
                 }
@@ -865,6 +884,7 @@ class UnifiedSourceCatalogRepository @Inject constructor(
                 isNsfw = false,
                 sourceCount = 1,
                 sourceNames = listOf(entity.name),
+                sourceWebsites = listOfNotNull(declaredSourceWebsite(entity.name) { metadata?.site }),
                 iconUrl = entity.iconUrl,
             )
         }

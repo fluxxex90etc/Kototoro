@@ -5,6 +5,7 @@ import org.skepsun.kototoro.core.util.ext.findActivity
 import android.content.Context
 import android.content.SharedPreferences
 import android.widget.Toast
+import kotlinx.coroutines.flow.FlowCollector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -58,6 +59,8 @@ import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.prefs.SourceSettings
 import org.skepsun.kototoro.core.source.SourcePreferenceKind
 import org.skepsun.kototoro.core.source.SourcePreferenceNode
+import org.skepsun.kototoro.core.lnreader.LNReaderContentRepository
+import org.skepsun.kototoro.core.lnreader.LNReaderPluginSetting
 import org.skepsun.kototoro.core.source.SourcePreferenceValue
 import org.skepsun.kototoro.core.source.sourcePreferenceSections
 import org.skepsun.kototoro.core.ui.BaseActivityEntryPoint
@@ -67,6 +70,7 @@ import org.skepsun.kototoro.core.util.ext.observeChanges
 import org.skepsun.kototoro.extensions.runtime.tachiyomi.remapTachiyomiPreferenceKey
 import org.skepsun.kototoro.mihon.MihonMangaRepository
 import org.skepsun.kototoro.mihon.compat.MihonRequestContext
+import org.skepsun.kototoro.mihon.compat.MihonSourceAddressOverride
 import org.skepsun.kototoro.parsers.ContentParserCredentialsAuthProvider
 import org.skepsun.kototoro.parsers.config.ConfigKey
 import org.skepsun.kototoro.parsers.model.ContentType
@@ -110,6 +114,7 @@ fun SourceSettingsRoute(
     val configKeysFlow = remember { MutableStateFlow<List<ConfigKey<*>>>(emptyList()) }
     val jsSettingsSchemaFlow = remember { MutableStateFlow<List<JsContentRepository.JsSettingItem>>(emptyList()) }
     val externalPreferenceScreenFlow = remember { MutableStateFlow<PreferenceScreen?>(null) }
+    val lnreaderSettingsFlow = remember { MutableStateFlow<List<LNReaderPluginSetting>>(emptyList()) }
     val repositorySettingsLoadingFlow = remember(viewModel.repository) {
         MutableStateFlow(viewModel.repository.hasDynamicSettings())
     }
@@ -149,6 +154,12 @@ fun SourceSettingsRoute(
                     jsSettingsSchemaFlow.value = emptyList()
                     externalPreferenceScreenFlow.value = controller.buildExternalPreferenceScreen(repository)
                 }
+                is LNReaderContentRepository -> {
+                    configKeysFlow.value = emptyList()
+                    jsSettingsSchemaFlow.value = emptyList()
+                    externalPreferenceScreenFlow.value = null
+                    lnreaderSettingsFlow.value = repository.getPluginSettings()
+                }
                 else -> {
                     configKeysFlow.value = emptyList()
                     jsSettingsSchemaFlow.value = emptyList()
@@ -164,6 +175,13 @@ fun SourceSettingsRoute(
         val resolver = (context as? BaseComposeActivity)?.exceptionResolver
         val observer = SnackbarErrorObserver(rootView, resolver) { viewModel.onResume() }
         viewModel.onError.collect { event -> event?.consume(observer) }
+    }
+    LaunchedEffect(viewModel.onMessage) {
+        viewModel.onMessage.collect { event ->
+            event?.consume(
+                FlowCollector { messageRes -> Toast.makeText(context, messageRes, Toast.LENGTH_SHORT).show() },
+            )
+        }
     }
     LaunchedEffect(viewModel.onActionDone) {
         val observer = ReversibleActionObserver(rootView)
@@ -190,6 +208,9 @@ fun SourceSettingsRoute(
     val configKeys = configKeysFlow.asStateFlow().collectAsStateWithLifecycle().value
     val jsSettingsSchema = jsSettingsSchemaFlow.asStateFlow().collectAsStateWithLifecycle().value
     val externalPreferenceScreen = externalPreferenceScreenFlow.asStateFlow().collectAsStateWithLifecycle().value
+    val lnreaderSettings = lnreaderSettingsFlow.asStateFlow().collectAsStateWithLifecycle().value
+    // Re-read the stored values after a write so the rows show what the plugin will see.
+    controller.lnreaderRevision.collectAsStateWithLifecycle().value
     val isRepositorySettingsLoading = repositorySettingsLoadingFlow.collectAsStateWithLifecycle().value
     val isEnabled = viewModel.isEnabled.collectAsStateWithLifecycle().value
     val lock = viewModel.lock.collectAsStateWithLifecycle().value
@@ -203,6 +224,7 @@ fun SourceSettingsRoute(
             configKeys = configKeys,
             jsSettingsSchema = jsSettingsSchema,
             externalPreferenceScreen = externalPreferenceScreen,
+            lnreaderSettings = lnreaderSettings,
             isRepositorySettingsLoading = isRepositorySettingsLoading,
             isEnabled = isEnabled,
             lock = lock,
@@ -224,6 +246,11 @@ private class SourceSettingsRouteController(
     private val sourcePreferencesName: String by lazy { resolveSourcePreferencesName() }
     /** One bridge per page: the nodes a row was built from are the preferences its dialog writes back to. */
     private val preferenceNodes: PreferenceScreenNodes by lazy { PreferenceScreenNodes(context) }
+    /** Bumped after each LNReader setting write so the page re-reads the stored values. */
+    val lnreaderRevision = MutableStateFlow(0)
+    private val lnreaderNodes: LNReaderSettingsNodes? by lazy {
+        (viewModel.repository as? LNReaderContentRepository)?.let { LNReaderSettingsNodes(context, it.storageId) }
+    }
     val sourcePrefs: SharedPreferences by lazy {
         context.getSharedPreferences(sourcePreferencesName, Context.MODE_PRIVATE)
     }
@@ -244,6 +271,7 @@ private class SourceSettingsRouteController(
         configKeys: List<ConfigKey<*>>,
         jsSettingsSchema: List<JsContentRepository.JsSettingItem>,
         externalPreferenceScreen: PreferenceScreen?,
+        lnreaderSettings: List<LNReaderPluginSetting>,
         isRepositorySettingsLoading: Boolean,
         isEnabled: Boolean?,
         lock: Boolean?,
@@ -273,6 +301,16 @@ private class SourceSettingsRouteController(
             )
         }
 
+        // The source's own base address (Tachiyomi-ABI extensions): the same setting the desktop
+        // host writes under `domain_override`, so both platforms share one stored value.
+        buildSourceAddressRows(repository).takeIf { it.isNotEmpty() }?.let { rows ->
+            sections += SourceSettingsSectionUiState(
+                id = "source_address",
+                title = context.getString(R.string.settings),
+                rows = rows,
+            )
+        }
+
         if (isRepositorySettingsLoading) {
             sections += SourceSettingsSectionUiState(
                 id = "source_settings_loading",
@@ -290,6 +328,7 @@ private class SourceSettingsRouteController(
         }
 
         buildExternalPreferenceSection(externalPreferenceScreen)?.let(sections::add)
+        buildLNReaderSettingsSection(lnreaderSettings)?.let(sections::add)
 
         if (viewModel.hasCloudstreamPluginSettings) {
             sections += SourceSettingsSectionUiState(
@@ -427,6 +466,26 @@ private class SourceSettingsRouteController(
         )
     }
 
+    /** The plugin's `pluginSettings`, written to its `@libs/storage` so the plugin reads them on the next call. */
+    private fun buildLNReaderSettingsSection(settings: List<LNReaderPluginSetting>): SourceSettingsSectionUiState? {
+        val bridge = lnreaderNodes ?: return null
+        if (settings.isEmpty()) return null
+        val sections = sourcePreferenceSections(bridge.nodes(settings), context.getString(R.string.settings))
+        if (sections.isEmpty()) return null
+        return SourceSettingsSectionUiState(
+            id = "lnreader_plugin_settings",
+            title = "",
+            rows = emptyList(),
+            preferences = SourcePreferencesSectionUiState(
+                sections = sections,
+                active = true,
+                unsupportedText = context.getString(R.string.settings_source_compat_title),
+                onWrite = { node, value -> bridge.write(node, value).also { lnreaderRevision.value += 1 } },
+                onAction = {},
+            ),
+        )
+    }
+
     private fun compatibilityNoticeNode() = SourcePreferenceNode(
         id = "compat:notice",
         key = null,
@@ -507,10 +566,7 @@ private class SourceSettingsRouteController(
                 id = SourceSettings.KEY_NO_CAPTCHA,
                 title = context.getString(R.string.disable_captcha_notifications),
                 checked = sourcePrefs.getBoolean(SourceSettings.KEY_NO_CAPTCHA, false),
-                summary = context.getString(
-                    R.string.disable_captcha_notifications_summary,
-                    context.getString(contentType.getRecommendationTermResId()),
-                ),
+                summary = context.getString(R.string.disable_captcha_notifications_summary),
                 onCheckedChange = { checked ->
                     sourcePrefs.edit { putBoolean(SourceSettings.KEY_NO_CAPTCHA, checked) }
                 },
@@ -544,7 +600,22 @@ private class SourceSettingsRouteController(
         return buildList {
             configKeys.forEach { key ->
                 when (key) {
-                    is ConfigKey.Domain -> add(buildDomainRow(contentType, key))
+                    is ConfigKey.Domain -> {
+                        add(buildDomainRow(contentType, key))
+                        add(
+                            SourceSettingsActionRowUiState(
+                                id = KEY_SOURCE_ADDRESS_RESET + "_" + key.key,
+                                title = context.getString(R.string.reset),
+                                summary = context.getString(R.string.settings_source_address_reset_summary),
+                                enabled = sourceSettings.contains(key),
+                                showChevron = false,
+                                onClick = {
+                                    sourceSettings.remove(key)
+                                    viewModel.invalidateRepository()
+                                },
+                            ),
+                        )
+                    }
 
                     is ConfigKey.Text -> add(
                         SourceSettingsTextRowUiState(
@@ -659,6 +730,64 @@ private class SourceSettingsRouteController(
             placeholder = key.defaultValue,
             suggestions = buildDomainPresetOptions(key),
             onValueChange = { value -> setDomainValue(key, value) },
+        )
+    }
+
+    /**
+     * Mihon-family extensions (Mihon, Aniyomi, Tsundoku) declare their site in `baseUrl`; Kototoro
+     * can replace it per source. The value is stored in the same `source_<id>` preferences and under
+     * the same key the desktop host's `HostDomain` uses, and [MihonRequestContext] installs it into
+     * the extension before every request. Reset restores the declared address.
+     */
+    private fun buildSourceAddressRows(
+        repository: org.skepsun.kototoro.core.parser.ContentRepository,
+    ): List<SourceSettingsRowUiState> {
+        val source = when (repository) {
+            is MihonMangaRepository -> repository.source
+            is AniyomiAnimeRepository -> repository.source
+            is TsundokuNovelRepository -> repository.source
+            else -> return emptyList()
+        }
+        val original = MihonSourceAddressOverride.originalAddress(source) ?: return emptyList()
+        val supported = MihonSourceAddressOverride.supports(source)
+        val stored = sourcePrefs.getString(MihonSourceAddressOverride.KEY, "").orEmpty().trim()
+        fun clearOverride() {
+            sourcePrefs.edit { remove(MihonSourceAddressOverride.KEY) }
+            MihonSourceAddressOverride.reset(source)
+        }
+        return listOf(
+            SourceSettingsTextRowUiState(
+                id = KEY_SOURCE_ADDRESS,
+                title = context.getString(R.string.settings_source_address_title),
+                value = stored,
+                summary = context.getString(
+                    if (supported) R.string.settings_source_address_summary
+                    else R.string.settings_source_address_unsupported,
+                ),
+                placeholder = original,
+                enabled = supported,
+                onValueChange = onValueChange@{ value ->
+                    val trimmed = value.trim()
+                    if (trimmed.isEmpty()) {
+                        clearOverride()
+                        return@onValueChange
+                    }
+                    val normalized = MihonSourceAddressOverride.normalize(trimmed)
+                    if (normalized == null) {
+                        showToast(R.string.settings_source_address_invalid)
+                        return@onValueChange
+                    }
+                    sourcePrefs.edit { putString(MihonSourceAddressOverride.KEY, normalized) }
+                },
+            ),
+            SourceSettingsActionRowUiState(
+                id = KEY_SOURCE_ADDRESS_RESET,
+                title = context.getString(R.string.reset),
+                summary = context.getString(R.string.settings_source_address_reset_summary),
+                enabled = stored.isNotEmpty(),
+                showChevron = false,
+                onClick = { clearOverride() },
+            ),
         )
     }
 
@@ -1432,6 +1561,8 @@ private class SourceSettingsRouteController(
     private val KEY_LEGADO_LOGIN_CHECK = "legado_login_check"
     private val KEY_LEGADO_LOGIN_CLEAR = "legado_login_clear"
     private val KEY_LEGADO_STANDALONE_RUNTIME = "debug_standalone_legado_list_runtime"
+    private val KEY_SOURCE_ADDRESS = "source_address"
+    private val KEY_SOURCE_ADDRESS_RESET = "source_address_reset"
     private val LEGADO_SOURCE_PREFS = "legado_source_store"
     private val LEGADO_BOOK_PREFS = "legado_book_store"
     private val SIGNED_INT_PATTERN = Pattern.compile("^-?\\d+$")
@@ -1444,4 +1575,5 @@ private fun ContentRepository.hasDynamicSettings(): Boolean =
         this is JsContentRepository ||
         this is MihonMangaRepository ||
         this is AniyomiAnimeRepository ||
-        this is TsundokuNovelRepository
+        this is TsundokuNovelRepository ||
+        this is LNReaderContentRepository

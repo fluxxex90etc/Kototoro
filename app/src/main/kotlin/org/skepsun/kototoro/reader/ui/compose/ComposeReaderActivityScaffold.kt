@@ -18,6 +18,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,11 +29,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -40,6 +44,8 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -70,6 +76,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -82,9 +89,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -124,6 +133,9 @@ import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.prefs.InterfaceStyle
 import org.skepsun.kototoro.core.prefs.ReaderControl
 import org.skepsun.kototoro.core.prefs.ReaderInfoBarLayout
+import org.skepsun.kototoro.core.prefs.ReaderMode
+import org.skepsun.kototoro.core.prefs.ReaderProgressPosition
+import org.skepsun.kototoro.core.prefs.ReaderSideProgressSettings
 import org.skepsun.kototoro.core.prefs.rememberChapterRowActionPrefs
 import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassBackdrop
 import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassLayerBackdrop
@@ -172,6 +184,15 @@ import org.skepsun.kototoro.main.ui.compose.CompactDropdownMenuItem
 import org.skepsun.kototoro.main.ui.compose.GlassDropdownMenu
 import kotlin.math.roundToInt
 
+private val ReaderProgressMinimumSideHeight = 148.dp
+
+internal fun shouldUseReaderSideProgress(
+    mode: ReaderMode,
+    selectedModes: Set<ReaderMode>,
+    availableHeight: Dp,
+    isTv: Boolean,
+): Boolean = !isTv && mode in selectedModes && availableHeight >= ReaderProgressMinimumSideHeight
+
 private val ReaderTopImmersiveFeatherExtension = 72.dp
 private val ReaderBottomImmersiveFeatherExtension = 48.dp
 private val ReaderInfoBarHorizontalPadding = 20.dp
@@ -185,9 +206,36 @@ private val ReaderInfoBarItemSpacing = 10.dp
 private val ReaderFloatingControlInset = 62.dp
 private val ReaderFloatingControlHeight = 44.dp
 
+/** The bottom distance of the chapter title when no horizontal progress bar is under it. */
+private val ReaderChapterTitleSideProgressInset = 16.dp
+
+/**
+ * Where the floating column sits (which side) and how far above the navigation bar the bottom chapter title is.
+ * The column keeps its height in both cases.
+ */
+internal data class ReaderFloatingPlacement(val onStart: Boolean, val titleBottomInset: Dp)
+
+/**
+ * With the horizontal progress bar the floating column is at the end of the row and the chapter title above the bar.
+ * The side (vertical) progress bar leaves nothing under the title, so it drops to the bottom, and the column moves to
+ * the side opposite the bar: the buttons stack vertically and would otherwise run into the bar's track.
+ */
+internal fun resolveReaderFloatingPlacement(
+    sideProgressActive: Boolean,
+    sideProgressPosition: ReaderProgressPosition,
+): ReaderFloatingPlacement = if (sideProgressActive) {
+    ReaderFloatingPlacement(
+        onStart = sideProgressPosition == ReaderProgressPosition.RIGHT,
+        titleBottomInset = ReaderChapterTitleSideProgressInset,
+    )
+} else {
+    ReaderFloatingPlacement(onStart = false, titleBottomInset = ReaderFloatingControlInset)
+}
+
 @Immutable
 internal data class ComposeReaderChromeState(
     val controlsVisible: Boolean = true,
+    val keepBackInImmersive: Boolean = false,
     val eInkModeEnabled: Boolean = false,
     val eInkRefresh: ReaderEInkRefresh? = null,
     val loadingVisible: Boolean = false,
@@ -198,6 +246,9 @@ internal data class ComposeReaderChromeState(
     val message: ReaderMessage? = null,
     val autoScroll: ReaderAutoScrollUiState = ReaderAutoScrollUiState(),
     val actions: ReaderActionsUiState = ReaderActionsUiState(),
+    val progressVisible: Boolean = true,
+    val reverseDoubleTapDrag: Boolean = false,
+    val sideProgress: ReaderSideProgressSettings = ReaderSideProgressSettings(),
     val options: ComposeReaderOptionsState = ComposeReaderOptionsState(),
     val toolsVisible: Boolean = false,
     val chaptersVisible: Boolean = false,
@@ -243,6 +294,7 @@ internal data class ReaderMessage(
     val text: String,
     val durationMillis: Long?,
     val actionLabel: String? = null,
+    val secondaryActionLabel: String? = null,
 )
 
 internal data class ComposeReaderChromeCallbacks(
@@ -252,6 +304,7 @@ internal data class ComposeReaderChromeCallbacks(
     val onMessageExpired: (Long) -> Unit = {},
     val onEInkRefreshConsumed: (Long) -> Unit = {},
     val onMessageAction: () -> Unit = {},
+    val onMessageSecondaryAction: () -> Unit = {},
     val autoScroll: ReaderAutoScrollCallbacks = ReaderAutoScrollCallbacks(),
     val actions: ReaderActionsCallbacks = ReaderActionsCallbacks(),
     val onReaderInteraction: () -> Unit = {},
@@ -259,6 +312,8 @@ internal data class ComposeReaderChromeCallbacks(
     val onGridLongTap: (TapGridArea, Offset, IntSize) -> Unit = { _, _, _ -> },
     val onBackPressed: () -> Unit = {},
     val options: ComposeReaderOptionsCallbacks = ComposeReaderOptionsCallbacks(),
+    val onOptionsDestinationChanged: (ReaderMenuDestination) -> Unit = {},
+    val onOptionsSettingsTabChanged: (ReaderSettingsTab) -> Unit = {},
     val chapterPanel: ReaderChapterPanelCallbacks = ReaderChapterPanelCallbacks(),
     val onPrimaryDestination: (ReaderControlDestination) -> Unit = {},
     val onPrimaryDestinationLongPress: (ReaderControlDestination) -> Unit = {},
@@ -281,9 +336,31 @@ private val ReaderChapterPanelTabs = listOf(
     DETAILS_TAB_BOOKMARKS to R.string.bookmarks,
 )
 
+/**
+ * Shared Back unwind order for the chapter directory (used by both the standalone Chapters sheet
+ * and the Options sheet's Navigate destination): clears multi-select first, then closes chapter
+ * search, before allowing Back to dismiss the sheet.
+ */
+internal fun handleChapterPanelBackOverride(
+    chapterPanelTabId: Int,
+    chapterSelectionState: ChapterSelectionUiState?,
+    searchVisible: Boolean,
+    onSearchToggle: () -> Unit,
+): Boolean = when {
+    chapterPanelTabId == DETAILS_TAB_CHAPTERS && chapterSelectionState != null -> {
+        chapterSelectionState.onClearSelection()
+        true
+    }
+    searchVisible -> {
+        onSearchToggle()
+        true
+    }
+    else -> false
+}
+
 /** Search and list options for the chapters tab, at the end of the chapter panel header. */
 @Composable
-private fun ReaderChapterPanelActions(
+internal fun ReaderChapterPanelActions(
     state: ReaderChapterPanelUiState,
     callbacks: ReaderChapterPanelCallbacks,
 ) {
@@ -455,6 +532,8 @@ internal fun ComposeReaderActivityScaffold(
     callbacks: ComposeReaderChromeCallbacks,
     showFloatingControlLabels: Boolean,
     infoBarEmbedded: Boolean = false,
+    readerMode: ReaderMode = ReaderMode.STANDARD,
+    isDoublePage: Boolean = false,
     modifier: Modifier = Modifier,
     chapterPanelTabId: Int = DETAILS_TAB_CHAPTERS,
     chaptersPanelContent: @Composable (
@@ -514,11 +593,12 @@ internal fun ComposeReaderActivityScaffold(
         null
     }
     CompositionLocalProvider(
+        LocalReverseReaderDoubleTapDrag provides state.reverseDoubleTapDrag,
         LocalLiquidGlassBackdrop provides readerBackdrop,
         LocalLiquidGlassLayerBackdrop provides readerBackdrop,
         LocalTvFocusRequest provides requestTvFocus,
     ) {
-        Box(modifier = modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -553,12 +633,27 @@ internal fun ComposeReaderActivityScaffold(
             }
         }
 
-        AnimatedVisibility(
+        val keepBackInThisWindow = shouldKeepReaderBack(
+            enabled = state.keepBackInImmersive,
+            smallestScreenWidthDp = LocalConfiguration.current.smallestScreenWidthDp,
+            windowWidthDp = maxWidth.value,
+            isTv = isTvPresentation,
+        )
+        val topChrome = resolveReaderTopChrome(
+            controlsVisible = state.controlsVisible,
+            keepBackInThisWindow = keepBackInThisWindow,
+            expandedPanelVisible = expandedPanelVisible,
+            isTv = isTvPresentation,
+        )
+        val stableBackInsets = WindowInsets.statusBarsIgnoringVisibility
+            .union(WindowInsets.displayCutout)
+        // Don't leave a clickable retained button behind the panel during an exit animation.
+        if (!(keepBackInThisWindow && expandedPanelVisible)) AnimatedVisibility(
             // A panel is composed next to the chrome, not in its own window: on a television the
             // D-pad can step off the panel onto the dimmed toolbar behind it, where the ring hides
             // under the sheet and CENTER runs the wrong action. With the chrome gone there is no
             // such target at all, and a direction press at the panel edge simply stays put.
-            visible = state.controlsVisible && !(isTvPresentation && expandedPanelVisible),
+            visible = topChrome != ReaderTopChrome.Hidden,
             // Alpha animations create an offscreen layer that clips Backdrop shadows to these bounds.
             enter = slideInVertically { -it }.whenReaderAnimationsEnabled(!state.eInkModeEnabled),
             exit = slideOutVertically { -it }.whenReaderAnimationsEnabled(!state.eInkModeEnabled),
@@ -569,6 +664,10 @@ internal fun ComposeReaderActivityScaffold(
                 onNavigateBack = callbacks.onNavigateBack,
                 onChapters = callbacks.actions.onPages,
                 onOptions = callbacks.actions.onOptions,
+                showSecondaryControls = topChrome != ReaderTopChrome.BackOnly,
+                modifier = if (keepBackInThisWindow) {
+                    Modifier.windowInsetsPadding(stableBackInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+                } else Modifier,
                 defaultFocusRequester = defaultFocusRequester,
                 onFocusChanged = { topBarHasFocus = it },
             )
@@ -587,7 +686,15 @@ internal fun ComposeReaderActivityScaffold(
                 .whenReaderAnimationsEnabled(!state.eInkModeEnabled),
             modifier = Modifier.align(Alignment.TopCenter),
         ) {
-            ReaderComposeInfoBar(state.infoBar)
+            Box(
+                modifier = if (topChrome == ReaderTopChrome.BackOnly) {
+                    Modifier
+                        .windowInsetsPadding(stableBackInsets.only(WindowInsetsSides.Horizontal))
+                        .padding(start = 72.dp)
+                } else Modifier,
+            ) {
+                ReaderComposeInfoBar(state.infoBar)
+            }
         }
 
         val floatingControls = resolveReaderFloatingControls(
@@ -595,16 +702,59 @@ internal fun ComposeReaderActivityScaffold(
             translationAvailable = state.actions.translateRequestedVisible,
             translationContextualVisible = state.actions.translateContextualVisible,
         )
-        val progressAvailable = state.actions.sliderEnabled
+        val progressAvailable = state.progressVisible && state.actions.sliderEnabled
+        val sideRegionTop = topImmersiveHeight
+        val sideRegionBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 12.dp
+        val sideRegionHeight = maxHeight - sideRegionTop - sideRegionBottom
+        val verticalProgress = shouldUseReaderSideProgress(
+            mode = readerMode,
+            selectedModes = state.sideProgress.modes,
+            availableHeight = sideRegionHeight,
+            isTv = isTvPresentation,
+        )
+        if (verticalProgress) {
+            val sideDockHeight = (maxHeight * (state.sideProgress.heightPercent / 100f))
+                .coerceIn(ReaderProgressMinimumSideHeight, sideRegionHeight)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = sideRegionTop, bottom = sideRegionBottom),
+            ) {
+                AnimatedVisibility(
+                    visible = state.controlsVisible && progressAvailable && !expandedPanelVisible,
+                    enter = fadeIn().whenReaderAnimationsEnabled(!state.eInkModeEnabled),
+                    exit = fadeOut().whenReaderAnimationsEnabled(!state.eInkModeEnabled),
+                    modifier = Modifier.align(
+                        if (state.sideProgress.position == ReaderProgressPosition.LEFT) {
+                            AbsoluteAlignment.CenterLeft
+                        } else {
+                            AbsoluteAlignment.CenterRight
+                        },
+                    ),
+                ) {
+                    ReaderProgressDock(
+                        isIosStyle = isIosStyle,
+                        vertical = true,
+                        modifier = Modifier
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                            .padding(horizontal = 12.dp)
+                            .height(sideDockHeight),
+                    ) {
+                        ReaderProgressControl(state.actions, callbacks.actions, isIosStyle, vertical = true)
+                    }
+                }
+            }
+        }
         val chapterTitleAtBottom = state.options.chapterTitleAtBottom
         val bottomChromeVisibility = resolveReaderBottomChromeVisibility(
             controlsVisible = state.controlsVisible,
-            progressAvailable = progressAvailable,
+            progressAvailable = progressAvailable && !verticalProgress,
             chapterTitleAtBottom = chapterTitleAtBottom,
             floatingControlsAvailable = floatingControls.isNotEmpty(),
             floatingControlsPinned = state.options.floatingControlsPinned,
         )
         val floatingControlExitOffset = with(LocalDensity.current) { 32.dp.roundToPx() }
+        val floatingPlacement = resolveReaderFloatingPlacement(verticalProgress, state.sideProgress.position)
         AnimatedVisibility(
             visible = bottomChromeVisibility.visible && !(isTvPresentation && expandedPanelVisible),
             enter = slideInVertically { it }.whenReaderAnimationsEnabled(!state.eInkModeEnabled),
@@ -641,7 +791,7 @@ internal fun ComposeReaderActivityScaffold(
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
                             .padding(horizontal = 12.dp)
-                            .padding(bottom = ReaderFloatingControlInset),
+                            .padding(bottom = floatingPlacement.titleBottomInset),
                     )
                 }
                 if (bottomChromeVisibility.floatingControlsVisible) {
@@ -650,17 +800,26 @@ internal fun ComposeReaderActivityScaffold(
                     // 常驻开关（issue #683）只放宽外层的“控件可见”条件，章节面板照旧让位。
                     AnimatedVisibility(
                         visible = !state.chaptersVisible,
-                        enter = slideInHorizontally { it + floatingControlExitOffset }
-                            .whenReaderAnimationsEnabled(!state.eInkModeEnabled),
-                        exit = slideOutHorizontally { it + floatingControlExitOffset }
-                            .whenReaderAnimationsEnabled(!state.eInkModeEnabled),
+                        enter = slideInHorizontally {
+                            if (floatingPlacement.onStart) -(it + floatingControlExitOffset) else it + floatingControlExitOffset
+                        }.whenReaderAnimationsEnabled(!state.eInkModeEnabled),
+                        exit = slideOutHorizontally {
+                            if (floatingPlacement.onStart) -(it + floatingControlExitOffset) else it + floatingControlExitOffset
+                        }.whenReaderAnimationsEnabled(!state.eInkModeEnabled),
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
+                            .align(
+                                when {
+                                    floatingPlacement.onStart -> AbsoluteAlignment.BottomLeft
+                                    // The side bar is on the left: the column keeps the end it always had.
+                                    else -> Alignment.BottomEnd
+                                },
+                            )
                             .navigationBarsPadding()
-                            .padding(end = 16.dp, bottom = ReaderFloatingControlInset),
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = ReaderFloatingControlInset),
                     ) {
                         Column(
-                            horizontalAlignment = Alignment.End,
+                            horizontalAlignment = if (floatingPlacement.onStart) AbsoluteAlignment.Left else Alignment.End,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = if (showFloatingControlLabels) {
                                 Modifier.width(IntrinsicSize.Max).widthIn(max = 200.dp)
@@ -694,6 +853,14 @@ internal fun ComposeReaderActivityScaffold(
                     colors = if (state.eInkModeEnabled) chapterPanelColors.forEInk() else chapterPanelColors,
                     surfaceMode = rememberReaderPanelSurfaceMode(state.eInkModeEnabled),
                     onDismissRequest = callbacks.onBackPressed,
+                    onBackOverride = {
+                        handleChapterPanelBackOverride(
+                            chapterPanelTabId = chapterPanelTabId,
+                            chapterSelectionState = chapterSelectionState,
+                            searchVisible = state.chapterPanel.searchVisible,
+                            onSearchToggle = callbacks.chapterPanel.onSearchToggle,
+                        )
+                    },
                     header = {
                         val selectionState = chapterSelectionState
                         if (chapterPanelTabId == DETAILS_TAB_CHAPTERS && selectionState != null) {
@@ -707,6 +874,7 @@ internal fun ComposeReaderActivityScaffold(
                                 subtitle = readerChapterPanelSubtitle(
                                     listOf(state.subtitle, state.infoBar.text, state.infoBar.progressText),
                                 ),
+                                modifier = Modifier.testTag("reader-chapter-panel-header"),
                                 actions = {
                                     if (chapterPanelTabId == DETAILS_TAB_CHAPTERS) {
                                         ReaderChapterPanelActions(state.chapterPanel, callbacks.chapterPanel)
@@ -735,8 +903,9 @@ internal fun ComposeReaderActivityScaffold(
                                         }
                                     }
                                 },
-                                // The search and options buttons sit in the same row, past the tabs.
-                                guardLastTabRight = false,
+                                modifier = Modifier.testTag("reader-chapter-panel-tabs"),
+                                // Tabs sit on their own row below the header actions.
+                                guardLastTabRight = true,
                                 selectedFocusRequester = chapterTabsFocusRequester,
                             )
                         }
@@ -756,10 +925,23 @@ internal fun ComposeReaderActivityScaffold(
                 ComposeReaderOptionsPanel(
                     state = state.options,
                     callbacks = callbacks.options,
+                    onCropSave = callbacks.actions.onCropSave,
+                    title = state.title,
+                    subtitle = state.subtitle,
+                    infoBarText = state.infoBar.text,
+                    infoBarProgressText = state.infoBar.progressText,
+                    isBookmarked = state.actions.bookmarkAdded,
                     translationAvailable = state.actions.translateRequestedVisible,
                     translationActive = state.actions.translateActive,
                     eInkMode = state.eInkModeEnabled,
+                    isDoublePage = isDoublePage,
+                    chapterPanelTabId = chapterPanelTabId,
+                    chapterPanelState = state.chapterPanel,
+                    chapterPanelCallbacks = callbacks.chapterPanel,
+                    chaptersPanelContent = chaptersPanelContent,
                     translationTaskPanelContent = translationTaskPanelContent,
+                    onDestinationChanged = callbacks.onOptionsDestinationChanged,
+                    onSettingsTabChanged = callbacks.onOptionsSettingsTabChanged,
                 )
         }
 
@@ -823,6 +1005,7 @@ internal fun ComposeReaderActivityScaffold(
             animationsEnabled = !state.eInkModeEnabled,
             onExpired = callbacks.onMessageExpired,
             onAction = callbacks.onMessageAction,
+            onSecondaryAction = callbacks.onMessageSecondaryAction,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
@@ -875,6 +1058,7 @@ private fun ReaderProgressControl(
     state: ReaderActionsUiState,
     callbacks: ReaderActionsCallbacks,
     isIosStyle: Boolean,
+    vertical: Boolean = false,
 ) {
     ReaderProgressBar(
         value = state.sliderValue,
@@ -888,6 +1072,8 @@ private fun ReaderProgressControl(
         previousEnabled = state.previousEnabled,
         nextEnabled = state.nextEnabled,
         isIosStyle = isIosStyle,
+        vertical = vertical,
+        preview = callbacks.sliderPreview,
     )
 }
 
@@ -1042,46 +1228,36 @@ private fun ReaderCutoutAwareInfoBarLayout(
         itemSpacing = ReaderInfoBarItemSpacing,
         obstructionSpacing = ReaderInfoBarObstructionSpacing,
         insets = { bounds ->
-            val topLeftRoundedCorner = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                view.rootWindowInsets?.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)
-            } else {
-                null
-            }
-            val topRightRoundedCorner = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                view.rootWindowInsets?.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)
-            } else {
-                null
-            }
             val contentTopInWindow = bounds?.top?.plus(verticalPadding)
-            val leftPadding = maxOf(
-                baseHorizontalPadding,
-                bounds?.let { bar ->
-                    topLeftRoundedCorner?.let { corner ->
-                        resolveReaderInfoBarRoundedCornerPadding(
-                            edgeDistanceToCenter = corner.center.x - bar.left,
-                            cornerCenterY = corner.center.y,
-                            radius = corner.radius,
-                            contentTopY = contentTopInWindow ?: bar.top,
-                            spacing = obstructionSpacing,
-                        )
-                    }
-                } ?: 0,
+            val (leftCornerPadding, rightCornerPadding) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && bounds != null) {
+                val rootInsets = view.rootWindowInsets
+                val left = rootInsets?.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.let { corner ->
+                    resolveReaderInfoBarRoundedCornerPadding(
+                        edgeDistanceToCenter = corner.center.x - bounds.left,
+                        cornerCenterY = corner.center.y,
+                        radius = corner.radius,
+                        contentTopY = contentTopInWindow ?: bounds.top,
+                        spacing = obstructionSpacing,
+                    )
+                } ?: 0
+                val right = rootInsets?.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.let { corner ->
+                    resolveReaderInfoBarRoundedCornerPadding(
+                        edgeDistanceToCenter = bounds.right - corner.center.x,
+                        cornerCenterY = corner.center.y,
+                        radius = corner.radius,
+                        contentTopY = contentTopInWindow ?: bounds.top,
+                        spacing = obstructionSpacing,
+                    )
+                } ?: 0
+                left to right
+            } else {
+                0 to 0
+            }
+            ReaderInfoBarInsets(
+                left = maxOf(baseHorizontalPadding, leftCornerPadding),
+                right = maxOf(baseHorizontalPadding, rightCornerPadding),
+                vertical = verticalPadding,
             )
-            val rightPadding = maxOf(
-                baseHorizontalPadding,
-                bounds?.let { bar ->
-                    topRightRoundedCorner?.let { corner ->
-                        resolveReaderInfoBarRoundedCornerPadding(
-                            edgeDistanceToCenter = bar.right - corner.center.x,
-                            cornerCenterY = corner.center.y,
-                            radius = corner.radius,
-                            contentTopY = contentTopInWindow ?: bar.top,
-                            spacing = obstructionSpacing,
-                        )
-                    }
-                } ?: 0,
-            )
-            ReaderInfoBarInsets(left = leftPadding, right = rightPadding, vertical = verticalPadding)
         },
         cutout = { bounds ->
             val displayCutouts = if (
@@ -1274,6 +1450,7 @@ private fun ReaderMessageHost(
     animationsEnabled: Boolean,
     onExpired: (Long) -> Unit,
     onAction: () -> Unit,
+    onSecondaryAction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var displayedMessage by remember { mutableStateOf(message) }
@@ -1323,6 +1500,9 @@ private fun ReaderMessageHost(
                 displayedMessage?.actionLabel?.let { label ->
                     TvTextButton(onClick = onAction) { Text(label) }
                 }
+                displayedMessage?.secondaryActionLabel?.let { label ->
+                    TvTextButton(onClick = onSecondaryAction) { Text(label) }
+                }
             }
         }
     }
@@ -1334,13 +1514,15 @@ private fun ReaderComposeTopBar(
     onNavigateBack: () -> Unit,
     onChapters: () -> Unit,
     onOptions: () -> Unit,
+    showSecondaryControls: Boolean,
+    modifier: Modifier = Modifier,
     defaultFocusRequester: FocusRequester? = null,
     onFocusChanged: (Boolean) -> Unit = {},
 ) {
     val isTvPresentation = LocalUiPresentationConfig.current.isTv
     // Shared with the Windows reader (core-ui `ReaderChromeTopBar`).
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .onFocusChanged { onFocusChanged(it.hasFocus) },
     ) {
@@ -1353,6 +1535,7 @@ private fun ReaderComposeTopBar(
             onNavigateBack = onNavigateBack,
             onChapters = onChapters,
             onOptions = onOptions,
+            showSecondaryControls = showSecondaryControls,
             titleFocusRequester = defaultFocusRequester.takeIf {
                 isTvPresentation && !state.options.chapterTitleAtBottom
             },
@@ -1401,6 +1584,7 @@ private fun ReaderControlFloatingButton(
             R.drawable.ic_screen_rotation
         }
         ReaderControl.SAVE_PAGE -> R.drawable.ic_save
+        ReaderControl.CROP_SAVE -> R.drawable.ic_crop
         ReaderControl.TIMER -> if (state.timerActive) R.drawable.ic_timer_run else R.drawable.ic_timer
         ReaderControl.BOOKMARK -> if (state.bookmarkAdded) R.drawable.ic_bookmark_added else R.drawable.ic_bookmark
         ReaderControl.TRANSLATE -> R.drawable.ic_translate
@@ -1412,6 +1596,7 @@ private fun ReaderControlFloatingButton(
             if (state.autoRotationEnabled) R.string.lock_screen_rotation else R.string.rotate_screen,
         )
         ReaderControl.SAVE_PAGE -> stringResource(R.string.save_page)
+        ReaderControl.CROP_SAVE -> stringResource(R.string.crop_and_save_page)
         ReaderControl.TIMER -> stringResource(R.string.automatic_scroll)
         ReaderControl.BOOKMARK -> stringResource(
             if (state.bookmarkAdded) R.string.bookmark_remove else R.string.bookmark_add,
@@ -1430,6 +1615,7 @@ private fun ReaderControlFloatingButton(
     val onClick: () -> Unit = when (control) {
         ReaderControl.SCREEN_ROTATION -> callbacks.onScreenRotation
         ReaderControl.SAVE_PAGE -> callbacks.onSavePage
+        ReaderControl.CROP_SAVE -> callbacks.onCropSave
         ReaderControl.TIMER -> { { callbacks.onTimer(false) } }
         ReaderControl.BOOKMARK -> callbacks.onBookmark
         ReaderControl.TRANSLATE -> callbacks.onTranslate
@@ -1438,6 +1624,7 @@ private fun ReaderControlFloatingButton(
     }
     val onLongClick: (() -> Unit)? = when (control) {
         ReaderControl.TIMER -> { { callbacks.onTimer(true) } }
+        ReaderControl.SAVE_PAGE -> callbacks.onSavePageLongClick
         ReaderControl.BOOKMARK -> callbacks.onBookmarkLongClick
         ReaderControl.TRANSLATE -> callbacks.onTranslateLongClick
         else -> null

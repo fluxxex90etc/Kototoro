@@ -84,6 +84,7 @@ import org.skepsun.kototoro.core.ui.compose.VerticalScrollbar
 import org.skepsun.kototoro.core.ui.compose.CompactPosterCardStyle
 import org.skepsun.kototoro.core.ui.compose.CompactTopBarHorizontalPadding
 import org.skepsun.kototoro.core.ui.compose.gridPosterCardStyle
+import org.skepsun.kototoro.core.ui.compose.posterGridRowSpacing
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
 import org.skepsun.kototoro.core.ui.adaptive.tvFocusable
 import org.skepsun.kototoro.core.ui.compose.resolveSourceTitleForUi
@@ -94,7 +95,9 @@ import org.skepsun.kototoro.core.ui.glass.GlassDefaults
 import org.skepsun.kototoro.core.ui.glass.GlassSurface
 import org.skepsun.kototoro.core.ui.theme.LocalBackgroundStyle
 import org.skepsun.kototoro.core.ui.theme.LocalInterfaceStyle
+import org.skepsun.kototoro.list.ui.model.CollapsibleListHeader
 import org.skepsun.kototoro.list.ui.model.ContentCompactListModel
+import org.skepsun.kototoro.core.ui.chapters.ChapterSectionHeader
 import org.skepsun.kototoro.list.ui.model.ContentDetailedListModel
 import org.skepsun.kototoro.list.ui.model.ContentGridModel
 import org.skepsun.kototoro.list.ui.model.ContentListModel
@@ -171,9 +174,11 @@ fun KototoroContentListScreen(
     onSelectionAction: (SelectionAction) -> Unit,
     onQuickFilterOptionClick: (ListFilterOption) -> Unit = {},
     onEmptyActionClick: () -> Unit = {},
+    onHeaderToggle: (groupId: String) -> Unit = {},
     onRetry: () -> Unit = {},
     onSecondaryAction: ((Throwable) -> Unit)? = null,
     showInlineSelectionTopBar: Boolean = true,
+    loadedSelectionCount: Int? = null,
     inlineSelectionBarAnimated: Boolean = true,
     inlineSelectionSupportedActions: Set<SelectionAction>? = null,
     inlineSelectionIncludeContextualActions: Boolean = true,
@@ -187,6 +192,7 @@ fun KototoroContentListScreen(
     listState: LazyListState? = null,
     detailedListState: LazyListState? = null,
     highlightedItemId: Long? = null,
+    tvContentFocusRequester: FocusRequester? = null,
 ) {
     val leadingItemCount = if (pagingItems == null) 0 else items.size
     val pagingItemCount = pagingItems?.itemCount ?: 0
@@ -253,7 +259,7 @@ fun KototoroContentListScreen(
     val focusTargetIndex = focusedContentIndex ?: firstContentIndex
     val focusTargetId = focusTargetIndex?.let { index -> (peekItem(index) as? ContentListModel)?.id }
         ?: fallbackContentId
-    val firstContentFocusRequester = remember { FocusRequester() }
+    val firstContentFocusRequester = tvContentFocusRequester ?: remember { FocusRequester() }
     // Moving between cards updates focusTargetId; it must not schedule another focus request.
     // A paged list can hand out the target card several frames after its page arrives, so retry
     // instead of giving up silently: the first attempt often lands before the card is composed.
@@ -261,7 +267,7 @@ fun KototoroContentListScreen(
         if (isTvPresentation && focusTargetId != null) {
             repeat(TvInitialFocusAttempts) {
                 withFrameNanos { }
-                if (runCatching { firstContentFocusRequester.requestFocus() }.isSuccess) {
+                if (runCatching { firstContentFocusRequester.requestFocus() }.getOrDefault(false)) {
                     return@LaunchedEffect
                 }
             }
@@ -278,20 +284,14 @@ fun KototoroContentListScreen(
     val settings = androidx.compose.runtime.remember(context.applicationContext) { AppSettings(context.applicationContext) }
     val screenPrefs = settings.observeAsState(
         AppSettings.KEY_SHOW_SOURCE_ON_CARDS,
-        AppSettings.KEY_BADGES_TOP_LEFT,
-        AppSettings.KEY_BADGES_TOP_RIGHT,
-        AppSettings.KEY_BADGES_BOTTOM_LEFT,
-        AppSettings.KEY_BADGES_BOTTOM_RIGHT,
+        AppSettings.KEY_CARD_BADGES,
         *AppSettings.extraInfoKeysOf(displaySection).toTypedArray(),
         AppSettings.KEY_CARD_PROGRESS_STYLE,
     ) {
         ContentListScreenPrefs(
             showSourceOnCards = isShowSourceOnCards,
             cardUiPrefs = ContentCardUiPrefs(
-                badgesTopLeft = badgesTopLeft,
-                badgesTopRight = badgesTopRight,
-                badgesBottomLeft = badgesBottomLeft,
-                badgesBottomRight = badgesBottomRight,
+                badges = cardBadges,
                 showExtraInfo = showExtraInfoOf(displaySection),
                 cardProgressStyle = cardProgressStyle,
             ),
@@ -387,7 +387,9 @@ fun KototoroContentListScreen(
                                 state = actualGridState,
                                 contentPadding = gridContentPadding,
                                 horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-                                verticalArrangement = Arrangement.spacedBy(gridSpacing),
+                                verticalArrangement = Arrangement.spacedBy(
+                                    posterGridRowSpacing(titleOnCover = listMode.hasTitleOverlay),
+                                ),
                                 canLoadMore = canLoadMore,
                                 visibleThreshold = loadMoreVisibleThreshold,
                                 onLoadMore = onLoadMore,
@@ -437,6 +439,7 @@ fun KototoroContentListScreen(
                                         showQuickFilterInline = showQuickFilterInline,
                                         leadingContent = quickFilterLeadingContent,
                                         onEmptyActionClick = onEmptyActionClick,
+                                        onHeaderToggle = onHeaderToggle,
                                         onRetry = onRetry,
                                         onSecondaryAction = secondaryAction,
                                     )
@@ -481,6 +484,7 @@ fun KototoroContentListScreen(
                                 if (listModel is ContentCompactListModel) {
                                     KototoroContentCardList(
                                         item = listModel,
+                                        showSourceInSubtitle = displaySection == ListDisplaySection.HISTORY,
                                         isSelected = listModel.id in selectedItemsIds,
                                         isHighlighted = listModel.id == highlightedItemId,
                                         sharedTransitionEnabled = sharedTransitionEnabled,
@@ -507,6 +511,7 @@ fun KototoroContentListScreen(
                                             showQuickFilterInline = showQuickFilterInline,
                                             leadingContent = quickFilterLeadingContent,
                                             onEmptyActionClick = onEmptyActionClick,
+                                            onHeaderToggle = onHeaderToggle,
                                             onRetry = onRetry,
                                             onSecondaryAction = secondaryAction,
                                         )
@@ -551,6 +556,7 @@ fun KototoroContentListScreen(
                                 if (listModel is ContentDetailedListModel) {
                                     KototoroContentCardDetailedList(
                                         item = listModel,
+                                        showSourceInSubtitle = displaySection == ListDisplaySection.HISTORY,
                                         isSelected = listModel.id in selectedItemsIds,
                                         isHighlighted = listModel.id == highlightedItemId,
                                         sharedTransitionEnabled = sharedTransitionEnabled,
@@ -577,6 +583,7 @@ fun KototoroContentListScreen(
                                             showQuickFilterInline = showQuickFilterInline,
                                             leadingContent = quickFilterLeadingContent,
                                             onEmptyActionClick = onEmptyActionClick,
+                                            onHeaderToggle = onHeaderToggle,
                                             onRetry = onRetry,
                                             onSecondaryAction = secondaryAction,
                                         )
@@ -617,6 +624,7 @@ fun KototoroContentListScreen(
 
             KototoroSelectionTopBar(
                 selectedCount = selectedItemsIds.size,
+                loadedSelectionCount = loadedSelectionCount,
                 isAllNonLocal = isAllNonLocal,
                 isSingleSelection = selectedItemsIds.size == 1,
                 showRemoveOption = showRemoveOption,
@@ -695,10 +703,26 @@ private fun SupplementaryListItem(
     showQuickFilterInline: Boolean,
     leadingContent: (@Composable () -> Unit)? = null,
     onEmptyActionClick: () -> Unit,
+    onHeaderToggle: (String) -> Unit,
     onRetry: () -> Unit,
     onSecondaryAction: (Throwable) -> Unit,
 ) {
     when (item) {
+        is CollapsibleListHeader -> ChapterSectionHeader(
+            text = item.text.toString(),
+            // Same readability plate as the fixed group headers over artwork.
+            modifier = Modifier.horizontalBleed(horizontalBleed).then(
+                if (LocalBackgroundStyle.current.usesArtworkBackdrop) {
+                    Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 0.62f))
+                } else {
+                    Modifier
+                },
+            ),
+            isCollapsible = item.isCollapsible,
+            isExpanded = item.isExpanded,
+            expandIcon = painterResource(R.drawable.ic_expand_more),
+            onClick = { onHeaderToggle(item.groupId) },
+        )
         is ListHeader -> ListHeaderItem(item, modifier = Modifier.horizontalBleed(horizontalBleed))
         is QuickFilter -> if (showQuickFilterInline) {
             QuickFilterSection(

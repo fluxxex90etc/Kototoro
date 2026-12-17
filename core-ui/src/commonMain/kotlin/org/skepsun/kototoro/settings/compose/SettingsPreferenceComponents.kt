@@ -221,6 +221,7 @@ fun SettingsActionPreference(
     enabled: Boolean = true,
     showChevron: Boolean = true,
     showUpdateBadge: Boolean = false,
+    iconTone: SettingsIconTone = SettingsIconTone.PRIMARY,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -236,7 +237,7 @@ fun SettingsActionPreference(
             imageVector = SettingsMaterialIcons.Settings,
             iconRes = iconRes,
             icon = icon,
-            tone = SettingsIconTone.PRIMARY,
+            tone = iconTone,
         )
         Column(
             modifier = Modifier.weight(1f),
@@ -840,9 +841,13 @@ fun SettingsSliderPreference(
                 enabled = enabled,
             ),
             onValueChangeFinished = {
-                if (currentValue != committedValue) {
-                    committedValue = currentValue
-                    onValueChange(currentValue)
+                // Read live sliderValue instead of the composed local `currentValue`: a track tap invokes
+                // `onValueChange` and `onValueChangeFinished` back-to-back before recomposition, so a
+                // captured local would still hold the previous value and revert the tap.
+                val latestValue = sliderValue.roundToInt().coerceIn(valueRange.first, valueRange.last)
+                if (latestValue != committedValue) {
+                    committedValue = latestValue
+                    onValueChange(latestValue)
                 }
             },
         )

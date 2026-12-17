@@ -65,15 +65,17 @@ final class NovelReaderModel: NSObject, ObservableObject {
     /// Starts the view's translation task; a new value (or `invalidate()`) translates what is still missing.
     @Published var translationConfiguration: TranslationSession.Configuration?
     private(set) var translationBilingual = UserDefaults.standard.bool(forKey: NovelTranslationSettings.bilingualKey)
-    private var translationTarget = NovelTranslationSettings.target(
+    private(set) var translationTarget = NovelTranslationSettings.target(
         UserDefaults.standard.string(forKey: NovelTranslationSettings.targetKey) ?? "")
     /// The original language chosen in the settings; nil recognizes it from the chapter.
     private var translationSource = NovelTranslationSettings.chosenSource(
         UserDefaults.standard.string(forKey: NovelTranslationSettings.sourceKey) ?? "")
     var translationKey: String {
         NovelTranslationCache.key(content: content.id, chapter: chapter.id, target: translationTarget,
-                                  source: translationSource)
+                                  source: translationSource, engine: AITranslationSettings.cacheTag)
     }
+    /// The running AI translation of the open chapter (the system translator runs in the view's task instead).
+    var aiTranslationTask: Task<Void, Never>?
     @Published private(set) var bookmarks: [IosBookmark] = []
     private(set) var text: IosChapterText?
     /// Downloaded pictures of the current chapter, by their original URL.
@@ -130,6 +132,8 @@ final class NovelReaderModel: NSObject, ObservableObject {
 
     /// Reading aloud; follows the reader into the next chapter.
     let speech = NovelSpeech()
+    // Incognito is applied just after the reader model is created, before its first appearance.
+    lazy var ambience = NovelAmbience(book: incognito ? nil : String(describing: content.id))
 
     /// Highlights of the current chapter (Android's novel markings), and where they lie in its text.
     @Published private(set) var markings: [IosNovelMarking] = []
@@ -256,6 +260,8 @@ final class NovelReaderModel: NSObject, ObservableObject {
         let language: Locale.Language? = translations.isEmpty || !translationEnabled
             ? translationSource ?? NovelTranslationSettings.source(of: texts.prefix(40).map(\.1)) : translationTarget
         speech.nowPlayingTitle = "\(content.title) · \(displayTitle)"
+        // Release the ambient session before speech adopts its own playback category.
+        ambience.pause()
         speech.start(texts, from: index, language: language.flatMap(Self.speechLanguage))
     }
 
@@ -450,10 +456,21 @@ final class NovelReaderModel: NSObject, ObservableObject {
             restoreTranslations()
         } else {
             translationConfiguration = nil
+            aiTranslationTask?.cancel(); aiTranslationTask = nil
             translationStatus = .idle
             translations = [:]
             showTranslations()
         }
+    }
+
+    /// The AI interface or its style changed: translate the chapter again with it (cached lines of other settings
+    /// are not reused).
+    func aiTranslationSettingsChanged() {
+        guard translationEnabled else { return }
+        aiTranslationTask?.cancel(); aiTranslationTask = nil
+        translationConfiguration = nil
+        translationStatus = .idle
+        restoreTranslations()
     }
 
     /// The reader's translation settings changed: re-show (display mode) or re-translate (target or original
@@ -477,6 +494,7 @@ final class NovelReaderModel: NSObject, ObservableObject {
 
     /// Shows the current chapter's cached translations and asks the view's task to translate the rest.
     private func restoreTranslations() {
+        aiTranslationTask?.cancel(); aiTranslationTask = nil
         guard sourceDocument != nil else { return }
         translations = NovelTranslationCache.load(translationKey)
         showTranslations()
@@ -493,6 +511,11 @@ final class NovelReaderModel: NSObject, ObservableObject {
         if let source, NovelTranslationSettings.matches(source, translationTarget) {
             translationConfiguration = nil
             translationStatus = .sameLanguage
+            return
+        }
+        if AITranslationSettings.isActive {
+            translationConfiguration = nil
+            translateWithAI(source: source)
             return
         }
         if translationConfiguration?.source == source,
@@ -595,6 +618,7 @@ private enum NovelReaderAction: String, CaseIterable, Identifiable {
 }
 
 struct NovelReaderView: View {
+    private let controlDiameter: CGFloat = 44
     private enum ReaderSheet: String, Identifiable {
         case settings, downloads, search
         var id: String { rawValue }
@@ -605,6 +629,7 @@ struct NovelReaderView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Namespace private var chrome
     @StateObject private var model: NovelReaderModel
     @AppStorage(NovelStyle.Key.mode) private var mode = NovelStyle.Default.mode
     @AppStorage(NovelStyle.Key.theme) private var theme = NovelStyle.Default.theme
@@ -621,6 +646,9 @@ struct NovelReaderView: View {
     @AppStorage(NovelTranslationSettings.bilingualKey) private var translationBilingual = false
     @AppStorage(NovelTranslationSettings.targetKey) private var translationTarget = ""
     @AppStorage(NovelTranslationSettings.sourceKey) private var translationSource = ""
+    @AppStorage(AITranslationSettings.enabledKey) private var aiEnabled = false
+    @AppStorage(AITranslationSettings.styleKey) private var aiStyle = AITranslationStyle.standardID
+    @AppStorage(AITranslationSettings.customStylesKey) private var aiCustomStyles = Data()
     @AppStorage(ReplaceRulesRevision.key) private var replaceRulesRevision = 0
     @State private var activeSheet: ReaderSheet?
     @State private var sheetTab = 0
@@ -629,6 +657,7 @@ struct NovelReaderView: View {
     @State private var downloadError: String?
     @State private var chromeHidden = false
     @State private var showingMore = false
+    @State private var showingAmbience = false
     /// The contents and bookmarks panel, grown in place of the top controls as the more panel is.
     @State private var showingChapters = false
     @State private var chapterQuery = ""
@@ -699,8 +728,15 @@ struct NovelReaderView: View {
                 .accessibilityIdentifier("novel.chapters")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button("更多", systemImage: "ellipsis") { moreTab = 0; showingMore = true }
-                    .accessibilityIdentifier("novel.more")
+                Button("更多", systemImage: "ellipsis") {
+                    withAnimation(chromeAnimation) {
+                        moreTab = 0
+                        showingAmbience = false
+                        showingChapters = false
+                        showingMore = true
+                    }
+                }
+                .accessibilityIdentifier("novel.more")
             }
         }
         .statusBarHidden(chromeHidden)
@@ -728,6 +764,7 @@ struct NovelReaderView: View {
             model.library = library.library
             await model.load()
         }
+        .modifier(NovelAmbienceLifecycle(speech: model.speech.$isActive, ambience: model.ambience))
         .onAppear { model.setReadingActive(scenePhase == .active) }
         .onChange(of: scenePhase) { _, phase in
             model.setReadingActive(phase == .active)
@@ -753,6 +790,9 @@ struct NovelReaderView: View {
             // Edited rules apply to the open chapter at the line being read.
             Task { await model.persist(); await model.load() }
         }
+        .onChange(of: "\(aiEnabled)|\(aiStyle)|\(aiCustomStyles.count)") { _, _ in
+            model.aiTranslationSettingsChanged()
+        }
         .onChange(of: "\(translationBilingual)|\(translationTarget)|\(translationSource)") { _, _ in
             model.updateTranslationSettings(bilingual: translationBilingual, target: translationTarget,
                                             source: translationSource)
@@ -762,8 +802,10 @@ struct NovelReaderView: View {
         ])
     }
 
+    private var chromeAnimation: Animation? { reduceMotion ? nil : .spring }
+
     private func toggleChrome() {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+        withAnimation(chromeAnimation) {
             chromeHidden.toggle()
             showingMore = false
             showingChapters = false
@@ -773,7 +815,7 @@ struct NovelReaderView: View {
     private var panelOpen: Bool { showingMore || showingChapters }
 
     private func closePanels() {
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { showingMore = false; showingChapters = false }
+        withAnimation(chromeAnimation) { showingMore = false; showingChapters = false }
     }
 
     private func perform(_ action: NovelReaderAction) {
@@ -781,11 +823,13 @@ struct NovelReaderView: View {
         case .bookmark: Task { await model.toggleBookmark() }
         case .translate: model.toggleTranslation()
         case .speak:
-            showingMore = false
-            if model.speech.isActive { model.speech.togglePause() } else { model.startSpeech(from: model.visibleIndex) }
+            withAnimation(chromeAnimation) {
+                showingMore = false
+                if model.speech.isActive { model.speech.togglePause() } else { model.startSpeech(from: model.visibleIndex) }
+            }
         case .chapters:
             chapterQuery = ""
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { showingMore = false; showingChapters = true }
+            withAnimation(chromeAnimation) { showingMore = false; showingChapters = true }
         case .typography: showingMore = false; activeSheet = .settings
         case .downloads: showingMore = false; activeSheet = .downloads
         }
@@ -796,10 +840,10 @@ struct NovelReaderView: View {
             VStack(spacing: 12) {
                 if showingMore {
                     morePanel.frame(maxHeight: min(460, max(100, height - 88)))
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
                 } else if showingChapters {
                     chapterPanel.frame(height: min(540, max(240, height - 170)))
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 }
                 Spacer(minLength: 0)
                 let actions = NovelReaderAction.selected(floatingActions)
@@ -808,6 +852,8 @@ struct NovelReaderView: View {
                         .font(.caption).lineLimit(2)
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .glassEffect(.regular, in: .capsule)
+                        .glassEffectID("translationStatus", in: chrome)
+                        .glassEffectTransition(.matchedGeometry)
                         .accessibilityIdentifier("novel.translationStatus")
                 }
                 if !panelOpen && !actions.isEmpty {
@@ -818,13 +864,16 @@ struct NovelReaderView: View {
                             let active = action == .bookmark && model.isBookmarked
                                 || action == .translate && model.translationEnabled
                                 || action == .speak && model.speech.isActive
+                            let glassID = action == .chapters ? "chapters" : "floating.\(action.rawValue)"
                             Button { perform(action) } label: {
                                 Image(systemName: action == .bookmark && model.isBookmarked ? "bookmark.fill" : action.symbol)
-                                    .frame(width: 44, height: 44)
+                                    .frame(width: controlDiameter, height: controlDiameter)
                                     .foregroundStyle(active ? Color.white : Color.primary)
                             }.buttonStyle(.plain)
                                 .glassEffect(active ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
                                              in: .circle)
+                                .glassEffectID(glassID, in: chrome)
+                                .glassEffectTransition(.matchedGeometry)
                                 .disabled(action == .bookmark && (model.blocks.isEmpty || model.isLoading))
                                 .accessibilityLabel(action.title)
                                 .accessibilityValue(action == .bookmark ? (model.isBookmarked ? "已添加" : "未添加")
@@ -834,7 +883,7 @@ struct NovelReaderView: View {
                     }
                 }
                 if !panelOpen {
-                    NovelSpeechBarIfActive(speech: model.speech) { model.skipSpeech($0) }
+                    NovelSpeechBarIfActive(speech: model.speech, glassNamespace: chrome) { model.skipSpeech($0) }
                 }
                 progressControl
             }.padding(12)
@@ -842,16 +891,16 @@ struct NovelReaderView: View {
     }
 
     private var progressControl: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 12) {
             Button("上一章", systemImage: "backward.end.fill") {
                 if let previous = model.previous { Task { await model.move(to: previous) } }
             }.labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
-                .frame(width: 44, height: 44).disabled(model.previous == nil || model.isLoading)
+                .frame(width: controlDiameter, height: controlDiameter).disabled(model.previous == nil || model.isLoading)
                 .accessibilityIdentifier("novel.previousChapter")
             HStack(spacing: 8) {
                 let position = scrubPosition ?? model.progress
                 Text("\(Int((position * 100).rounded()))%")
-                    .font(.caption.monospacedDigit()).fixedSize()
+                    .font(.subheadline.weight(.semibold).monospacedDigit()).fixedSize()
                 Slider(value: Binding(
                     get: { isScrubbing ? (scrubPosition ?? model.progress) : model.progress },
                     set: { value in
@@ -868,24 +917,56 @@ struct NovelReaderView: View {
                     .accessibilityLabel("章节进度")
                     .accessibilityValue("\(Int((position * 100).rounded()))%")
                     .accessibilityIdentifier("novel.progress")
-            }.padding(.horizontal, 14).frame(height: 44).glassEffect(.regular, in: .capsule)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: controlDiameter)
+            .glassEffect(.regular, in: .capsule)
+            .glassEffectID("progress", in: chrome)
+            .glassEffectTransition(.matchedGeometry)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("novel.progressControl")
             Button("下一章", systemImage: "forward.end.fill") {
                 if let next = model.next { Task { await model.move(to: next) } }
             }.labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
-                .frame(width: 44, height: 44).disabled(model.next == nil || model.isLoading)
+                .frame(width: controlDiameter, height: controlDiameter).disabled(model.next == nil || model.isLoading)
                 .accessibilityIdentifier("novel.nextChapter")
         }
+        .font(.subheadline)
     }
 
     private var morePanel: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("更多").font(.headline)
+                if showingAmbience {
+                    Button("返回", systemImage: "chevron.backward") {
+                        withAnimation(chromeAnimation) { showingAmbience = false }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("novel.ambience.back")
+                    Text("阅读氛围").font(.headline)
+                } else {
+                    Text("更多").font(.headline)
+                }
                 Spacer()
                 Button("收起", systemImage: "xmark") { closePanels() }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).accessibilityIdentifier("novel.panel.close")
             }.padding(16)
             Divider()
+            if showingAmbience {
+                ScrollView { NovelAmbienceControls(ambience: model.ambience) }
+            } else {
+                moreOptions
+            }
+        }.glassEffect(.regular, in: .rect(cornerRadius: 28))
+            .glassEffectID("more", in: chrome)
+            .glassEffectTransition(.matchedGeometry)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("novel.morePanel")
+    }
+
+    private var moreOptions: some View {
+        VStack(spacing: 0) {
             Picker("内容", selection: $moreTab) {
                 Text("快捷").tag(0); Text("控件").tag(1)
             }.pickerStyle(.segmented).padding(12)
@@ -916,6 +997,9 @@ struct NovelReaderView: View {
                             }
                             .disabled(unavailable)
                             .accessibilityIdentifier("novel.markParagraph")
+                        }
+                        NovelAmbienceEntry(ambience: model.ambience) {
+                            withAnimation(chromeAnimation) { showingAmbience = true }
                         }
                         if model.translationEnabled, let status = model.translationStatus.text {
                             Text(status).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
@@ -950,9 +1034,7 @@ struct NovelReaderView: View {
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 14).frame(maxWidth: .infinity, alignment: .leading)
             }
-        }.glassEffect(.regular, in: .rect(cornerRadius: 28))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("novel.morePanel")
+        }
     }
 
     /// One line of the scrolling reader, with the book's alignment, heading size, emphasis and readings when enabled.
@@ -1218,6 +1300,8 @@ struct NovelReaderView: View {
             }
         }
         .glassEffect(.regular, in: .rect(cornerRadius: 28))
+        .glassEffectID("chapters", in: chrome)
+        .glassEffectTransition(.matchedGeometry)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("novel.chapterPanel")
     }
@@ -2332,9 +2416,9 @@ struct NovelReaderSettingsSheet: View {
                 NovelTranslationSettingsSection()
                 Section("边距") {
                     Stepper("左右 \(marginHorizontal)", value: $marginHorizontal,
-                            in: Int(limits.minMargin)...Int(limits.maxMargin), step: Int(limits.marginStep))
+                            in: Int(limits.minHorizontalMargin)...Int(limits.maxMargin), step: Int(limits.marginStep))
                     Stepper("上下 \(marginVertical)", value: $marginVertical,
-                            in: Int(limits.minMargin)...Int(limits.maxMargin), step: Int(limits.marginStep))
+                            in: Int(limits.minVerticalMargin)...Int(limits.maxMargin), step: Int(limits.marginStep))
                 }
             }
             .navigationTitle("阅读设置")

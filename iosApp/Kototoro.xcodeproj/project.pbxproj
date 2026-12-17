@@ -64,10 +64,15 @@
 		B00000000000000000000001 /* Native/KototoroJVM.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000011 /* Native/KototoroJVM.cpp */; };
 		B00000000000000000000002 /* NativeSourceTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* NativeSourceTransport.swift */; };
 		B00000000000000000000003 /* SourcesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* SourcesView.swift */; };
+		B0E0B0E00000000000000001 /* BrowseHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E0B0E00000000000000002 /* BrowseHomeView.swift */; };
+		B0E0B0E00000000000000003 /* TrackingDiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E0B0E00000000000000004 /* TrackingDiscoveryView.swift */; };
+		B0E0B0E00000000000000005 /* SourceDetailsTracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E0B0E00000000000000006 /* SourceDetailsTracking.swift */; };
+		CF2300000000000000000001 /* TrackingEntityProfilePage.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF2300000000000000000002 /* TrackingEntityProfilePage.swift */; };
 		B00000000000000000000004 /* SourceRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000014 /* SourceRuntimeTests.swift */; };
 		C00000000000000000000001 /* SourceDetailsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000011 /* SourceDetailsView.swift */; };
 		CF0000000000000000000021 /* CommunityDetailsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF0000000000000000000022 /* CommunityDetailsSection.swift */; };
 		CF0000000000000000000023 /* CommunityHighlightsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF0000000000000000000024 /* CommunityHighlightsSection.swift */; };
+		CF0000000000000000000025 /* TrackingCommunityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF0000000000000000000026 /* TrackingCommunityView.swift */; };
 		C00000000000000000000002 /* SourceReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000012 /* SourceReaderView.swift */; };
 		C00000000000000000000003 /* SourceImageFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000013 /* SourceImageFile.swift */; };
 		C00000000000000000000004 /* SourceImageLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000014 /* SourceImageLoader.swift */; };
@@ -85,6 +90,8 @@
 		C0FFEE000000000000000003 /* TagFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE000000000000000004 /* TagFilter.swift */; };
 		C0FFEE000000000000000005 /* ReadingIncognito.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE000000000000000006 /* ReadingIncognito.swift */; };
 		C0FFEE000000000000000007 /* ReaderPageTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE000000000000000008 /* ReaderPageTranslation.swift */; };
+		C0FFEE0000000000000A1001 /* AITranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE0000000000000A1002 /* AITranslation.swift */; };
+		C0FFEE0000000000000A1003 /* AITranslationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE0000000000000A1004 /* AITranslationSettingsView.swift */; };
 		C0FFEE0000000000000000B1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE0000000000000000B2 /* SettingsView.swift */; };
 		AC3500000000000000000001 /* AppUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC3500000000000000000011 /* AppUpdates.swift */; };
 		AC3500000000000000000002 /* AppUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC3500000000000000000011 /* AppUpdates.swift */; };
@@ -128,6 +135,14 @@
 		F80000000000000000000005 /* SourceIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000006 /* SourceIcon.swift */; };
 		F80000000000000000000024 /* ExtensionArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000025 /* ExtensionArtwork.swift */; };
 		F80000000000000000000026 /* ContinuedWork.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000027 /* ContinuedWork.swift */; };
+		F8A100000000000000000003 /* IosLanPeerSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A100000000000000000004 /* IosLanPeerSync.swift */; };
+		F8A100000000000000000009 /* IosLanPeerTrust.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A10000000000000000000A /* IosLanPeerTrust.swift */; };
+		F8A10000000000000000000B /* IosLanDeviceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A10000000000000000000C /* IosLanDeviceIdentity.swift */; };
+		F8A10000000000000000000D /* IosLanPairingFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A10000000000000000000E /* IosLanPairingFlow.swift */; };
+		F8A10000000000000000000F /* IosLanPairingSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A100000000000000000010 /* IosLanPairingSettings.swift */; };
+		F8A100000000000000000007 /* IosLanBonjourDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A100000000000000000008 /* IosLanBonjourDiscovery.swift */; };
+		F8A100000000000000000005 /* IosNativeLanPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A100000000000000000006 /* IosNativeLanPairing.swift */; };
+		F8A100000000000000000001 /* LanPeerTls.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A100000000000000000002 /* LanPeerTls.swift */; };
 		F80000000000000000000028 /* BackgroundSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000029 /* BackgroundSync.swift */; };
 		F8000000000000000000002F /* AppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000031 /* AppGroup.swift */; };
 		F80000000000000000000030 /* AppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000031 /* AppGroup.swift */; };
@@ -149,12 +164,21 @@
 		FA0000000000000000000005 /* ReaderPageTurn.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000004 /* ReaderPageTurn.swift */; };
 		FA00000000000000000000F7 /* ReaderStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000F7 /* ReaderStrip.swift */; };
 		FA0000000000000000000006 /* ContinueReading.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000005 /* ContinueReading.swift */; };
+		FA00000000000000000000F8 /* HomeShelves.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000F8 /* HomeShelves.swift */; };
+		FA00000000000000000000F9 /* LocalHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB00000000000000000000F9 /* LocalHomeView.swift */; };
 		FA0000000000000000000007 /* SourceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000007 /* SourceSettingsView.swift */; };
 		FA0000000000000000000008 /* SourceWebBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000008 /* SourceWebBrowser.swift */; };
 		FA0000000000000000000099 /* UITestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000099 /* UITestSupport.swift */; };
 		AD0000000000000000000001 /* DetailsChapterPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000004 /* DetailsChapterPreview.swift */; };
 		AD0000000000000000000002 /* DetailsChapterPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000004 /* DetailsChapterPreview.swift */; };
 		AD0000000000000000000003 /* DetailsChapterPreviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000005 /* DetailsChapterPreviewTests.swift */; };
+		A1011A00000000000000000B /* ambience_rain.wav in Resources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000001 /* ambience_rain.wav */; };
+		A1011A00000000000000000C /* ambience_thunder.wav in Resources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000002 /* ambience_thunder.wav */; };
+		A1011A00000000000000000D /* ambience_fire.wav in Resources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000003 /* ambience_fire.wav */; };
+		A1011A00000000000000000E /* ambience_waves.wav in Resources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000004 /* ambience_waves.wav */; };
+		A1011A00000000000000000F /* NovelAmbience.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000005 /* NovelAmbience.swift */; };
+		A1011A000000000000000010 /* NovelAmbience.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000005 /* NovelAmbience.swift */; };
+		A1011A000000000000000011 /* NovelAmbienceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1011A000000000000000006 /* NovelAmbienceTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -240,10 +264,15 @@
 		B00000000000000000000011 /* Native/KototoroJVM.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Native/KototoroJVM.cpp; sourceTree = SOURCE_ROOT; };
 		B00000000000000000000012 /* NativeSourceTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSourceTransport.swift; sourceTree = "<group>"; };
 		B00000000000000000000013 /* SourcesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourcesView.swift; sourceTree = "<group>"; };
+		B0E0B0E00000000000000002 /* BrowseHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowseHomeView.swift; sourceTree = "<group>"; };
+		B0E0B0E00000000000000004 /* TrackingDiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackingDiscoveryView.swift; sourceTree = "<group>"; };
+		B0E0B0E00000000000000006 /* SourceDetailsTracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceDetailsTracking.swift; sourceTree = "<group>"; };
+		CF2300000000000000000002 /* TrackingEntityProfilePage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackingEntityProfilePage.swift; sourceTree = "<group>"; };
 		B00000000000000000000014 /* SourceRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceRuntimeTests.swift; sourceTree = "<group>"; };
 		C00000000000000000000011 /* SourceDetailsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceDetailsView.swift; sourceTree = "<group>"; };
 		CF0000000000000000000022 /* CommunityDetailsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunityDetailsSection.swift; sourceTree = "<group>"; };
 		CF0000000000000000000024 /* CommunityHighlightsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommunityHighlightsSection.swift; sourceTree = "<group>"; };
+		CF0000000000000000000026 /* TrackingCommunityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackingCommunityView.swift; sourceTree = "<group>"; };
 		C00000000000000000000012 /* SourceReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceReaderView.swift; sourceTree = "<group>"; };
 		C00000000000000000000013 /* SourceImageFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceImageFile.swift; sourceTree = "<group>"; };
 		C00000000000000000000014 /* SourceImageLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceImageLoader.swift; sourceTree = "<group>"; };
@@ -261,6 +290,8 @@
 		C0FFEE000000000000000004 /* TagFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TagFilter.swift; sourceTree = "<group>"; };
 		C0FFEE000000000000000006 /* ReadingIncognito.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingIncognito.swift; sourceTree = "<group>"; };
 		C0FFEE000000000000000008 /* ReaderPageTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPageTranslation.swift; sourceTree = "<group>"; };
+		C0FFEE0000000000000A1002 /* AITranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AITranslation.swift; sourceTree = "<group>"; };
+		C0FFEE0000000000000A1004 /* AITranslationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AITranslationSettingsView.swift; sourceTree = "<group>"; };
 		C0FFEE0000000000000000B2 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		AC3500000000000000000011 /* AppUpdates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdates.swift; sourceTree = "<group>"; };
 		AC3500000000000000000012 /* AppUpdateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateView.swift; sourceTree = "<group>"; };
@@ -300,6 +331,14 @@
 		F80000000000000000000006 /* SourceIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceIcon.swift; sourceTree = "<group>"; };
 		F80000000000000000000025 /* ExtensionArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionArtwork.swift; sourceTree = "<group>"; };
 		F80000000000000000000027 /* ContinuedWork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinuedWork.swift; sourceTree = "<group>"; };
+		F8A100000000000000000004 /* IosLanPeerSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosLanPeerSync.swift; sourceTree = "<group>"; };
+		F8A10000000000000000000A /* IosLanPeerTrust.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosLanPeerTrust.swift; sourceTree = "<group>"; };
+		F8A10000000000000000000C /* IosLanDeviceIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosLanDeviceIdentity.swift; sourceTree = "<group>"; };
+		F8A10000000000000000000E /* IosLanPairingFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosLanPairingFlow.swift; sourceTree = "<group>"; };
+		F8A100000000000000000010 /* IosLanPairingSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosLanPairingSettings.swift; sourceTree = "<group>"; };
+		F8A100000000000000000008 /* IosLanBonjourDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosLanBonjourDiscovery.swift; sourceTree = "<group>"; };
+		F8A100000000000000000006 /* IosNativeLanPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosNativeLanPairing.swift; sourceTree = "<group>"; };
+		F8A100000000000000000002 /* LanPeerTls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanPeerTls.swift; sourceTree = "<group>"; };
 		F80000000000000000000029 /* BackgroundSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundSync.swift; sourceTree = "<group>"; };
 		F80000000000000000000031 /* AppGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroup.swift; sourceTree = "<group>"; };
 		F8000000000000000000002C /* BackgroundSyncSchedule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundSyncSchedule.swift; sourceTree = "<group>"; };
@@ -318,11 +357,19 @@
 		FB0000000000000000000004 /* ReaderPageTurn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPageTurn.swift; sourceTree = "<group>"; };
 		FB00000000000000000000F7 /* ReaderStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderStrip.swift; sourceTree = "<group>"; };
 		FB0000000000000000000005 /* ContinueReading.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueReading.swift; sourceTree = "<group>"; };
+		FB00000000000000000000F8 /* HomeShelves.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeShelves.swift; sourceTree = "<group>"; };
+		FB00000000000000000000F9 /* LocalHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHomeView.swift; sourceTree = "<group>"; };
 		FB0000000000000000000007 /* SourceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceSettingsView.swift; sourceTree = "<group>"; };
 		FB0000000000000000000008 /* SourceWebBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceWebBrowser.swift; sourceTree = "<group>"; };
 		FB0000000000000000000099 /* UITestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITestSupport.swift; sourceTree = "<group>"; };
 		AD0000000000000000000004 /* DetailsChapterPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailsChapterPreview.swift; sourceTree = "<group>"; };
 		AD0000000000000000000005 /* DetailsChapterPreviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailsChapterPreviewTests.swift; sourceTree = "<group>"; };
+		A1011A000000000000000001 /* ambience_rain.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "../app/src/main/res/raw/ambience_rain.wav"; sourceTree = SOURCE_ROOT; };
+		A1011A000000000000000002 /* ambience_thunder.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "../app/src/main/res/raw/ambience_thunder.wav"; sourceTree = SOURCE_ROOT; };
+		A1011A000000000000000003 /* ambience_fire.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "../app/src/main/res/raw/ambience_fire.wav"; sourceTree = SOURCE_ROOT; };
+		A1011A000000000000000004 /* ambience_waves.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "../app/src/main/res/raw/ambience_waves.wav"; sourceTree = SOURCE_ROOT; };
+		A1011A000000000000000005 /* NovelAmbience.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NovelAmbience.swift"; sourceTree = "<group>"; };
+		A1011A000000000000000006 /* NovelAmbienceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NovelAmbienceTests.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -379,6 +426,14 @@
 				F80000000000000000000006 /* SourceIcon.swift */,
 				F80000000000000000000025 /* ExtensionArtwork.swift */,
 				F80000000000000000000027 /* ContinuedWork.swift */,
+				F8A100000000000000000004 /* IosLanPeerSync.swift */,
+				F8A10000000000000000000A /* IosLanPeerTrust.swift */,
+				F8A10000000000000000000C /* IosLanDeviceIdentity.swift */,
+				F8A10000000000000000000E /* IosLanPairingFlow.swift */,
+				F8A100000000000000000010 /* IosLanPairingSettings.swift */,
+				F8A100000000000000000008 /* IosLanBonjourDiscovery.swift */,
+				F8A100000000000000000006 /* IosNativeLanPairing.swift */,
+				F8A100000000000000000002 /* LanPeerTls.swift */,
 				F80000000000000000000029 /* BackgroundSync.swift */,
 				F8000000000000000000002C /* BackgroundSyncSchedule.swift */,
 				F80000000000000000000031 /* AppGroup.swift */,
@@ -394,6 +449,8 @@
 				FB0000000000000000000001 /* ImageLoadPolicy.swift */,
 				FD0000000000000000000001 /* ReaderDownloadStore.swift */,
 				FB0000000000000000000005 /* ContinueReading.swift */,
+				FB00000000000000000000F8 /* HomeShelves.swift */,
+				FB00000000000000000000F9 /* LocalHomeView.swift */,
 				FB0000000000000000000008 /* SourceWebBrowser.swift */,
                 CF2100000000000000000004 /* BrowserVerificationState.swift */,
                 CF2200000000000000000004 /* WebKitHttpRequest.swift */,
@@ -414,9 +471,16 @@
 				C0FFEE000000000000000004 /* TagFilter.swift */,
 				C0FFEE000000000000000006 /* ReadingIncognito.swift */,
 				C0FFEE000000000000000008 /* ReaderPageTranslation.swift */,
+				C0FFEE0000000000000A1002 /* AITranslation.swift */,
+				C0FFEE0000000000000A1004 /* AITranslationSettingsView.swift */,
 				C0FFEE0000000000000000B2 /* SettingsView.swift */,
 				AC3500000000000000000011 /* AppUpdates.swift */,
 				AC3500000000000000000012 /* AppUpdateView.swift */,
+				A1011A000000000000000001 /* ambience_rain.wav */,
+				A1011A000000000000000002 /* ambience_thunder.wav */,
+				A1011A000000000000000003 /* ambience_fire.wav */,
+				A1011A000000000000000004 /* ambience_waves.wav */,
+				A1011A000000000000000005 /* NovelAmbience.swift */,
 				C0FFEE00000000000000000A /* NovelSpeech.swift */,
 				C0FFEE00000000000000000C /* ReplaceRulesView.swift */,
 				C0FFEE00000000000000000E /* NotesView.swift */,
@@ -443,9 +507,14 @@
 				B00000000000000000000012 /* NativeSourceTransport.swift */,
 				F80000000000000000000023 /* ExtensionWebKit.swift */,
 				B00000000000000000000013 /* SourcesView.swift */,
+				B0E0B0E00000000000000002 /* BrowseHomeView.swift */,
+				B0E0B0E00000000000000004 /* TrackingDiscoveryView.swift */,
+				B0E0B0E00000000000000006 /* SourceDetailsTracking.swift */,
+				CF2300000000000000000002 /* TrackingEntityProfilePage.swift */,
 				C00000000000000000000011 /* SourceDetailsView.swift */,
 				CF0000000000000000000022 /* CommunityDetailsSection.swift */,
 				CF0000000000000000000024 /* CommunityHighlightsSection.swift */,
+				CF0000000000000000000026 /* TrackingCommunityView.swift */,
 				AD0000000000000000000004 /* DetailsChapterPreview.swift */,
 				AD0000000000000000000007 /* DetailsChaptersView.swift */,
 				AB0000000000000000000002 /* SourceChangeView.swift */,
@@ -493,6 +562,7 @@
 				B00000000000000000000014 /* SourceRuntimeTests.swift */,
 				C00000000000000000000015 /* SourceImageFileTests.swift */,
 				FD0000000000000000000002 /* ReaderDownloadStoreTests.swift */,
+				A1011A000000000000000006 /* NovelAmbienceTests.swift */,
 				FD0000000000000000000003 /* ReaderSettingsTests.swift */,
 				C7A000000000000000000005 /* ReaderStripZoomSessionTests.swift */,
 				C7B000000000000000000005 /* WidgetSnapshotStoreTests.swift */,
@@ -630,6 +700,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				F60000000000000000000001 /* Assets.xcassets in Resources */,
+				A1011A00000000000000000B /* ambience_rain.wav in Resources */,
+				A1011A00000000000000000C /* ambience_thunder.wav in Resources */,
+				A1011A00000000000000000D /* ambience_fire.wav in Resources */,
+				A1011A00000000000000000E /* ambience_waves.wav in Resources */,
 				F60000000000000000000002 /* Localizable.xcstrings in Resources */,
 				F60000000000000000000003 /* InfoPlist.xcstrings in Resources */,
 			);
@@ -702,6 +776,8 @@
 				FA0000000000000000000001 /* ImageLoadPolicy.swift in Sources */,
 				FC0000000000000000000001 /* ReaderDownloadStore.swift in Sources */,
 				FA0000000000000000000006 /* ContinueReading.swift in Sources */,
+				FA00000000000000000000F8 /* HomeShelves.swift in Sources */,
+				FA00000000000000000000F9 /* LocalHomeView.swift in Sources */,
 				FA0000000000000000000008 /* SourceWebBrowser.swift in Sources */,
                 CF2100000000000000000001 /* BrowserVerificationState.swift in Sources */,
                 CF2200000000000000000001 /* WebKitHttpRequest.swift in Sources */,
@@ -731,9 +807,12 @@
 				C0FFEE000000000000000003 /* TagFilter.swift in Sources */,
 				C0FFEE000000000000000005 /* ReadingIncognito.swift in Sources */,
 				C0FFEE000000000000000007 /* ReaderPageTranslation.swift in Sources */,
+				C0FFEE0000000000000A1001 /* AITranslation.swift in Sources */,
+				C0FFEE0000000000000A1003 /* AITranslationSettingsView.swift in Sources */,
 				C0FFEE0000000000000000B1 /* SettingsView.swift in Sources */,
 				AC3500000000000000000001 /* AppUpdates.swift in Sources */,
 				AC3500000000000000000003 /* AppUpdateView.swift in Sources */,
+				A1011A00000000000000000F /* NovelAmbience.swift in Sources */,
 				C0FFEE000000000000000009 /* NovelSpeech.swift in Sources */,
 				C0FFEE00000000000000000B /* ReplaceRulesView.swift in Sources */,
 				C0FFEE00000000000000000D /* NotesView.swift in Sources */,
@@ -745,6 +824,14 @@
 				C0FFEE000000000000000017 /* AppLock.swift in Sources */,
 				C0FFEE000000000000000019 /* BackgroundUpdates.swift in Sources */,
 				F80000000000000000000026 /* ContinuedWork.swift in Sources */,
+				F8A100000000000000000003 /* IosLanPeerSync.swift in Sources */,
+				F8A100000000000000000009 /* IosLanPeerTrust.swift in Sources */,
+				F8A10000000000000000000B /* IosLanDeviceIdentity.swift in Sources */,
+				F8A10000000000000000000D /* IosLanPairingFlow.swift in Sources */,
+				F8A10000000000000000000F /* IosLanPairingSettings.swift in Sources */,
+				F8A100000000000000000007 /* IosLanBonjourDiscovery.swift in Sources */,
+				F8A100000000000000000005 /* IosNativeLanPairing.swift in Sources */,
+				F8A100000000000000000001 /* LanPeerTls.swift in Sources */,
 				F80000000000000000000028 /* BackgroundSync.swift in Sources */,
 				F8000000000000000000002A /* BackgroundSyncSchedule.swift in Sources */,
 				F8000000000000000000002F /* AppGroup.swift in Sources */,
@@ -766,9 +853,14 @@
 				B00000000000000000000002 /* NativeSourceTransport.swift in Sources */,
 				F80000000000000000000022 /* ExtensionWebKit.swift in Sources */,
 				B00000000000000000000003 /* SourcesView.swift in Sources */,
+				B0E0B0E00000000000000001 /* BrowseHomeView.swift in Sources */,
+				B0E0B0E00000000000000003 /* TrackingDiscoveryView.swift in Sources */,
+				B0E0B0E00000000000000005 /* SourceDetailsTracking.swift in Sources */,
+				CF2300000000000000000001 /* TrackingEntityProfilePage.swift in Sources */,
 				C00000000000000000000001 /* SourceDetailsView.swift in Sources */,
 				CF0000000000000000000021 /* CommunityDetailsSection.swift in Sources */,
 				CF0000000000000000000023 /* CommunityHighlightsSection.swift in Sources */,
+				CF0000000000000000000025 /* TrackingCommunityView.swift in Sources */,
 				AD0000000000000000000001 /* DetailsChapterPreview.swift in Sources */,
 				AD0000000000000000000006 /* DetailsChaptersView.swift in Sources */,
 				AB0000000000000000000001 /* SourceChangeView.swift in Sources */,
@@ -831,6 +923,8 @@
 				FC0000000000000000000002 /* ReaderDownloadStore.swift in Sources */,
 				FC0000000000000000000003 /* ReaderDownloadStoreTests.swift in Sources */,
 				FC0000000000000000000004 /* ReaderSettings.swift in Sources */,
+				A1011A000000000000000010 /* NovelAmbience.swift in Sources */,
+				A1011A000000000000000011 /* NovelAmbienceTests.swift in Sources */,
 				FC0000000000000000000005 /* ReaderSettingsTests.swift in Sources */,
 				C7A000000000000000000002 /* ReaderStripZoomSession.swift in Sources */,
 				C7A000000000000000000003 /* ReaderStripZoomSessionTests.swift in Sources */,
@@ -919,7 +1013,7 @@
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Kototoro;
-				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = NO;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -945,10 +1039,13 @@
 					"-framework",
 					CoreText,
 					"$(KOTOTORO_JVM_LDFLAGS)",
+					"$(KOTOTORO_LAN_LDFLAGS)",
 				);
 				CODE_SIGN_ENTITLEMENTS = Kototoro/Kototoro.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = org.skepsun.kototoro.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KOTOTORO_LAN_SWIFT_CONDITION)";
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(KOTOTORO_LAN_HEADERS)";
 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/Kototoro/Kototoro-Bridging-Header.h";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -978,7 +1075,7 @@
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Kototoro;
-				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = NO;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -1004,10 +1101,13 @@
 					"-framework",
 					CoreText,
 					"$(KOTOTORO_JVM_LDFLAGS)",
+					"$(KOTOTORO_LAN_LDFLAGS)",
 				);
 				CODE_SIGN_ENTITLEMENTS = Kototoro/Kototoro.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = org.skepsun.kototoro.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KOTOTORO_LAN_SWIFT_CONDITION)";
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(KOTOTORO_LAN_HEADERS)";
 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/Kototoro/Kototoro-Bridging-Header.h";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

@@ -2,51 +2,47 @@ import KototoroShared
 import Security
 import SwiftUI
 
-/// The details page's one rating section, drawn without a panel: the community's score while the community is on, the
-/// source's own score, then the reader's single rating. That rating goes to the community and to every tracker the
-/// work is bound to unless the reader turns one off under 同步到; trackers take the same 0–10 scale as the stars.
-struct DetailsRatingSection: View {
+/// A bound tracking site's public score of the work, on a 0–10 scale.
+struct DetailsSiteScore: Identifiable {
+    let id: String
+    let title: String
+    let score: Double
+
+    init?(_ item: IosTrackingItem) {
+        guard let value = item.score, item.scoreMax > 0, value.floatValue > 0 else { return nil }
+        id = item.key
+        title = item.siteTitle
+        score = Double(value.floatValue / item.scoreMax * 10)
+    }
+}
+
+/// The details page gathers ratings and comments in one place. Posting is opt-in per destination.
+struct DetailsRatingSection<Comments: View>: View {
     /// Nil while the community is off or the work is adult; the section then rates on trackers only.
     let community: IosCommunityDetails?
     let content: IosSourceContent
     let sourceTitle: String?
     /// The source's score on a 0–10 scale.
     let sourceScore: Double?
+    var siteScores: [DetailsSiteScore] = []
     let tracking: IosTracking?
+    let bindings: [IosTrackingItem]
     @ObservedObject var trackingModel: TrackingAccountsModel
+    /// The community's mean (0–10) once read, nil while unread, without ratings or unavailable; the header shows it.
+    var onCommunityScore: (Double?) -> Void = { _ in }
+    var onPublished: () -> Void = {}
+    @ViewBuilder var comments: () -> Comments
     @State private var overview: IosCommunityOverview?
     @State private var unavailable = false
     @State private var loading = true
-    @State private var showingComments = false
-    @State private var sheet: RatingSheet?
+    @State private var showingComposer = false
     @State private var communityStars: Int32 = 0
     @State private var trackers: [IosTrackingRatingTarget] = []
-    @State private var deselected: Set<String> = []
-    @State private var failure: String?
 
-    private enum RatingSheet: Identifiable {
-        case community, trackers
-        var id: Self { self }
+    private var taskKey: String {
+        content.contentKey + "|" + (community == nil ? "off" : "on") + "|" + bindings.map(\.key).joined(separator: ",")
     }
 
-    private struct Target: Identifiable {
-        let id: String
-        let title: String
-    }
-
-    private static let communityKey = "community"
-
-    private var targets: [Target] {
-        (community != nil ? [Target(id: Self.communityKey, title: String(localized: "社区"))] : [])
-            + trackers.map { Target(id: String($0.service), title: $0.title) }
-    }
-    private var selectedTrackers: [IosTrackingRatingTarget] {
-        trackers.filter { !deselected.contains(String($0.service)) }
-    }
-    private var sendsToCommunity: Bool {
-        community != nil && overview != nil && !deselected.contains(Self.communityKey)
-    }
-    private var canRate: Bool { sendsToCommunity || !selectedTrackers.isEmpty }
     /// The community rating when there is one, else the first bound tracker's score.
     private var myRating: Int32 {
         communityStars > 0 ? communityStars : Int32((trackers.first { $0.score > 0 }?.score ?? 0).rounded())
@@ -55,10 +51,16 @@ struct DetailsRatingSection: View {
     var body: some View {
         Section {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Text("评分").font(.title3.weight(.bold))
-                    Spacer(minLength: 0)
-                    if let overview { commentsButton(count: Int(overview.commentCount)) }
+                HStack {
+                    Text("评分与评论").font(.title3.weight(.bold))
+                    Spacer()
+                    if community != nil || !bindings.isEmpty {
+                        Button("写评价") { showingComposer = true }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("details.community.rate")
+                    }
                 }
                 if community != nil {
                     if loading {
@@ -73,45 +75,43 @@ struct DetailsRatingSection: View {
                     }
                 }
                 if let sourceTitle, let sourceScore {
+                    scoreRow(sourceTitle, sourceScore).accessibilityIdentifier("details.rating.source")
+                }
+                ForEach(siteScores) { site in
+                    scoreRow(site.title, site.score).accessibilityIdentifier("details.rating.site.\(site.title)")
+                }
+                if myRating > 0 {
                     LabeledContent {
-                        Text(sourceScore.formatted(.number.precision(.fractionLength(1))))
-                            .font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(.primary)
-                    } label: {
-                        Text(verbatim: sourceTitle).font(.subheadline)
-                    }
-                    .accessibilityIdentifier("details.rating.source")
+                        CommunityStars(value: Double(myRating) / 2, size: 17)
+                        Text(verbatim: "\(myRating) / 10").monospacedDigit()
+                    } label: { Text("我的评分") }
+                    .font(.subheadline)
                 }
-                Divider()
-                myRatingRow
-                if targets.isEmpty {
-                    Text("开启社区或绑定追踪平台后即可评分").font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    syncRow
-                }
-                if let failure {
-                    Text(failure).font(.footnote).foregroundStyle(.red)
-                }
+                comments()
             }
             .padding(.vertical, 6)
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 10, trailing: 0))
         }
         .listRowSeparator(.hidden)
-        .task(id: content.contentKey + "|" + content.title) { await load() }
-        .sheet(isPresented: $showingComments) {
-            if let community { CommunityCommentsView(community: community, content: content) }
-        }
-        .sheet(item: $sheet, onDismiss: { Task { await reloadMine() } }) { sheet in
-            switch sheet {
-            case .community:
-                if let community {
-                    CommunityRatingView(community: community, content: content, stars: myRating) { stars in
-                        await sendToTrackers(stars)
-                    }
-                }
-            case .trackers:
-                TrackerRatingView(stars: myRating) { stars in await sendToTrackers(stars) }
+        .task(id: taskKey) { await load() }
+        .sheet(isPresented: $showingComposer) {
+            DetailsFeedbackComposer(
+                content: content, community: community, bindings: bindings, tracking: tracking,
+                accounts: trackingModel, initialStars: myRating
+            ) {
+                onPublished()
+                Task { await load() }
             }
+        }
+    }
+
+    private func scoreRow(_ title: String, _ score: Double) -> some View {
+        LabeledContent {
+            Text(score.formatted(.number.precision(.fractionLength(1))))
+                .font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(.primary)
+        } label: {
+            Text(verbatim: title).font(.subheadline)
         }
     }
 
@@ -119,13 +119,15 @@ struct DetailsRatingSection: View {
         loading = true
         unavailable = false
         overview = nil
-        failure = nil
+        onCommunityScore(nil)
+        communityStars = 0
         trackers = await trackingModel.ratingTargets(content: content, tracking: tracking)
         guard let community else { loading = false; return }
         do {
             let result = try await community.overview(content: content)
             guard !Task.isCancelled else { return }
             overview = result
+            onCommunityScore(result.flatMap { $0.ratingCount > 0 ? $0.score?.doubleValue : nil })
             communityStars = (try? await community.myRating(content: content))?.int32Value ?? 0
         } catch {
             guard !Task.isCancelled else { return }
@@ -134,143 +136,217 @@ struct DetailsRatingSection: View {
         loading = false
     }
 
-    private func reloadMine() async {
-        if let community { communityStars = (try? await community.myRating(content: content))?.int32Value ?? 0 }
-        trackers = await trackingModel.ratingTargets(content: content, tracking: tracking)
-    }
-
-    /// Sends the score to each selected tracker; a failure is reported under the section, the rest still go out.
-    private func sendToTrackers(_ stars: Int32) async {
-        var failed: [String] = []
-        for target in selectedTrackers {
-            do {
-                try await trackingModel.rate(content: content, service: target.service, score: Float(stars))
-            } catch {
-                failed.append("\(target.title)：\(error.localizedDescription)")
-            }
-        }
-        failure = failed.isEmpty ? nil : String(localized: "评分未同步。") + failed.joined(separator: "；")
-    }
-
-    /// The panel's trailing action, styled like the chapter section's “全部 N 集”.
-    private func commentsButton(count: Int) -> some View {
-        Button { showingComments = true } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.caption.weight(.semibold))
-                Text(count > 0 ? String(localized: "评论 \(count)") : String(localized: "评论"))
-                    .font(.subheadline.weight(.medium))
-                    .monospacedDigit()
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .buttonStyle(.borderless)
-        .tint(.primary)
-        .accessibilityLabel("社区评论")
-        .accessibilityValue(count > 0 ? String(localized: "\(count) 条评论") : "")
-        .accessibilityIdentifier("details.community.comments")
-    }
-
-    /// The reader's one rating, and the capsule that opens the picker.
-    private var myRatingRow: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("我的评分").font(.subheadline).foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    CommunityStars(value: Double(myRating) / 2, size: 17)
-                    if myRating > 0 {
-                        Text(verbatim: "\(myRating) / 10").font(.subheadline.weight(.semibold)).monospacedDigit()
-                        Text(communityRatingLevel(myRating)).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-            Button(myRating > 0 ? "修改" : "评分") { sheet = sendsToCommunity ? .community : .trackers }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-                .disabled(!canRate)
-                .accessibilityIdentifier("details.community.rate")
-        }
-    }
-
-    /// Where the rating goes: every target starts on; a menu of toggles turns one off for this visit.
-    private var syncRow: some View {
-        let chosen = targets.filter { !deselected.contains($0.id) }.map(\.title)
-        return Menu {
-            ForEach(targets) { target in
-                Toggle(target.title, isOn: Binding(
-                    get: { !deselected.contains(target.id) },
-                    set: { on in if on { deselected.remove(target.id) } else { deselected.insert(target.id) } }
-                ))
-            }
-        } label: {
-            LabeledContent {
-                HStack(spacing: 4) {
-                    Text(chosen.isEmpty ? String(localized: "不同步") : chosen.joined(separator: String(localized: "、")))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
-                }
-                .foregroundStyle(.secondary)
-            } label: {
-                Text("同步到").foregroundStyle(.primary)
-            }
-            .font(.subheadline)
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("details.rating.syncTargets")
-    }
 }
 
-/// The rating picker when the score goes to trackers only: no community identity is involved, so a plain sheet.
-private struct TrackerRatingView: View {
+/// Each destination is opt-in. Score and comment can go to different sites.
+/// Finished operations are removed from the retry set, including queued Nostr events.
+private struct DetailsFeedbackComposer: View {
     @Environment(\.dismiss) private var dismiss
-    @State var stars: Int32
-    let save: (Int32) async -> Void
-    @State private var saving = false
+    let content: IosSourceContent
+    let community: IosCommunityDetails?
+    let bindings: [IosTrackingItem]
+    let tracking: IosTracking?
+    @ObservedObject var accounts: TrackingAccountsModel
+    let initialStars: Int32
+    let onPublished: () -> Void
+
+    @State private var stars: Int32 = 0
+    @State private var comment = ""
+    @State private var includesComment = false
+    @State private var spoiler = false
+    @State private var ratingSites: Set<Int32> = []
+    @State private var commentSites: Set<Int32> = []
+    @State private var ratingTargets: [IosTrackingRatingTarget] = []
+    @State private var identity: IosCommunityIdentity?
+    @State private var identitySettings = false
+    @State private var sending = false
+    @State private var submitted = false
+    @State private var queued = false
+    @State private var failures: [String] = []
+    @State private var results: [String] = []
+    @AppStorage("community_share_sources") private var shareSources = true
+
+    private static let nostr: Int32 = -1
+    private var bodyText: String {
+        includesComment ? comment.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
+    private var commentBindings: [IosTrackingItem] {
+        var seen: Set<Int32> = []
+        return bindings.filter { item in
+            (Int64(item.remoteId) ?? 0) > 0 && accounts.accounts[item.service] != nil &&
+                accounts.supportsCommunityPosting(service: item.service) && seen.insert(item.service).inserted
+        }
+    }
+    private var tooLong: Bool {
+        (commentSites.contains(Self.nostr) && bodyText.utf16.count > Int(community?.maxCommentLength ?? 0)) ||
+            (commentSites.contains(4) && bodyText.count > 140)
+    }
+    private var canSend: Bool {
+        !sending && !tooLong && (!ratingSites.isEmpty || !commentSites.isEmpty) &&
+            (ratingSites.isEmpty || stars > 0) &&
+            (commentSites.isEmpty || !bodyText.isEmpty) &&
+            (submitted || !includesComment || (!bodyText.isEmpty && !commentSites.isEmpty))
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("评分") {
+                    CommunityStarPicker(stars: $stars)
+                    if stars > 0 {
+                        Text(verbatim: "\(stars) / 10").monospacedDigit()
+                    }
+                    if community != nil {
+                        Toggle("Nostr", isOn: selected(Self.nostr, in: $ratingSites)).disabled(identity == nil)
+                    }
+                    ForEach(ratingTargets, id: \.service) { target in
+                        Toggle(target.title, isOn: selected(target.service, in: $ratingSites))
+                    }
+                }
+                .disabled(submitted)
                 Section {
-                    VStack(spacing: 6) {
-                        CommunityStarPicker(stars: $stars)
-                        if stars > 0 {
-                            HStack(spacing: 0) {
-                                Text(verbatim: "\(stars) / 10 · ")
-                                Text(communityRatingLevel(stars))
+                    Toggle("写评论", isOn: $includesComment)
+                        .accessibilityIdentifier("details.feedback.includeComment")
+                        .onChange(of: includesComment) { _, included in
+                            if !included { commentSites.removeAll() }
+                        }
+                    if includesComment {
+                        TextEditor(text: $comment)
+                            .frame(minHeight: 100)
+                            .accessibilityIdentifier("tracking.community.editor")
+                        if community != nil {
+                            Toggle("Nostr", isOn: selected(Self.nostr, in: $commentSites)).disabled(identity == nil)
+                            if commentSites.contains(Self.nostr) {
+                                Toggle("包含剧透", isOn: $spoiler)
                             }
-                            .font(.headline)
-                        } else {
-                            Text("点按星星评分，点左半边为半星").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        ForEach(commentBindings, id: \.service) { item in
+                            Toggle(item.siteTitle, isOn: selected(item.service, in: $commentSites))
+                        }
+                        if tooLong { Text("评论超过所选平台的字数限制").foregroundStyle(.red) }
+                        if !submitted && !bodyText.isEmpty && commentSites.isEmpty {
+                            Text("请选择评论发布平台").foregroundStyle(.secondary)
                         }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    if commentSites.contains(Self.nostr) || ratingSites.contains(Self.nostr) {
+                        Toggle("发布时附带来源", isOn: $shareSources)
+                    }
+                } header: { Text("评论（可选）") } footer: {
+                    Text("AniList 和 Bangumi 会更新收藏短评，且可能添加作品到账号收藏。剧透标记仅发往 Nostr。")
+                    if commentSites.contains(Self.nostr) || ratingSites.contains(Self.nostr) {
+                        Text("发布内容和公钥将发送到公共中继，可能被复制或归档。")
+                    }
+                }
+                .disabled(submitted)
+                if let community, identity == nil, !submitted {
+                    Button("设置 Nostr 身份") { identitySettings = true }
+                        .sheet(isPresented: $identitySettings, onDismiss: readIdentity) {
+                            CommunityIdentitySettings(community: community)
+                        }
+                }
+                if ratingTargets.isEmpty && commentBindings.isEmpty && !bindings.isEmpty && !submitted {
+                    Text("登录已绑定的追踪平台后，可使用该平台支持的发布功能。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if !results.isEmpty || !failures.isEmpty {
+                    Section {
+                        ForEach(results, id: \.self) { Text(verbatim: $0).foregroundStyle(.secondary) }
+                        ForEach(failures, id: \.self) { Text(verbatim: $0).foregroundStyle(.red) }
+                    }
                 }
             }
-            .navigationTitle("作品评分").navigationBarTitleDisplayMode(.inline)
+            .disabled(sending)
+            .navigationTitle("评分与评论")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(submitted ? "完成" : "取消") { dismiss() }.disabled(sending)
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        Task {
-                            saving = true
-                            await save(stars)
-                            saving = false
-                            dismiss()
-                        }
-                    }
-                    .disabled(stars == 0 || saving)
-                    .accessibilityIdentifier("details.rating.save")
+                    Button(submitted ? "重试失败项" : "发布") { Task { await publish() } }
+                        .disabled(!canSend)
+                        .accessibilityIdentifier("details.feedback.publish")
                 }
             }
-            .interactiveDismissDisabled(saving)
+            .interactiveDismissDisabled(sending)
+            .task {
+                stars = initialStars
+                readIdentity()
+                ratingTargets = await accounts.ratingTargets(content: content, tracking: tracking)
+            }
         }
-        .presentationDetents([.medium])
+    }
+
+    private func readIdentity() {
+        guard let key = try? CommunityKeychain.read() else { identity = nil; return }
+        identity = IosCommunityIdentity.companion.restore(recoveryKey: key)
+    }
+
+    private func selected(_ service: Int32, in selection: Binding<Set<Int32>>) -> Binding<Bool> {
+        Binding(get: { selection.wrappedValue.contains(service) }, set: { include in
+            if include { selection.wrappedValue.insert(service) }
+            else { selection.wrappedValue.remove(service) }
+        })
+    }
+
+    private func deliver(_ label: String, onSuccess: () -> Void, action: () async throws -> Bool) async {
+        do {
+            let published = try await action()
+            if !published { queued = true }
+            let status = published ? String(localized: "已发布") : String(localized: "已保存到待发送队列")
+            results.append(label + " · " + status)
+            onSuccess()
+        } catch {
+            failures.append(label + " · " + error.localizedDescription)
+        }
+    }
+
+    private func publish() async {
+        guard canSend else { return }
+        sending = true
+        submitted = true
+        failures = []
+        let comments = bindings.reduce(into: [Int32: IosTrackingItem]()) { result, item in
+            if result[item.service] == nil && (Int64(item.remoteId) ?? 0) > 0 { result[item.service] = item }
+        }
+        let text = bodyText
+        defer { sending = false }
+        if let community, let identity {
+            if ratingSites.contains(Self.nostr) {
+                await deliver("Nostr · " + String(localized: "评分"), onSuccess: { ratingSites.remove(Self.nostr) }) {
+                    try await community.rate(content: content, stars: stars, identity: identity).published
+                }
+            }
+            if commentSites.contains(Self.nostr) {
+                await deliver("Nostr · " + String(localized: "评论"), onSuccess: { commentSites.remove(Self.nostr) }) {
+                    try await community.replyComment(content: content, text: text, parentId: nil,
+                                                     spoiler: spoiler, identity: identity).published
+                }
+            }
+        }
+        for service in commentSites.sorted() where service != Self.nostr {
+            guard let item = comments[service], let remoteId = Int64(item.remoteId) else {
+                failures.append(String(localized: "缺少关联作品"))
+                continue
+            }
+            // Send comments before the score: a collection comment can create a remote entry.
+            // Keep score on the dedicated API, which normalizes the site's scale and persists locally.
+            await deliver(item.siteTitle + " · " + String(localized: "评论"), onSuccess: {
+                commentSites.remove(service)
+            }) {
+                try await accounts.postCommunityComment(service: service, kind: item.mediaKind,
+                    remoteId: remoteId, text: text)
+                return true
+            }
+        }
+        for target in ratingTargets where ratingSites.contains(target.service) {
+            await deliver(target.title + " · " + String(localized: "评分"), onSuccess: { ratingSites.remove(target.service) }) {
+                try await accounts.rate(content: content, service: target.service, score: Float(stars))
+                return true
+            }
+        }
+        if !results.isEmpty { onPublished() }
+        if failures.isEmpty && ratingSites.isEmpty && commentSites.isEmpty && !queued { dismiss() }
     }
 }
 
@@ -385,92 +461,8 @@ private func communityRatingLevel(_ stars: Int32) -> LocalizedStringKey {
     }
 }
 
-private struct CommunityCommentsView: View {
-    @Environment(\.dismiss) private var dismiss
-    let community: IosCommunityDetails
-    let content: IosSourceContent
-    @State private var comments: [IosCommunityComment] = []
-    @State private var loading = true
-    @State private var failed = false
-    @State private var request = 0
-    @State private var revealed: Set<String> = []
-    @State private var composing = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if loading && comments.isEmpty {
-                    ProgressView("正在读取社区评论…")
-                } else if failed && comments.isEmpty {
-                    ContentUnavailableView {
-                        Label("暂时无法读取评论", systemImage: "exclamationmark.bubble")
-                    } actions: {
-                        Button("重试") { request += 1 }
-                    }
-                } else if comments.isEmpty {
-                    ContentUnavailableView("暂无社区评论", systemImage: "bubble.left")
-                } else {
-                    ForEach(comments, id: \.id) { comment in
-                        HStack(alignment: .top, spacing: 10) {
-                            CommunityAvatar(name: comment.author, size: comment.isReply ? 26 : 34)
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(verbatim: comment.author).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    if comment.isPending {
-                                        Text("待发送").font(.caption).foregroundStyle(.tint)
-                                    } else {
-                                        Text(Date(timeIntervalSince1970: TimeInterval(comment.createdAt)), style: .relative)
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                if comment.spoiler && !revealed.contains(comment.id) {
-                                    Button { revealed.insert(comment.id) } label: {
-                                        Label("显示剧透内容", systemImage: "eye.slash").font(.subheadline)
-                                    }
-                                    .buttonStyle(.bordered).controlSize(.small)
-                                } else {
-                                    Text(verbatim: comment.content)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                        }
-                        .padding(.leading, comment.isReply ? 44 : 0)
-                        .padding(.vertical, 2)
-                        .accessibilityIdentifier("details.community.comment.\(comment.id)")
-                    }
-                }
-            }
-            .navigationTitle("社区评论")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("写评论", systemImage: "square.and.pencil") { composing = true }
-                        .accessibilityIdentifier("details.community.compose")
-                }
-            }
-            .sheet(isPresented: $composing, onDismiss: { request += 1 }) {
-                CommunityCommentComposer(community: community, content: content)
-            }
-            .task(id: request) {
-                loading = true
-                failed = false
-                do {
-                    let result = try await community.comments(content: content)
-                    guard !Task.isCancelled else { return }
-                    comments = result
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    failed = true
-                }
-                loading = false
-            }
-        }
-    }
-}
-
 /// A round initial in a colour picked from the author's name, so one author looks the same in every thread.
-private struct CommunityAvatar: View {
+struct CommunityAvatar: View {
     let name: String
     let size: CGFloat
     private static let palette: [Color] = [.blue, .teal, .indigo, .orange, .pink, .green, .purple, .brown]
@@ -489,56 +481,46 @@ private struct CommunityAvatar: View {
     }
 }
 
-private struct CommunityRatingView: View {
+struct CommunityCommentComposer: View {
     let community: IosCommunityDetails
-    let content: IosSourceContent
-    @State var stars: Int32
-    /// After the community took the rating: the same score goes to the selected trackers.
-    var onPublished: (Int32) async -> Void = { _ in }
-
-    var body: some View {
-        CommunityPublishingForm(
-            title: "作品评分", community: community, publishTitle: "公开发布评分",
-            publishIdentifier: "details.community.publishRating", canPublish: stars > 0,
-            operation: { identity in
-                let result = try await community.rate(content: content, stars: stars, identity: identity)
-                await onPublished(stars)
-                return result
-            }
-        ) {
-            VStack(spacing: 6) {
-                CommunityStarPicker(stars: $stars)
-                if stars > 0 {
-                    (Text(verbatim: "\(stars) / 10 · ") + Text(communityRatingLevel(stars)))
-                        .font(.headline)
-                } else {
-                    Text("点按星星评分，点左半边为半星").font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-        }
-    }
-}
-
-private struct CommunityCommentComposer: View {
-    let community: IosCommunityDetails
-    let content: IosSourceContent
+    let content: IosSourceContent?
+    let trackingItem: IosTrackingItem?
+    let replyTo: IosCommunityComment?
     @State private var text = ""
     @State private var spoiler = false
 
     var body: some View {
         CommunityPublishingForm(
-            title: "写社区评论", community: community, publishTitle: "公开发布评论",
+            title: replyTo == nil ? "写社区评论 / 读后感" : "回复评论",
+            community: community,
+            publishTitle: replyTo == nil ? "公开发布" : "发送回复",
             publishIdentifier: "details.community.publishComment",
             canPublish: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                 text.utf16.count <= Int(community.maxCommentLength),
             operation: { identity in
-                let result = try await community.postComment(content: content, text: text, spoiler: spoiler, identity: identity)
+                let result: IosCommunityPublication
+                if let content {
+                    result = try await community.replyComment(content: content, text: text, parentId: replyTo?.id,
+                                                          spoiler: spoiler, identity: identity)
+                } else if let trackingItem {
+                    result = try await community.postCommentForTracking(item: trackingItem, text: text,
+                                                                    parentId: replyTo?.id, spoiler: spoiler,
+                                                                    identity: identity)
+                } else {
+                    throw NSError(domain: "Community", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: String(localized: "缺少关联作品")])
+                }
                 text = ""
                 return result
             }
         ) {
+            if let replyTo {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("回复 @\(replyTo.author)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(verbatim: replyTo.content).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                .padding(.vertical, 4)
+            }
             TextEditor(text: $text).frame(minHeight: 100)
                 .accessibilityLabel("评论内容")
             Toggle("包含剧透", isOn: $spoiler)

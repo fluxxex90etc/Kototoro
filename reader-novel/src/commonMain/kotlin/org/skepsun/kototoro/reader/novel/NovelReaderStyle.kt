@@ -9,14 +9,15 @@ object NovelReaderLimits {
     const val LINE_SPACING_STEP = 0.1f
     const val PARAGRAPH_SPACING_STEP = 1f
     const val MARGIN_STEP = 4
-    val FONT_SIZE_RANGE = 14f..24f
+    val FONT_SIZE_RANGE = 12f..24f
 
     /** Line height as a multiple of the font size. */
     val LINE_SPACING_RANGE = 1.2f..2.0f
 
     /** Blank lines between paragraphs. */
     val PARAGRAPH_SPACING_RANGE = 0f..3f
-    val MARGIN_RANGE = 12..120
+    val VERTICAL_MARGIN_RANGE = 12..120
+    val HORIZONTAL_MARGIN_RANGE = 4..VERTICAL_MARGIN_RANGE.last
 }
 
 /** Colors of a reader theme as ARGB values. */
@@ -69,4 +70,11 @@ fun novelReaderColors(preset: NovelReaderThemePreset, isDarkTheme: Boolean): Nov
             0xFFE8EDF1, 0xFF3A4650, 0xFF66737D, 0xFFDCE4EA, 0xFF404B54, 0x4D6D93B0, 0xFFCED8DF, 0xFF66737D, false,
         )
     }
+    // Pure black on pure white and the reverse do not follow the system theme: the point is the exact contrast.
+    NovelReaderThemePreset.OLED -> NovelReaderColors(
+        0xFF000000, 0xFFFFFFFF, 0xFFB3B3B3, 0xFF000000, 0xFFFFFFFF, 0x4D8AB4F8, 0xFF1A1A1A, 0xFFB3B3B3, true,
+    )
+    NovelReaderThemePreset.EINK -> NovelReaderColors(
+        0xFFFFFFFF, 0xFF000000, 0xFF4D4D4D, 0xFFFFFFFF, 0xFF000000, 0x4D3F6FD0, 0xFFE6E6E6, 0xFF4D4D4D, false,
+    )
 }

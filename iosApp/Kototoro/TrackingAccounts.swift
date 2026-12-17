@@ -8,9 +8,11 @@ import SwiftUI
 @MainActor
 final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     static func isAuthorizationCallback(_ url: URL) -> Bool {
-        url.scheme == "kototoro" && ["shikimori-auth", "anilist-auth", "mal-auth", "bangumi-auth", "simkl-auth"].contains(url.host ?? "")
+        if url.absoluteString.components(separatedBy: "?").first == "kototoro://mangabaka-auth" { return true }
+        return url.scheme == "kototoro" && ["shikimori-auth", "anilist-auth", "mal-auth", "bangumi-auth", "simkl-auth", "tmdb-auth"].contains(url.host ?? "")
     }
     @Published private(set) var accounts: [Int32: String] = [:]
+    @Published private(set) var avatars: [Int32: String] = [:]
     @Published private(set) var syncMessages: [String: String] = UserDefaults.standard.dictionary(forKey: "tracking.syncMessages") as? [String: String] ?? [:]
     @Published private(set) var syncFailures: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "tracking.syncFailures") ?? [])
     @Published private(set) var revision = 0
@@ -26,8 +28,19 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
         guard api == nil, let tracking else { return }
         self.tracking = tracking
         api = tracking.accounts
+        tracking.accounts.setMangaBakaKeychain(read: {
+            do {
+                guard let value = try TrackingKeychain.read(8) else { return nil }
+                return String(data: value, encoding: .utf8) ?? ""
+            } catch { return "" }
+        }, write: { value in
+            do {
+                try TrackingKeychain.write(value?.data(using: .utf8), 8)
+                return nil
+            } catch { return error.localizedDescription }
+        })
         let task = Task {
-            for site in tracking.sites {
+            for site in tracking.sites where site.supportsAccount && site.id != 8 {
                 do {
                     if let data = try TrackingKeychain.read(site.id), let value = String(data: data, encoding: .utf8) {
                         try await tracking.accounts.restore(serialized: value)
@@ -39,12 +52,23 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
         preparing = task
         await task.value
         preparing = nil
+        Task { await backfillProfiles() }
+    }
+
+    /// Accounts connected before avatars were stored have none; read their profiles once and keep the result.
+    private func backfillProfiles() async {
+        guard let api, let changed = try? await api.backfillProfiles(), !changed.isEmpty else { return }
+        for service in changed { try? await persist(service.int32Value) }
+        await refresh()
     }
 
     private func refresh() async {
         guard let api else { return }
         if let values = try? await api.accounts() {
             accounts = Dictionary(uniqueKeysWithValues: values.map { ($0.service, $0.username) })
+            avatars = Dictionary(uniqueKeysWithValues: values.compactMap { account in
+                account.avatarUrl.flatMap { url in url.isEmpty ? nil : (account.service, url) }
+            })
             accountIdentities = Dictionary(uniqueKeysWithValues: values.map { ($0.service, $0.userId) })
             revision += 1
         }
@@ -52,27 +76,54 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
 
     func connect(_ site: IosTrackingSite, username: String, password: String, token: String) async throws {
         guard let api else { throw TrackingError.message(String(localized: "正在准备账号，请稍后重试")) }
-        if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if site.id == 8 {
+            let state = try Self.mangaBakaRandom()
+            let verifier = try Self.mangaBakaRandom()
+            let deadline = ContinuousClock().now.advanced(by: .seconds(600))
+            let address = try await api.authorizationUrl(service: site.id, state: state, verifier: verifier)
+            guard let url = URL(string: address) else { throw TrackingError.message(String(localized: "授权地址无效")) }
+            let callback = try await authenticate(url)
+            guard ContinuousClock().now < deadline else {
+                throw TrackingError.message(String(localized: "授权回调无法验证，请重新连接"))
+            }
+            try await api.authorizeMangaBaka(callback: callback.absoluteString, state: state, verifier: verifier)
+        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try await api.connectToken(service: site.id, token: token)
         } else if site.id == 4 || site.id == 6 {
             try await api.login(service: site.id, username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
         } else {
             let state = UUID().uuidString
             let verifier = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            let address = try api.authorizationUrl(service: site.id, state: state, verifier: verifier)
+            let address = try await api.authorizationUrl(service: site.id, state: state, verifier: verifier)
             guard let url = URL(string: address) else { throw TrackingError.message(String(localized: "授权地址无效")) }
             let callback = try await authenticate(url)
             let components = URLComponents(url: callback, resolvingAgainstBaseURL: false)
             let fields = components?.queryItems ?? []
-            guard callback.scheme == "kototoro", callback.host == URLComponents(string: address)?.queryItems?
-                .first(where: { $0.name == "redirect_uri" }).flatMap({ $0.value }).flatMap(URL.init(string:))?.host,
-                  fields.first(where: { $0.name == "state" })?.value == state else {
-                throw TrackingError.message(String(localized: "授权回调无法验证，请重新连接"))
+            if site.id == 9 {
+                let expectedToken = url.lastPathComponent
+                guard callback.scheme == "kototoro", callback.host == "tmdb-auth",
+                      !expectedToken.isEmpty, expectedToken != "authenticate" else {
+                    throw TrackingError.message(String(localized: "授权回调无法验证，请重新连接"))
+                }
+                guard fields.first(where: { $0.name == "approved" })?.value == "true" else {
+                    throw TrackingError.message(String(localized: "网站未完成授权，请重试"))
+                }
+                guard let requestToken = fields.first(where: { $0.name == "request_token" })?.value,
+                      !requestToken.isEmpty, requestToken == expectedToken else {
+                    throw TrackingError.message(String(localized: "授权回调无法验证，请重新连接"))
+                }
+                try await api.authorize(service: site.id, code: requestToken, verifier: verifier)
+            } else {
+                guard callback.scheme == "kototoro", callback.host == URLComponents(string: address)?.queryItems?
+                    .first(where: { $0.name == "redirect_uri" }).flatMap({ $0.value }).flatMap(URL.init(string:))?.host,
+                      fields.first(where: { $0.name == "state" })?.value == state else {
+                    throw TrackingError.message(String(localized: "授权回调无法验证，请重新连接"))
+                }
+                guard let code = fields.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
+                    throw TrackingError.message(String(localized: "网站未完成授权，请重试"))
+                }
+                try await api.authorize(service: site.id, code: code, verifier: verifier)
             }
-            guard let code = fields.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
-                throw TrackingError.message(String(localized: "网站未完成授权，请重试"))
-            }
-            try await api.authorize(service: site.id, code: code, verifier: verifier)
         }
         do { try await persist(site.id) }
         catch { try? await api.disconnect(service: site.id); await refresh(); throw error }
@@ -80,20 +131,49 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
     }
 
     func disconnect(_ service: Int32) async throws {
-        try TrackingKeychain.write(nil, service)
+        if service != 8 { try TrackingKeychain.write(nil, service) }
         try await api?.disconnect(service: service)
         await refresh()
     }
 
     func automatic(_ service: Int32) -> Bool {
         guard let userID = accountIdentities[service] else { return false }
-        return UserDefaults.standard.bool(forKey: "tracking.auto.\(service).\(userID)")
+        // Connected accounts sync by default; the switch only exists to opt a site out.
+        let key = "tracking.auto.\(service).\(userID)"
+        return UserDefaults.standard.object(forKey: key) == nil ? true : UserDefaults.standard.bool(forKey: key)
     }
 
     func setAutomatic(_ value: Bool, service: Int32) {
         guard let userID = accountIdentities[service] else { return }
         UserDefaults.standard.set(value, forKey: "tracking.auto.\(service).\(userID)")
         revision += 1
+    }
+
+    /// What one binding action achieved, so the UI can say it plainly.
+    enum BindOutcome { case linkedAccount, noAccount, discoveryOnly, accountFailed(String) }
+
+    /// One step: bind the work, optionally show the site's data, and, when that site's account is connected,
+    /// attach the account's list entry so reading keeps it in sync. A site failure never undoes the binding.
+    func bind(content: IosSourceContent, item: IosTrackingItem, useMetadata: Bool, tracking: IosTracking) async throws -> BindOutcome {
+        try await tracking.bind(content: content, item: item, useMetadata: useMetadata)
+        guard tracking.sites.first(where: { $0.id == item.service })?.supportsAccount == true else { return .discoveryOnly }
+        await prepare(tracking)
+        guard let api, accounts[item.service] != nil else { return .noAccount }
+        do {
+            let linked = try await api.link(content: content, item: item).boolValue
+            try await persist(item.service)
+            revision += 1
+            if linked {
+                syncMessages[content.id] = String(localized: "已关联并同步到 \(item.siteTitle)")
+                syncFailures.remove(content.id); saveSyncState()
+            }
+            return linked ? .linkedAccount : .noAccount
+        } catch {
+            try? await persist(item.service)
+            syncMessages[content.id] = String(localized: "已关联，但未能同步到 \(item.siteTitle)：\(error.localizedDescription)")
+            syncFailures.insert(content.id); saveSyncState()
+            return .accountFailed(error.localizedDescription)
+        }
     }
 
     func progress(content: IosSourceContent, item: IosTrackingItem) async throws -> IosTrackingProgress {
@@ -128,7 +208,9 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
     func rate(content: IosSourceContent, service: Int32, score: Float) async throws {
         guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
         do {
-            _ = try await api.rate(content: content, service: service, score: score)
+            guard try await api.rate(content: content, service: service, score: score).boolValue else {
+                throw TrackingError.message(String(localized: "请先在追踪平台收藏该作品"))
+            }
             try await persist(service)
             revision += 1
         } catch { try? await persist(service); throw error }
@@ -140,6 +222,65 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
             let result = try await api.collection(service: service, mediaKind: kind, status: status, page: page)
             try await persist(service)
             return result
+        } catch { try? await persist(service); throw error }
+    }
+
+    func collectionPage(service: Int32, kind: String, status: String, page: Int32) async throws -> IosTrackingCollectionPage {
+        guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
+        do {
+            let result = try await api.collectionPage(service: service, mediaKind: kind, status: status, page: page)
+            try await persist(service)
+            return result
+        } catch { try? await persist(service); throw error }
+    }
+
+    func previewPersonalFavourites(service: Int32, works: [IosSourceContent]) async throws -> IosPersonalFavouritePreview {
+        guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
+        do {
+            let preview = try await api.previewPersonalFavourites(service: service, contents: works)
+            try await persist(service)
+            return preview
+        } catch { try? await persist(service); throw error }
+    }
+
+    func applyPersonalFavourites(preview: IosPersonalFavouritePreview, keys: [String]) async throws -> Int {
+        guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
+        return try await api.applyPersonalFavouriteLinks(preview: preview, keys: keys).intValue
+    }
+
+    func supportsRecommendations(service: Int32, kind: String) -> Bool {
+        api?.supportsRecommendations(service: service, mediaKind: kind) == true
+    }
+
+    func recommendations(service: Int32, kind: String, page: Int32) async throws -> IosTrackingPage {
+        guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
+        do {
+            let result = try await api.recommendations(service: service, mediaKind: kind, page: page)
+            try await persist(service)
+            return result
+        } catch { try? await persist(service); throw error }
+    }
+
+    func supportsCommunityPosting(service: Int32) -> Bool {
+        api?.supportsCommunityPosting(service: service) == true
+    }
+
+    func postCommunityComment(service: Int32, kind: String, remoteId: Int64?, text: String, score: Float? = nil) async throws {
+        guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
+        do {
+            _ = try await api.postCommunityComment(service: service, mediaKind: kind,
+                                                   remoteId: remoteId.map { KotlinLong(value: $0) },
+                                                   text: text, score: score.map { KotlinFloat(value: $0) })
+            try await persist(service)
+        } catch { try? await persist(service); throw error }
+    }
+
+    func replyToCommunityThread(service: Int32, targetId: String, isForumThread: Bool, text: String) async throws {
+        guard let api else { throw TrackingError.message(String(localized: "请先连接账号")) }
+        do {
+            _ = try await api.replyToCommunityThread(service: service, targetId: targetId,
+                                                     isForumThread: isForumThread, text: text)
+            try await persist(service)
         } catch { try? await persist(service); throw error }
     }
 
@@ -179,13 +320,27 @@ final class TrackingAccountsModel: NSObject, ObservableObject, ASWebAuthenticati
     }
 
     private func persist(_ service: Int32) async throws {
+        if service == 8 { await refresh(); return }
         guard let api else { return }
         let value = try await api.serialized(service: service)
         try TrackingKeychain.write(value?.data(using: .utf8), service)
     }
 
+    private static func mangaBakaRandom() throws -> String {
+        var bytes = Data(count: 32)
+        let result = bytes.withUnsafeMutableBytes { buffer in
+            SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
+        }
+        guard result == errSecSuccess else {
+            throw TrackingError.message(String(localized: "授权回调无法验证，请重新连接"))
+        }
+        return bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
     private func authenticate(_ url: URL) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+        guard authentication == nil else { throw TrackingError.message(String(localized: "正在连接…")) }
+        return try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "kototoro") { [weak self] callback, error in
                 Task { @MainActor in self?.authentication = nil }
                 if let callback { continuation.resume(returning: callback) }
@@ -258,7 +413,9 @@ struct TrackingAccountView: View {
         Form {
             Section {
                 Label(site.title, systemImage: "person.crop.circle.badge.checkmark").font(.title2.weight(.semibold))
-                Text("连接后，可在作品详情关联条目、同步阅读或观看进度，并管理状态和评分。")
+                Text(site.supportsProgress
+                     ? "连接后，可在作品详情关联条目、同步阅读或观看进度，并管理状态和评分。"
+                     : "连接后，可在作品详情关联条目，并同步想看列表与个人评分。")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             if let name = model.accounts[site.id] {
@@ -268,11 +425,15 @@ struct TrackingAccountView: View {
                         TrackingCollectionView(site: site, model: model)
                     } label: { Label("我的网站列表", systemImage: "list.bullet.rectangle") }
                         .accessibilityIdentifier("tracking.collection")
-                    Toggle("阅读后自动同步进度", isOn: Binding(get: { model.automatic(site.id) },
-                                                          set: { model.setAutomatic($0, service: site.id) }))
-                        .accessibilityIdentifier("tracking.automatic")
+                    if site.supportsProgress {
+                        Toggle("阅读后自动同步进度", isOn: Binding(get: { model.automatic(site.id) },
+                                                              set: { model.setAutomatic($0, service: site.id) }))
+                            .accessibilityIdentifier("tracking.automatic")
+                    }
                 } header: { Text("已连接") }
-                footer: { Text("仅同步已明确开启追踪的作品。网站状态、评分与短评保持原有设置；失败时在作品详情显示重试入口。") }
+                footer: { Text(site.supportsProgress
+                               ? "仅同步已明确开启追踪的作品。网站状态、评分与短评保持原有设置；失败时在作品详情显示重试入口。"
+                               : "TMDB 账号仅同步想看列表与个人评分，不记录播放进度。") }
                 Section {
                     Button("断开账号连接", role: .destructive) { disconnecting = true }.disabled(busy)
                 }
@@ -294,7 +455,7 @@ struct TrackingAccountView: View {
                     .disabled(busy || ((site.id == 4 || site.id == 6) && (username.isEmpty || password.isEmpty) && token.isEmpty))
                     .accessibilityIdentifier("tracking.connect")
                 }
-                Section {
+                if site.id != 8 { Section {
                     DisclosureGroup("使用访问令牌连接", isExpanded: $advanced) {
                         SecureField("访问令牌", text: $token).textInputAutocapitalization(.never).autocorrectionDisabled()
                             .accessibilityIdentifier("tracking.token")
@@ -305,7 +466,7 @@ struct TrackingAccountView: View {
                         }
                         Button("验证并连接") { Task { await connect() } }.disabled(token.isEmpty || busy)
                     }
-                }
+                } }
             }
             if let error { Section { Text(error).foregroundStyle(.red).textSelection(.enabled) } }
         }
@@ -334,8 +495,8 @@ struct TrackingAccountView: View {
 private struct TrackingCollectionView: View {
     let site: IosTrackingSite
     @ObservedObject var model: TrackingAccountsModel
-    @State private var kind = "MANGA"
-    @State private var status = "READING"
+    @State private var kind: String
+    @State private var status: String
     @State private var results: [IosTrackingCollectionItem] = []
     @State private var loading = false
     @State private var page: Int32 = 0
@@ -345,10 +506,22 @@ private struct TrackingCollectionView: View {
     @State private var request: UUID?
     private var identity: String { "\(kind)|\(status)" }
 
+    init(site: IosTrackingSite, model: TrackingAccountsModel) {
+        self.site = site
+        self.model = model
+        _kind = State(initialValue: site.id == 9 ? "VIDEO_MOVIE" : site.id == 7 ? "VIDEO" : "MANGA")
+        _status = State(initialValue: site.id == 9 ? "PLANNED" : "READING")
+    }
+
     var body: some View {
         List {
             Section {
-                if site.id != 7 && site.id != 6 {
+                if site.id == 8 {
+                    Picker("作品类型", selection: $kind) {
+                        Text("漫画").tag("MANGA")
+                        Text("小说").tag("NOVEL")
+                    }
+                } else if site.id != 7 && site.id != 6 && site.id != 9 {
                     Picker("作品类型", selection: $kind) {
                         Text("漫画 / 小说").tag("MANGA")
                         Text("动画").tag("VIDEO")
@@ -361,13 +534,24 @@ private struct TrackingCollectionView: View {
                         Text("电影").tag("VIDEO_MOVIE")
                     }
                 }
+                if site.id == 9 {
+                    Picker("影视类型", selection: $kind) {
+                        Text("电影").tag("VIDEO_MOVIE")
+                        Text("剧集").tag("VIDEO_TV")
+                    }
+                }
                 Picker("状态", selection: $status) {
-                    Text("想读 / 想看").tag("PLANNED")
-                    Text("在读 / 在看").tag("READING")
-                    Text("已完成").tag("COMPLETED")
-                    Text("搁置").tag("ON_HOLD")
-                    Text("放弃").tag("DROPPED")
-                    if site.id == 1 || site.id == 2 { Text("重读 / 重看").tag("RE_READING") }
+                    if site.id == 9 {
+                        Text("想看").tag("PLANNED")
+                        Text("已评分").tag("COMPLETED")
+                    } else {
+                        Text("想读 / 想看").tag("PLANNED")
+                        Text("在读 / 在看").tag("READING")
+                        Text("已完成").tag("COMPLETED")
+                        Text("搁置").tag("ON_HOLD")
+                        Text("放弃").tag("DROPPED")
+                        if site.id == 1 || site.id == 2 || site.id == 8 { Text("重读 / 重看").tag("RE_READING") }
+                    }
                 }
             }
             Section {
@@ -379,8 +563,20 @@ private struct TrackingCollectionView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(entry.item.title).foregroundStyle(.primary)
-                            Text(kind == "VIDEO" ? String(localized: "已看 \(entry.progress) 集") : String(localized: "已读 \(entry.progress) 章"))
-                                .font(.caption).foregroundStyle(.secondary)
+                            if site.id == 9 || !site.supportsProgress {
+                                if entry.score > 0 {
+                                    Text("我的评分 \(Double(entry.score).formatted(.number.precision(.fractionLength(0...1)))) / 10")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else if let score = entry.item.score, entry.item.scoreMax > 0, score.floatValue > 0 {
+                                    StarScore(value: String(format: "%.1f", score.floatValue / entry.item.scoreMax * 10), spacing: 2)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text("未评分").font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text(kind.hasPrefix("VIDEO") ? String(localized: "已看 \(entry.progress) 集") : String(localized: "已读 \(entry.progress) 章"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -388,14 +584,13 @@ private struct TrackingCollectionView: View {
                 else if let error {
                     Text(error).foregroundStyle(.red)
                     Button("重试") { Task { await load(reset: page == 0) } }
-                } else if results.isEmpty {
+                } else if results.isEmpty && !hasMore {
                     ContentUnavailableView("这个列表还是空的", systemImage: "list.bullet.rectangle",
                                            description: Text("切换状态查看其他作品，或在作品详情中开始追踪。"))
                 } else if hasMore { Button("加载更多") { Task { await load(reset: false) } } }
             } footer: { Text("列表来自 \(site.title)。点开条目可关联到本地收藏或最近阅读的作品。") }
         }
         .navigationTitle("我的 \(site.title) 列表").navigationBarTitleDisplayMode(.inline)
-        .task { if site.id == 7 { kind = "VIDEO" } }
         .task(id: identity) { await load(reset: true) }
         .refreshable { await load(reset: true) }
         .sheet(item: $preview) { selection in
@@ -411,11 +606,11 @@ private struct TrackingCollectionView: View {
         defer { if request == token { loading = false } }
         do {
             let next = page + 1
-            let items = try await model.collection(service: site.id, kind: kind, status: status, page: next)
+            let result = try await model.collectionPage(service: site.id, kind: kind, status: status, page: next)
             guard !Task.isCancelled, request == token else { return }
             var keys = Set(results.map { $0.item.key })
-            results += items.filter { keys.insert($0.item.key).inserted }
-            page = next; hasMore = items.count >= 20
+            results += result.items.filter { keys.insert($0.item.key).inserted }
+            page = next; hasMore = result.hasMore
         } catch { if !Task.isCancelled, request == token { self.error = error.localizedDescription } }
     }
 }
@@ -441,9 +636,11 @@ struct TrackingProgressView: View {
     @State private var local: Int32 = 0
 
     private var site: IosTrackingSite? { tracking.sites.first { $0.id == item.service } }
-    private var scoreStep: Double { item.service == 2 ? 0.1 : item.service == 4 ? 0.5 : 1 }
+    private var supportsProgress: Bool { site?.supportsProgress ?? true }
+    private var scoreStep: Double { item.service == 2 ? 0.1 : (item.service == 4 || item.service == 9) ? 0.5 : 1 }
     private var isMovie: Bool { item.service == 7 && item.remoteType == "movies" }
     private var validProgress: Int32? {
+        if !supportsProgress { return 0 }
         if isMovie { return status == "COMPLETED" ? 1 : 0 }
         return Int32(progress).flatMap { (0...100_000).contains($0) ? $0 : nil }
     }
@@ -455,26 +652,35 @@ struct TrackingProgressView: View {
                 Text(item.title).font(.headline)
                 if loading { ProgressView("正在读取网站记录…") }
             }
-            if model.accounts[item.service] == nil, let site {
+            if site?.supportsAccount != true {
+                Section {
+                    Text("此网站暂不支持账号登录").font(.subheadline).foregroundStyle(.secondary)
+                }
+            } else if model.accounts[item.service] == nil, let site {
                 Section {
                     NavigationLink { TrackingAccountView(site: site, model: model) } label: { Label("连接 \(item.siteTitle) 账号", systemImage: "person.badge.key") }
                 } footer: { Text("关联作品资料无需登录；同步进度需要连接账号。") }
             } else if loaded {
                 Section {
                     Picker("状态", selection: $status) {
-                        Text(content.mediaKind == "VIDEO" ? "想看" : "想读").tag("PLANNED")
-                        Text(content.mediaKind == "VIDEO" ? "在看" : "在读").tag("READING")
-                        Text(content.mediaKind == "VIDEO" ? "看完" : "读完").tag("COMPLETED")
-                        Text("搁置").tag("ON_HOLD")
-                        Text("放弃").tag("DROPPED")
-                        if item.service == 1 || item.service == 2 { Text("重读 / 重看").tag("RE_READING") }
+                        if item.service == 9 {
+                            Text("想看").tag("PLANNED")
+                            Text("已评分").tag("COMPLETED")
+                        } else {
+                            Text(content.mediaKind == "VIDEO" ? "想看" : "想读").tag("PLANNED")
+                            Text(content.mediaKind == "VIDEO" ? "在看" : "在读").tag("READING")
+                            Text(content.mediaKind == "VIDEO" ? "看完" : "读完").tag("COMPLETED")
+                            Text("搁置").tag("ON_HOLD")
+                            Text("放弃").tag("DROPPED")
+                            if item.service == 1 || item.service == 2 || item.service == 8 { Text("重读 / 重看").tag("RE_READING") }
+                        }
                     }
-                    if !isMovie { HStack {
+                    if supportsProgress && !isMovie { HStack {
                         Text(content.mediaKind == "VIDEO" ? "已看集数" : "已读章节")
                         TextField("0", text: $progress).keyboardType(.numberPad).multilineTextAlignment(.trailing)
                             .accessibilityIdentifier("tracking.progress")
                     } }
-                    if local > 0 && !isMovie {
+                    if supportsProgress && local > 0 && !isMovie {
                         Button(content.mediaKind == "VIDEO" ? String(localized: "使用本地进度 · 第 \(local) 集")
                                : String(localized: "使用本地进度 · 第 \(local) 章")) { progress = String(local) }
                             .accessibilityIdentifier("tracking.useLocalProgress")
@@ -489,7 +695,13 @@ struct TrackingProgressView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } header: { Text("网站追踪记录") }
-                footer: { Text("保存后写入 \(item.siteTitle) 的账号列表。\(item.service == 7 ? String(localized: "SIMKL 当前仅支持增加已看集数。") : "")") }
+                footer: {
+                    if item.service == 9 {
+                        Text("保存后写入 TMDB 的想看列表与个人评分。")
+                    } else {
+                        Text("保存后写入 \(item.siteTitle) 的账号列表。\(item.service == 7 ? String(localized: "SIMKL 当前仅支持增加已看集数。") : "")")
+                    }
+                }
                 Section {
                     Button(saving ? "正在同步…" : (tracked ? "保存并同步" : "开始追踪")) { Task { await save() } }
                         .disabled(saving || validProgress == nil)

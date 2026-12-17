@@ -28,6 +28,7 @@ import org.skepsun.kototoro.tracker.data.TrackEntity
 import org.skepsun.kototoro.tracker.data.TrackLogEntity
 import org.skepsun.kototoro.tracker.data.TrackQueueEntry
 import org.skepsun.kototoro.tracker.data.TRACK_LOG_RETAINED_SIZE
+import org.skepsun.kototoro.tracker.domain.feed.feedEntryKey
 import org.skepsun.kototoro.tracker.data.clearUnrecordedTrackCounters
 import org.skepsun.kototoro.tracker.domain.model.ContentTracking
 import org.skepsun.kototoro.tracker.domain.model.MangaUpdates
@@ -115,11 +116,7 @@ class TrackingRepository @Inject constructor(
         now: Long = System.currentTimeMillis(),
     ): List<ContentTracking> {
         val dao = db.getTracksDao()
-        val queue = if (settings.isTrackerSkipCompleted) {
-            dao.findQueueExceptState(ContentState.FINISHED.name)
-        } else {
-            dao.findQueue()
-        }
+        val queue = trackQueue()
         return selectTrackBatch(
             queue = queue,
             sourceOf = TrackQueueEntry::source,
@@ -134,13 +131,14 @@ class TrackingRepository @Inject constructor(
 
     /** How many tracks [getTracks] can return, which the check interval is spread over. */
     suspend fun getCheckedTracksCount(): Int {
-        val dao = db.getTracksDao()
-        return if (settings.isTrackerSkipCompleted) {
-            dao.getTracksCountExceptState(ContentState.FINISHED.name)
-        } else {
-            dao.getTracksCount()
-        }
+        return trackQueue().size
     }
+
+    private suspend fun trackQueue() = db.getTracksDao().findQueueFiltered(
+        skippedState = ContentState.FINISHED.name.takeIf { settings.isTrackerSkipCompleted },
+        skipNotStarted = settings.isTrackerSkipNotStarted,
+        skipUnread = settings.isTrackerSkipUnread,
+    )
 
     suspend fun getFavouriteUpdatesSummary(): FavouriteUpdatesSummary {
         val trackedCategoryIds = db.getFavouriteCategoriesDao().findAll()
@@ -287,6 +285,16 @@ class TrackingRepository @Inject constructor(
     suspend fun getLogsCount(): Int = db.getTrackLogsDao().count()
 
     suspend fun clearLogs() = db.getTrackLogsDao().clear()
+
+    suspend fun clearFeed(clearCounters: Boolean) = db.withTransaction {
+        if (clearCounters) {
+            clearCounters()
+            clearLogs()
+        } else {
+            settings.dismissedFeedEntries = db.getTrackLogsDao().dump()
+                .mapTo(HashSet()) { feedEntryKey(it.id, it.createdAt) }
+        }
+    }
 
     suspend fun clearCounters() = db.withTransaction {
         for (mangaId in db.getTracksDao().findAllIds()) {

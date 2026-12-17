@@ -4,6 +4,7 @@ import android.content.Context
 import dagger.Reusable
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.LocalizedAppContext
+import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.settings.SettingsDestination
 import javax.inject.Inject
 
@@ -53,17 +54,16 @@ class SettingsSearchHelper @Inject constructor(
             "rail_animation_intensity" to R.string.pref_rail_animation_intensity,
             "quick_filter" to R.string.show_quick_filters,
             "tablet_list_preview" to R.string.pref_tablet_list_preview,
+            AppSettings.KEY_TABLET_PREVIEW_CARD_STYLE to R.string.pref_tablet_preview_card_style,
             "tablet_list_filter_panel" to R.string.pref_tablet_list_filter_panel,
             "progress_indicators" to R.string.show_reading_indicators,
         ), SettingsDestination.AppearanceListSettings, R.string.appearance_group_lists)
         addAppearanceItems(listOf(
-            "badges_top_left" to R.string.badge_top_left,
-            "badges_top_right" to R.string.badge_top_right,
-            "badges_bottom_left" to R.string.badge_bottom_left,
-            "badges_bottom_right" to R.string.badge_bottom_right,
+            AppSettings.KEY_CARD_BADGES to R.string.badges_in_lists,
         ), SettingsDestination.AppearanceBadgesSettings, R.string.badges_in_lists)
         addAppearanceItems(listOf(
             "description_collapse" to R.string.collapse_long_description,
+            AppSettings.KEY_DETAILS_SUMMARY_CARDS to R.string.details_summary_cards,
             "panorama_enabled" to R.string.pref_panorama_cover,
             "pages_tab" to R.string.show_pages_thumbs,
             "details_translate_button" to R.string.details_translate_button_visible,
@@ -230,7 +230,9 @@ class SettingsSearchHelper @Inject constructor(
             "video_background" to R.string.video_background,
             "playback_ai_video_settings_entry" to R.string.ai_settings,
             "video_controls_alpha" to R.string.video_controls_alpha,
-            "video_gradient_alpha" to R.string.video_gradient_alpha
+            "video_glass_controls" to R.string.video_glass_controls,
+            "video_gradient_alpha" to R.string.video_gradient_alpha,
+            "video_watched_threshold" to R.string.video_watched_threshold,
         )
         playbackKeys.forEach { (key, titleRes) ->
             result.add(
@@ -267,6 +269,7 @@ class SettingsSearchHelper @Inject constructor(
             "reader_super_resolution_enabled" to R.string.reader_super_resolution,
             "reader_super_resolution_engine" to R.string.reader_super_resolution_engine,
             "reader_super_resolution_model" to R.string.reader_super_resolution_model,
+            "reader_super_resolution_output_quality" to R.string.reader_super_resolution_output_quality,
         )
         aiImageKeys.forEach { (key, titleRes) ->
             result.add(
@@ -602,6 +605,13 @@ class SettingsSearchHelper @Inject constructor(
             )
         }
         val downloadsBreadcrumbs = listOf(context.getString(R.string.downloads))
+        // Users coming from other readers or older builds often search "Local source" / "Local storage".
+        val localContentDirectoriesAliases = listOf(
+            context.getString(R.string.local_source_alias),
+            "Local source",
+            context.getString(R.string.local_manga_directories),
+            context.getString(R.string.local_storage),
+        ).distinct()
         val downloadsKeys = listOf(
             "local_content_directories" to R.string.local_content_directories,
             "downloads_slowdown" to R.string.download_slowdown,
@@ -620,6 +630,11 @@ class SettingsSearchHelper @Inject constructor(
                     title = context.getString(titleRes),
                     breadcrumbs = downloadsBreadcrumbs,
                     destination = SettingsDestination.DownloadsSettings,
+                    aliases = if (key == "local_content_directories") {
+                        localContentDirectoriesAliases
+                    } else {
+                        emptyList()
+                    },
                 ),
             )
         }

@@ -13,6 +13,7 @@ import org.skepsun.kototoro.extensions.repo.ExternalExtensionType
 import org.skepsun.kototoro.favourites.data.FavouriteCategoryEntity
 import org.skepsun.kototoro.favourites.data.FavouriteEntity
 import org.skepsun.kototoro.history.data.HistoryEntity
+import org.skepsun.kototoro.readingrecord.data.ReadingRecordEntity
 import org.skepsun.kototoro.stats.data.StatsEntity
 import org.skepsun.kototoro.tracker.data.TrackEntity
 import org.skepsun.kototoro.tracker.data.TrackLogEntity
@@ -30,6 +31,9 @@ class GoogleDriveSyncSnapshot(
     @SerialName("favourites") val favourites: List<SyncFavourite> = emptyList(),
     @SerialName("stats") val stats: List<SyncStats> = emptyList(),
     @SerialName("feed") val feed: SyncFeedState = SyncFeedState(),
+    // Additive within schema 2: older clients ignore unknown keys and keep syncing. Each upgraded device
+    // re-publishes its own links/unlinks from its database, so a copy dropped by an old client is restored.
+    @SerialName("tracking_bindings") val trackingBindings: List<SyncTrackingBinding> = emptyList(),
     @SerialName("config") val config: SyncConfig? = null,
     @SerialName("repositories") val repositories: List<SyncExtensionRepo> = emptyList(),
     @SerialName("source_states") val sourceStates: List<SyncSourceState> = emptyList(),
@@ -101,6 +105,7 @@ class GoogleDriveSyncSnapshot(
             favourites = normalizedFavourites,
             stats = normalizedStats,
             feed = feed,
+            trackingBindings = trackingBindings,
             config = config,
             repositories = repositories,
             sourceStates = sourceStates,
@@ -297,6 +302,8 @@ class SyncFavourite(
     @SerialName("created_at") val createdAt: Long = 0L,
     @SerialName("updated_at") val updatedAt: Long = 0L,
     @SerialName("deleted_at") val deletedAt: Long = 0L,
+    /** The folder within the category (since database v92); older clients leave it out. */
+    @SerialName("folder") val folder: String? = null,
 ) {
     constructor(entity: FavouriteEntity) : this(
         mangaId = entity.mangaId,
@@ -306,6 +313,7 @@ class SyncFavourite(
         createdAt = entity.createdAt,
         updatedAt = entity.updatedAt,
         deletedAt = entity.deletedAt,
+        folder = entity.folder,
     )
 
     fun toEntity(targetMangaId: Long = mangaId, targetCategoryId: Long = categoryId) = FavouriteEntity(
@@ -316,6 +324,7 @@ class SyncFavourite(
         createdAt = createdAt,
         deletedAt = deletedAt,
         updatedAt = maxOf(updatedAt, createdAt),
+        folder = folder?.takeIf { it.isNotBlank() },
     )
 }
 
@@ -325,12 +334,15 @@ class SyncStats(
     @SerialName("started_at") val startedAt: Long,
     @SerialName("duration") val duration: Long,
     @SerialName("pages") val pages: Int,
+    // Optional, as in backups: older readers keep the duration and ignore where the session started and ended.
+    @SerialName("session") val session: SyncReadingSession? = null,
 ) {
-    constructor(entity: StatsEntity) : this(
+    constructor(entity: StatsEntity, session: ReadingRecordEntity? = null) : this(
         mangaId = entity.mangaId,
         startedAt = entity.startedAt,
-        duration = entity.duration,
+        duration = if (session == null) entity.duration else maxOf(entity.duration, session.endAt - session.startAt),
         pages = entity.pages,
+        session = session?.let(::SyncReadingSession),
     )
 
     fun toEntity(targetMangaId: Long = mangaId) = StatsEntity(
@@ -339,6 +351,28 @@ class SyncStats(
         duration = duration,
         pages = pages,
     )
+}
+
+/** A reading session keyed by its work and [SyncStats.startedAt], with the fields of a backup's session. */
+@Serializable
+class SyncReadingSession(
+    @SerialName("end_at") val endAt: Long,
+    @SerialName("start_chapter_id") val startChapterId: Long,
+    @SerialName("start_page") val startPage: Int,
+    @SerialName("start_scroll") val startScroll: Int,
+    @SerialName("end_chapter_id") val endChapterId: Long,
+    @SerialName("end_page") val endPage: Int,
+    @SerialName("end_scroll") val endScroll: Int,
+    @SerialName("start_percent") val startPercent: Float,
+    @SerialName("end_percent") val endPercent: Float,
+) {
+    constructor(value: ReadingRecordEntity) : this(value.endAt, value.startChapterId, value.startPage,
+        value.startScroll, value.endChapterId, value.endPage, value.endScroll, value.startPercent, value.endPercent)
+
+    fun toEntity(mangaId: Long, startedAt: Long) = ReadingRecordEntity(mangaId = mangaId,
+        startAt = startedAt, endAt = endAt, startChapterId = startChapterId, startPage = startPage,
+        startScroll = startScroll, endChapterId = endChapterId, endPage = endPage, endScroll = endScroll,
+        startPercent = startPercent, endPercent = endPercent)
 }
 
 @Serializable

@@ -12,6 +12,7 @@ import okio.FileNotFoundException
 import okio.IOException
 import okio.ProtocolException
 import org.jsoup.HttpStatusException
+import org.skepsun.kototoro.extensions.repo.ExtensionRepoNotAnIndexException
 import org.skepsun.kototoro.BuildConfig
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.backups.domain.BackupPayloadGuard
@@ -29,6 +30,7 @@ import org.skepsun.kototoro.core.exceptions.MissingPluginHostClassesException
 import org.skepsun.kototoro.core.exceptions.NoDataReceivedException
 import org.skepsun.kototoro.core.exceptions.NonFileUriException
 import org.skepsun.kototoro.core.exceptions.ProxyConfigException
+import org.skepsun.kototoro.core.exceptions.ResumeUnavailableException
 import org.skepsun.kototoro.core.exceptions.StorageWriteException
 import org.skepsun.kototoro.core.exceptions.SyncApiException
 import org.skepsun.kototoro.core.exceptions.UnsupportedFileException
@@ -91,6 +93,7 @@ private fun Throwable.getDisplayMessageOrNull(resources: Resources): String? = w
     is InteractiveActionRequiredException -> resources.getString(R.string.additional_action_required)
     is CloudFlareProtectedException -> resources.getString(R.string.captcha_required_message)
     is CloudFlareBlockedException -> resources.getString(R.string.blocked_by_server_message)
+    is ExtensionRepoNotAnIndexException -> resources.getString(R.string.extension_repo_not_an_index_message)
     is CloudstreamMissingNewPipeException -> resources.getString(R.string.cloudstream_newpipe_required)
     is ActivityNotFoundException,
     is UnsupportedOperationException,
@@ -124,6 +127,7 @@ private fun Throwable.getDisplayMessageOrNull(resources: Resources): String? = w
     is StorageWriteException -> resources.getString(R.string.error_cannot_write_to_storage)
     is NonFileUriException -> resources.getString(R.string.error_non_file_uri)
     is EmptyHistoryException -> resources.getString(R.string.history_is_empty)
+    is ResumeUnavailableException -> resources.getString(R.string.resume_unavailable_offline)
     is EmptyContentException -> reason?.let { resources.getString(it.msgResId) } ?: cause?.getDisplayMessage(resources)
     is ProxyConfigException -> resources.getString(R.string.invalid_proxy_configuration)
     is SyncApiException,

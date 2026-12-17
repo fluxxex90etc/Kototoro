@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.drawable.Animatable
 import android.os.Build
 import android.os.Trace
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import coil3.ImageLoader
 import coil3.asDrawable
@@ -50,11 +51,13 @@ import org.skepsun.kototoro.reader.core.PrefetchReadiness
 import org.skepsun.kototoro.reader.core.ReaderCameraSnapshot
 import org.skepsun.kototoro.reader.core.ReaderResourceWindow
 import org.skepsun.kototoro.reader.core.ReaderScene
+import org.skepsun.kototoro.reader.domain.ReaderPhaseTrace
 import org.skepsun.kototoro.reader.ui.compose.ComposeReaderImagePipeline
 import org.skepsun.kototoro.reader.ui.compose.ComposeReaderImageState
 import org.skepsun.kototoro.reader.ui.compose.ComposeReaderPageTransformation
 import org.skepsun.kototoro.reader.ui.pager.ReaderPage
 import org.skepsun.kototoro.reader.ui.pager.ReaderPageSplit
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -85,6 +88,11 @@ class KototoroImagePipelineAdapter(
     private val inFlightLoads = ConcurrentHashMap<PageId, Deferred<ReaderImageAsset?>>()
     private val inFlightSourceLoads = ConcurrentHashMap<PageId, Job>()
     private val regionSources = ConcurrentHashMap<PageId, RegionDecodeSource>()
+    private val decodeAdmissionLock = Any()
+    private val inFlightDecodeReservations = IdentityHashMap<Any, Long>()
+
+    @Volatile
+    private var tileManagerInitialized: Boolean = tileManager != null
 
     val actualRegionDecoderFactory: RegionDecoderFactory? by lazy {
         regionDecoderFactory ?: runCatching {
@@ -93,7 +101,11 @@ class KototoroImagePipelineAdapter(
     }
 
     val actualTileManager: ReaderTileManager by lazy {
+        tileManagerInitialized = true
         tileManager ?: ReaderTileManager(
+            // TileMemoryBudget.DEFAULT_MAX_BYTES is the default on purpose: see the sizing note in
+            // docs/architecture/renderer-engine-review-2026-12.md (H3) for why a heap-derived cap was
+            // written and then withdrawn instead of shipped.
             scope = scope,
             decodeDispatcher = ioDispatcher,
             sourceFactory = { id -> regionSources[id] },
@@ -128,9 +140,8 @@ class KototoroImagePipelineAdapter(
     @Volatile
     private var desiredReadiness: Map<PageId, PrefetchReadiness>? = null
 
-    /** Camera scale of the last settle, fed into the decode plan so zoom resolves its own LOD. */
     @Volatile
-    private var cameraScale: Float = 1f
+    private var decodeCamera = ReaderDecodeCamera(1f)
 
     /**
      * Limits reported by the renderer that will draw these bitmaps.
@@ -164,6 +175,64 @@ class KototoroImagePipelineAdapter(
     override val assets = mutableAssets.asStateFlow()
     private val mutableLoadStates = MutableStateFlow<Map<PageId, ReaderImageLoadState>>(emptyMap())
     override val loadStates = mutableLoadStates.asStateFlow()
+
+    /**
+     * Sums currently resident presentation bitmap bytes, the shared tile ledger (counted once),
+     * and active in-flight decode reservations. Must be called under [decodeAdmissionLock].
+     *
+     * Intentionally includes any existing bitmap for a page being replaced because the old bitmap
+     * stays live in memory until [storeAsset] swaps it out.
+     */
+    private fun estimateResidentWorkingSetBytesLocked(): Long {
+        // Fallback when allocationByteCount is unavailable (e.g. unit-test mocks or Animated assets):
+        // stay conservative at 4 bytes/pixel because Coil does not guarantee 2 bpp on RGB_565 requests.
+        val fallbackBpp = 4L
+        var total = 0L
+        for ((_, asset) in cachedAssets) {
+            total += when (asset) {
+                is ReaderImageAsset.ComposeImage -> {
+                    val allocBytes = runCatching { asset.imageBitmap.asAndroidBitmap().allocationByteCount.toLong() }
+                        .getOrDefault(0L)
+                    if (allocBytes > 0L) {
+                        allocBytes
+                    } else {
+                        asset.imageBitmap.width.toLong() * asset.imageBitmap.height.toLong() * fallbackBpp
+                    }
+                }
+                is ReaderImageAsset.AndroidBitmap -> {
+                    val allocBytes = runCatching { asset.bitmap.allocationByteCount.toLong() }.getOrDefault(0L)
+                    if (allocBytes > 0L) {
+                        allocBytes
+                    } else {
+                        asset.bitmap.width.toLong() * asset.bitmap.height.toLong() * fallbackBpp
+                    }
+                }
+                is ReaderImageAsset.Preview -> {
+                    val allocBytes = runCatching { asset.imageBitmap.asAndroidBitmap().allocationByteCount.toLong() }
+                        .getOrDefault(0L)
+                    if (allocBytes > 0L) {
+                        allocBytes
+                    } else {
+                        asset.imageBitmap.width.toLong() * asset.imageBitmap.height.toLong() * fallbackBpp
+                    }
+                }
+                is ReaderImageAsset.Animated -> {
+                    asset.width.toLong() * asset.height.toLong() * fallbackBpp
+                }
+                // Tiled assets share one budget ledger in actualTileManager; charged once below.
+                is ReaderImageAsset.Tiled,
+                is ReaderImageAsset.Encoded,
+                -> 0L
+            }
+        }
+        if (tileManagerInitialized) {
+            total += runCatching { actualTileManager.budget.residentBytes }.getOrDefault(0L).coerceAtLeast(0L)
+        }
+        for (reserved in inFlightDecodeReservations.values) {
+            total += reserved
+        }
+        return total
+    }
 
     private fun updateAssets(transform: (Map<PageId, ReaderImageAsset>) -> Map<PageId, ReaderImageAsset>) {
         val updated = mutableAssets.updateAndGet(transform)
@@ -356,10 +425,13 @@ class KototoroImagePipelineAdapter(
             }
             val page = pageLookup(pageId) ?: return null
             scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
+                // H0: one section around the whole decode/publish of a page, so the load can be attributed to
+                // the pipeline instead of the download or the renderer.
+                // An async section: the decode suspends and can resume on another IO thread.
+                val trace = ReaderPhaseTrace.begin(ReaderPhaseTrace.DECODE_ASSET)
                 // A decode that hits the memory cache finishes in a few milliseconds, so publishing a
                 // loading state up front made every warm page turn flash the "加载中…" overlay over a
-                // page that was already decoded (the paged window only prefetches neighbours as
-                // SOURCE_READY, so the decode starts exactly at the turn). The state is therefore
+                // page that was already decoded (e.g. with reduced preloading). The state is therefore
                 // published only once the wait becomes perceptible; a genuinely slow page still gets
                 // its indicator, just not before it is worth showing.
                 // Progress reports go through the same gate as the initial publish. `observe` emits
@@ -379,6 +451,8 @@ class KototoroImagePipelineAdapter(
                     }
                 }
                 var decodedAsset: ReaderImageAsset? = null
+                val reservationToken = Any()
+                var hasDecodeReservation = false
                 try {
                     val readyState = composePipeline.observe(page, force).onEach {
                         if (it is ComposeReaderImageState.Downloading && loadingAnnounced.get()) {
@@ -414,6 +488,9 @@ class KototoroImagePipelineAdapter(
                     // decodes the original resolution, which turns a 6000x9000 page into a ~216MB
                     // bitmap even though the planner resolved a ~13.5MB sampled decode for it.
                     var plannedDecodeSize: IntSize? = null
+                    // null = the plan said nothing (tiled/animated, or the renderer never reported its
+                    // limits); leave Coil's own choice alone. Only an explicit SOFTWARE verdict disables it.
+                    var planAllowsHardware: Boolean? = null
                     val tiledAsset: ReaderImageAsset.Tiled? = if (factory != null && !isAnimatedHint) {
                         runCatching {
                             val cropBounds = if (isCropEnabled) composePipeline.getTrimmedBounds(uri) else null
@@ -432,16 +509,117 @@ class KototoroImagePipelineAdapter(
                                     orientationDegrees = initialSource.geometry.orientationDegrees,
                                 )
                                 val vpSize = viewportSizeProvider()
-                                val plan = decodePlanner.plan(
-                                    pageId = pageId,
-                                    metadata = initialSource.metadata,
-                                    geometry = geometry,
-                                    viewportWidth = vpSize.width.coerceAtLeast(100),
-                                    viewportHeight = vpSize.height.coerceAtLeast(100),
-                                    cameraScale = cameraScale,
-                                    capabilities = rendererCapabilities,
-                                    format = if (bitmapConfig == Bitmap.Config.RGB_565) RasterFormat.RGB_565 else RasterFormat.ARGB_8888,
-                                )
+                                val cameraScale = decodeCamera.scaleFor(pageId)
+                                val rasterFormat = if (bitmapConfig == Bitmap.Config.RGB_565) {
+                                    RasterFormat.RGB_565
+                                } else {
+                                    RasterFormat.ARGB_8888
+                                }
+                                val trackAdmissionBudget = decodePlanner.maxFullDecodePixels > 0L
+                                val plan: DecodePlan = if (trackAdmissionBudget) {
+                                    // Coil's RGB_565 path only disables hardware bitmaps and does not force
+                                    // 2-byte software output, so budget extra full-decode admission and
+                                    // in-flight reservations conservatively at 4 bytes/pixel (ARGB_8888).
+                                    val admissionFormat = RasterFormat.ARGB_8888
+                                    val admissionBpp = admissionFormat.estimatedBytesPerPixel.toLong()
+                                    val encodedBytes = maxOf(
+                                        initialSource.metadata.size.width,
+                                        geometry.encodedSize.width,
+                                    ).toLong() * maxOf(
+                                        initialSource.metadata.size.height,
+                                        geometry.encodedSize.height,
+                                    ).toLong() * admissionBpp
+                                    // ComposeReaderPageTransformation runs TrimTransformation then split while
+                                    // holding the input bitmap live, so charge every transient output bitmap
+                                    // both before promotion admission and in the in-flight reservation ledger.
+                                    val logicalBytes = geometry.logicalSize.width.toLong() *
+                                        geometry.logicalSize.height.toLong() * admissionBpp
+                                    val cropCopyBytes = if (isCropEnabled) logicalBytes else 0L
+                                    val splitCopyBytes = if (page.split != ReaderPageSplit.NONE && geometry.logicalSize.width >= 2) {
+                                        (geometry.logicalSize.width / 2).toLong() *
+                                            geometry.logicalSize.height.toLong() * admissionBpp
+                                    } else {
+                                        0L
+                                    }
+                                    val extraTransientBytes = cropCopyBytes + splitCopyBytes
+                                    synchronized(decodeAdmissionLock) {
+                                        val residentBytes = estimateResidentWorkingSetBytesLocked()
+                                        val resolvedPlan = decodePlanner.plan(
+                                            pageId = pageId,
+                                            metadata = initialSource.metadata,
+                                            geometry = geometry,
+                                            viewportWidth = vpSize.width.coerceAtLeast(100),
+                                            viewportHeight = vpSize.height.coerceAtLeast(100),
+                                            cameraScale = cameraScale,
+                                            capabilities = rendererCapabilities,
+                                            format = admissionFormat,
+                                            residentWorkingSetBytes = residentBytes,
+                                            extraDecodeTransientBytes = extraTransientBytes,
+                                        )
+                                        if (resolvedPlan !is DecodePlan.Tiled) {
+                                            val reserveBytes = when (resolvedPlan) {
+                                                is DecodePlan.Single -> {
+                                                    maxOf(resolvedPlan.estimatedResidentCostBytes, encodedBytes) +
+                                                        extraTransientBytes
+                                                }
+                                                is DecodePlan.SampledSingle -> {
+                                                    val sampledTransient = if (isCropEnabled || page.split != ReaderPageSplit.NONE) {
+                                                        resolvedPlan.estimatedResidentCostBytes
+                                                    } else {
+                                                        0L
+                                                    }
+                                                    resolvedPlan.estimatedResidentCostBytes + sampledTransient
+                                                }
+                                                is DecodePlan.AnimatedSingle,
+                                                is DecodePlan.Tiled,
+                                                -> 0L
+                                            }
+                                            if (reserveBytes > 0L) {
+                                                inFlightDecodeReservations[reservationToken] = reserveBytes
+                                                hasDecodeReservation = true
+                                            }
+                                        }
+                                        resolvedPlan
+                                    }
+                                } else {
+                                    decodePlanner.plan(
+                                        pageId = pageId,
+                                        metadata = initialSource.metadata,
+                                        geometry = geometry,
+                                        viewportWidth = vpSize.width.coerceAtLeast(100),
+                                        viewportHeight = vpSize.height.coerceAtLeast(100),
+                                        cameraScale = cameraScale,
+                                        capabilities = rendererCapabilities,
+                                        format = rasterFormat,
+                                    )
+                                }
+                                // H2: recorded here, where the plan is in scope, and applied to the Coil request
+                                // below. The plan is modelled already - display-only pixels may be HARDWARE,
+                                // anything the CPU will read must be SOFTWARE - but nothing consumed the verdict,
+                                // so a page bound for OCR was also uploaded as a texture and then had to be
+                                // copied back to the heap.
+                                //
+                                // HARDWARE only when the renderer actually reported its limits: the planner
+                                // resolves capabilities to allowHardware = true *only* in that case. When it has
+                                // not, the verdict is SOFTWARE on every device, and acting on it here would take
+                                // working pages out of GPU memory (Coil's default is hardware on API 26+) and put
+                                // them in the Java heap. So an unresolved renderer means "no opinion", not "no
+                                // hardware": three states, and the null one preserves today's behaviour.
+                                planAllowsHardware = when (plan) {
+                                    is DecodePlan.Single ->
+                                        if (rendererCapabilities is RendererCapabilities.Resolved) {
+                                            plan.allocatorPolicy == DecodeAllocatorPolicy.HARDWARE
+                                        } else {
+                                            null
+                                        }
+                                    is DecodePlan.SampledSingle ->
+                                        if (rendererCapabilities is RendererCapabilities.Resolved) {
+                                            plan.allocatorPolicy == DecodeAllocatorPolicy.HARDWARE
+                                        } else {
+                                            null
+                                        }
+                                    else -> null
+                                }
                                 if (plan is DecodePlan.Tiled) {
                                     regionSources[pageId] = initialSource
                                     val split = page.split.toTileSplit()
@@ -510,8 +688,15 @@ class KototoroImagePipelineAdapter(
                         .allowConversionToBitmap(false)
                         .apply {
                             plannedDecodeSize?.let { size(it.width, it.height) }
+                            // H2: the decode plan already decides the allocation (DecodeAllocatorPolicy.HARDWARE
+                            // for display-only pixels when the renderer reported its limits, SOFTWARE when the
+                            // page will be read on the CPU). That decision was being computed and then ignored
+                            // here, so every page was uploaded to the GPU as a texture on first draw. Honour it,
+                            // and keep the RGB_565 exception (Coil cannot produce a hardware bitmap with it).
                             if (bitmapConfig == Bitmap.Config.RGB_565) {
                                 allowHardware(false)
+                            } else {
+                                planAllowsHardware?.let { allowHardware(it) }
                             }
                             if (isReaderOptimizationEnabled) {
                                 memoryCachePolicy(CachePolicy.DISABLED)
@@ -556,7 +741,16 @@ class KototoroImagePipelineAdapter(
                         }
 
                         decodedAsset = presentationAsset
-                        val retained = storeAsset(pageId, presentationAsset, publishPresentation = false)
+                        val retained = if (hasDecodeReservation) {
+                            synchronized(decodeAdmissionLock) {
+                                val stored = storeAsset(pageId, presentationAsset, publishPresentation = false)
+                                inFlightDecodeReservations.remove(reservationToken)
+                                hasDecodeReservation = false
+                                stored
+                            }
+                        } else {
+                            storeAsset(pageId, presentationAsset, publishPresentation = false)
+                        }
                         if (!retained) return@async null
                         val width = when (presentationAsset) {
                             is ReaderImageAsset.Animated -> presentationAsset.width
@@ -586,6 +780,13 @@ class KototoroImagePipelineAdapter(
                     setLoadState(pageId, ReaderImageLoadState.Failed(error))
                     null
                 } finally {
+                    if (hasDecodeReservation) {
+                        synchronized(decodeAdmissionLock) {
+                            inFlightDecodeReservations.remove(reservationToken)
+                        }
+                        hasDecodeReservation = false
+                    }
+                    ReaderPhaseTrace.end(ReaderPhaseTrace.DECODE_ASSET, trace)
                     // A pending "loading" must never land after the page resolved, failed, or was
                     // cancelled - including the early returns above.
                     loadingPublish.cancel()
@@ -777,7 +978,7 @@ class KototoroImagePipelineAdapter(
      * dropped when that level actually changes. Same intent, without rebuilding grids under a moving
      * camera - the experiment that did rebuild per frame launched 26k decodes for zero frame gain.
      */
-    private fun updateTileLadders(scale: Float) {
+    private fun updateTileLadders(camera: ReaderDecodeCamera) {
         val vpWidth = viewportSizeProvider().width.coerceAtLeast(100)
         for ((pageId, asset) in cachedAssets) {
             if (asset !is ReaderImageAsset.Tiled) continue
@@ -785,7 +986,7 @@ class KototoroImagePipelineAdapter(
             val ladder = resolveTileLadder(
                 sourceContentWidthPx = asset.grid.pageSize.width,
                 viewportWidthPx = vpWidth,
-                cameraScale = scale,
+                cameraScale = camera.scaleFor(pageId),
                 currentSampleSize = currentSampleSize,
             )
             var updated = asset
@@ -820,13 +1021,17 @@ class KototoroImagePipelineAdapter(
         }
     }
 
-    fun onCameraSettled(snapshot: ReaderCameraSnapshot, scene: ReaderScene? = null) {
-        val scale = snapshot.scale
+    fun onCameraSettled(
+        snapshot: ReaderCameraSnapshot,
+        scene: ReaderScene? = null,
+        activePageIds: List<PageId>? = null,
+    ) {
+        val camera = ReaderDecodeCamera(snapshot.scale, activePageIds)
         val visibleBounds = snapshot.visibleBoundsInScene
         // The camera feeds the next decode plan (sampled pages re-acquire at their own LOD) and the
         // tile ladder, so a zoomed page is painted from its own level instead of the fit one.
-        cameraScale = scale
-        updateTileLadders(scale)
+        decodeCamera = camera
+        updateTileLadders(camera)
 
         // Sharp tiles for the magnified band start decoding at settle instead of waiting for the next
         // debounced visible-frame tick. Both layers are requested for every visible frame anyway
@@ -855,6 +1060,7 @@ class KototoroImagePipelineAdapter(
                 is ReaderImageAsset.AndroidBitmap -> asset.bitmap.width
                 else -> continue
             }
+            val scale = camera.scaleFor(pageId)
             val lastAttempt = zoomReacquireTargets[pageId]
             if (shouldAttemptZoomReacquire(scale, decodedWidth, viewportWidth, lastAttempt)) {
                 zoomReacquireTargets[pageId] = (viewportWidth * scale).toInt()
@@ -862,6 +1068,18 @@ class KototoroImagePipelineAdapter(
             }
         }
     }
+}
+
+/**
+ * A paged zoom belongs to one slot, which may contain two pages. Neighbours are prepared at fit
+ * scale so zooming cannot force a fresh load for a hidden page. Continuous readers share a camera.
+ */
+internal class ReaderDecodeCamera(
+    private val scale: Float,
+    private val activePageIds: List<PageId>? = null,
+) {
+    fun scaleFor(pageId: PageId): Float =
+        if (activePageIds == null || pageId in activePageIds) scale else 1f
 }
 
 /** Same grid at another level: the lattice, geometry and gutters describe the page, not the LOD. */

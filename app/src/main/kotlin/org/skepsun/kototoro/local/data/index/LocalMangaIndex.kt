@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.skepsun.kototoro.core.db.MangaDatabase
+import org.skepsun.kototoro.core.model.isLocal
 import org.skepsun.kototoro.core.parser.ContentDataRepository
 import org.skepsun.kototoro.core.util.ext.printStackTraceDebug
 import org.skepsun.kototoro.local.data.LocalMangaRepository
@@ -53,12 +54,17 @@ suspend fun update() = mutex.withLock {
 private suspend fun updateIndex(rootKeys: Set<String>) {
     val dao = db.getLocalContentIndexDao()
     val indexed = HashSet<Long>()
+    val repairDownloadOwners = currentVersion < 8
     // One transaction per entry: a failed write inside a nested transaction marks the outer one for
     // rollback even when caught, so a single bad entry (e.g. a foreign key violation) used to fail the
     // whole rebuild on every list load. Stale rows are removed afterwards instead of clearing up front.
     val index = suspend { content: LocalContent ->
         runCatchingCancellable {
-            db.withTransaction { upsert(content) }
+            db.withTransaction {
+                val id = upsert(content)
+                if (repairDownloadOwners && !content.manga.isLocal) repairDownloadOwner(content, id)
+                id
+            }
         }.onSuccess {
             indexed.add(it)
         }.onFailure {
@@ -105,28 +111,37 @@ private suspend fun updateIndex(rootKeys: Set<String>) {
 
     suspend fun get(mangaId: Long, withDetails: Boolean): LocalContent? {
         updateIfRequired()
-        var path = db.getLocalContentIndexDao().findPath(mangaId)
-        if (path == null && mutex.isLocked) { // wait for updating complete
-            path = mutex.withLock { db.getLocalContentIndexDao().findPath(mangaId) }
+        return getIndexed(mangaId, withDetails, waitForPendingUpdate = true)
+    }
+
+    /** Resolve an indexed root without starting a library scan or rewriting the index. */
+    internal suspend fun getIndexed(
+        mangaId: Long,
+        withDetails: Boolean,
+        waitForPendingUpdate: Boolean = false,
+    ): LocalContent? {
+        val dao = db.getLocalContentIndexDao()
+        val path = dao.findPath(mangaId)
+            ?: (if (waitForPendingUpdate && mutex.isLocked) mutex.withLock { dao.findPath(mangaId) } else null)
+            ?: return null
+        return runCatchingCancellable {
+            val uri = path.toUri()
+            if (uri.scheme == null) {
+                val dir = File(path)
+                val novel = localNovelRepositoryProvider.get().getLocalNovel(dir, withDetails)
+                if (novel != null) return@runCatchingCancellable novel
+                LocalContentParser(dir).getContent(withDetails)
+            } else {
+                // A downloaded folder keeps the remote url in its manga, so the indexed path is the location.
+                (localContentRepositoryProvider.get().getLinkedVideoDirectoryContent(uri, withDetails)
+                    ?: LocalContentParser(uri).getContent(withDetails)).copy(storageUri = uri)
+            }
+        }.onFailure {
+            it.printStackTraceDebug()
+        }.getOrNull()?.let { content ->
+            if (content.manga.id == mangaId) content else content.copy(manga = content.manga.copy(id = mangaId))
         }
-        if (path == null) {
-            return null
-        }
-    return runCatchingCancellable {
-        val uri = path.toUri()
-        if (uri.scheme == null) {
-            val dir = File(path)
-            val novel = localNovelRepositoryProvider.get().getLocalNovel(dir, withDetails)
-            if (novel != null) return@runCatchingCancellable novel
-            LocalContentParser(dir).getContent(withDetails)
-        } else {
-            // A downloaded folder keeps the remote url in its manga, so the indexed path is the location.
-            LocalContentParser(uri).getContent(withDetails).copy(storageUri = uri)
-        }
-    }.onFailure {
-        it.printStackTraceDebug()
-    }.getOrNull()
-}
+    }
 
     suspend operator fun contains(mangaId: Long): Boolean {
         return db.getLocalContentIndexDao().findPath(mangaId) != null
@@ -166,13 +181,40 @@ private suspend fun updateIndex(rootKeys: Set<String>) {
         return stored.id
     }
 
+    /** Old SAF scans stored the document URI in both remote URL fields. */
+    private suspend fun repairDownloadOwner(content: LocalContent, ownerId: Long) {
+        val path = content.toUri().toString()
+        val old = db.getMangaDao().findBySourceAndUrl(content.manga.source.name, path)?.manga ?: return
+        if (old.id == ownerId || old.publicUrl != path || old.title != content.manga.title ||
+            db.getLocalContentIndexDao().findPath(old.id) != path
+        ) return
+
+        val history = db.getHistoryDao()
+        history.find(old.id)?.let { previous ->
+            val current = history.findIncludingDeleted(ownerId)
+            if (current == null || previous.updatedAt > current.updatedAt) {
+                history.upsertSync(previous.copy(mangaId = ownerId))
+            }
+            history.delete(old.id)
+        }
+        db.getScrobblingDao().moveDownloadBindings(old.id, ownerId)
+        db.getTrackingSiteDao().moveDownloadLinks(old.id, ownerId)
+    }
+
     private fun LocalContent.toEntity() = LocalContentIndexEntity(
         mangaId = manga.id,
         path = toUri().toString(),
     )
 
-    private suspend fun readableRootKeys(): Set<String> =
-        storageManager.getAllReadableRoots().mapTo(HashSet()) { it.key }
+    private suspend fun readableRootKeys(): Set<String> {
+        val linkedVideoDirs = storageManager.linkedVideoDirectoryUris
+        return buildSet {
+            for (root in storageManager.getAllReadableRoots()) {
+                add(root.key)
+                if (root.uri in linkedVideoDirs) add("linked-video:${root.key}")
+            }
+        }
+    }
 
     companion object {
 
@@ -180,6 +222,6 @@ private suspend fun updateIndex(rootKeys: Set<String>) {
         private const val PREF_NAME = "_local_index"
         private const val KEY_VERSION = "ver"
         private const val KEY_ROOTS = "readable_roots"
-        private const val VERSION = 6
+        private const val VERSION = 8
     }
 }

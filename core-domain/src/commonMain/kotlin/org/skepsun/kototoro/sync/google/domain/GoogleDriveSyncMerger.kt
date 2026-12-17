@@ -15,7 +15,9 @@ import org.skepsun.kototoro.sync.google.data.model.SyncTrackLog
 import org.skepsun.kototoro.sync.google.data.model.SyncTrack
 import org.skepsun.kototoro.sync.google.data.model.SyncStats
 import org.skepsun.kototoro.sync.google.data.model.SyncFavourite
+import org.skepsun.kototoro.history.domain.HistorySyncReconciler
 import org.skepsun.kototoro.sync.google.data.model.SyncHistory
+import org.skepsun.kototoro.sync.google.data.model.SyncTrackingBinding
 import org.skepsun.kototoro.tracker.data.isNewerThan
 
 object GoogleDriveSyncMerger {
@@ -23,7 +25,7 @@ object GoogleDriveSyncMerger {
     fun buildUploadSnapshot(
         applied: GoogleDriveSyncSnapshot,
         merged: GoogleDriveSyncSnapshot,
-    ): GoogleDriveSyncSnapshot = compactSnapshot(applied.normalizeToContentV3(), merged.extensions)
+    ): GoogleDriveSyncSnapshot = compactSnapshot(applied.normalizeToContentV3(), merged.extensions, merged.trackingBindings)
 
     fun combine(snapshots: List<GoogleDriveSyncSnapshot>): GoogleDriveSyncSnapshot? = when {
         snapshots.isEmpty() -> null
@@ -57,6 +59,7 @@ object GoogleDriveSyncMerger {
                     tracks = normLocal.feed.tracks + normRemote.feed.tracks,
                     logs = normLocal.feed.logs + normRemote.feed.logs,
                 ),
+                trackingBindings = normLocal.trackingBindings + normRemote.trackingBindings,
                 config = config,
                 repositories = normLocal.repositories + normRemote.repositories,
                 sourceStates = normLocal.sourceStates + normRemote.sourceStates,
@@ -76,6 +79,7 @@ object GoogleDriveSyncMerger {
     private fun compactSnapshot(
         snapshot: GoogleDriveSyncSnapshot,
         retainedExtensions: List<SyncExtensionPackage> = emptyList(),
+        retainedBindings: List<SyncTrackingBinding> = emptyList(),
     ): GoogleDriveSyncSnapshot {
         val norm = snapshot.normalizeToContentV3()
         // 1. Content: rows sharing a content identity (same source + url/publicUrl) are one
@@ -109,7 +113,7 @@ object GoogleDriveSyncMerger {
             .groupBy { it.mangaId }
             .values
             .map { items ->
-                items.maxWithOrNull(compareBy({ it.updatedAt }, { it.deletedAt })) ?: items.first()
+                items.maxWith(HistorySyncReconciler.chronology)
             }
             .sortedByDescending { it.updatedAt }
 
@@ -123,12 +127,22 @@ object GoogleDriveSyncMerger {
             }
             .sortedByDescending { it.updatedAt }
 
-        // 5. Stats: deduplicate by (mangaId, startedAt)
+        // 5. Stats: deduplicate by (mangaId, startedAt). A session is checkpointed while it runs, so the copy
+        // that ended later is the more complete one; a copy without a session never removes one.
         val compactStats = norm.stats
             .map { it.withMangaId(it.mangaId.toSurvivorId()) }
             .groupBy { it.mangaId to it.startedAt }
             .values
-            .map { it.first() }
+            .map { copies ->
+                val first = copies.first()
+                if (copies.size == 1) first else SyncStats(
+                    mangaId = first.mangaId,
+                    startedAt = first.startedAt,
+                    duration = copies.maxOf { it.duration },
+                    pages = copies.maxOf { it.pages },
+                    session = copies.mapNotNull { it.session }.maxByOrNull { it.endAt },
+                )
+            }
             .sortedBy { it.startedAt }
 
         // 6. Tracks: merge tracks by mangaId
@@ -193,6 +207,7 @@ object GoogleDriveSyncMerger {
                 tracks = compactTracks,
                 logs = compactLogs,
             ),
+            trackingBindings = compactTrackingBindings(norm.trackingBindings + retainedBindings),
             config = norm.config,
             repositories = compactRepos,
             sourceStates = compactSources,
@@ -200,6 +215,25 @@ object GoogleDriveSyncMerger {
             extensions = compactPackages,
         )
     }
+
+    /** For a tied edit, an explicit removal wins; differing ids are never conflated across source identities. */
+    fun compactTrackingBindings(bindings: List<SyncTrackingBinding>): List<SyncTrackingBinding> =
+        bindings.asSequence()
+            .filter { it.service > 0 && it.updatedAt in 1 until Long.MAX_VALUE }
+            .filter { it.owner.source.isNotBlank() && (it.owner.url.isNotBlank() || it.owner.publicUrl.isNotBlank()) }
+            .filter { it.remoteId == null || it.remoteId > 0 }
+            .groupBy(SyncTrackingBinding::identity)
+            .map { (_, entries) ->
+                val newest = entries.maxWith(compareBy<SyncTrackingBinding>({ it.updatedAt }, { it.remoteId == null },
+                    { it.remoteId }, { it.item?.updatedAt }, { it.useMetadata }))
+                // A cache-cleared device still holds the association; keep metadata supplied by the matching target.
+                val metadata = if (newest.remoteId == null) null else entries.asSequence()
+                    .filter { it.remoteId == newest.remoteId }
+                    .mapNotNull(SyncTrackingBinding::item)
+                    .maxByOrNull { it.updatedAt }
+                newest.copy(item = metadata)
+            }
+            .sortedWith(compareBy({ it.identity.first }, { it.service }))
 
     private fun SyncHistory.withMangaId(id: Long) = if (id == mangaId) this else SyncHistory(
         mangaId = id,
@@ -230,6 +264,7 @@ object GoogleDriveSyncMerger {
         startedAt = startedAt,
         duration = duration,
         pages = pages,
+        session = session,
     )
 
     private fun SyncTrack.withMangaId(id: Long) = if (id == mangaId) this else SyncTrack(

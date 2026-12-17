@@ -23,6 +23,7 @@ import org.skepsun.kototoro.core.ui.util.ReversibleActionObserver
 import org.skepsun.kototoro.explore.ui.model.BrowseGroupTab
 import org.skepsun.kototoro.explore.ui.model.SourceTag
 import org.skepsun.kototoro.home.ui.compose.HomeScreen
+import org.skepsun.kototoro.home.ui.compose.HOME_SECTIONS_TAB_QUICK_ACTIONS
 import org.skepsun.kototoro.home.ui.compose.HomeScreenActions
 import org.skepsun.kototoro.main.ui.LocalMainChromeController
 import org.skepsun.kototoro.main.ui.SearchBarFilterCallback
@@ -180,6 +181,7 @@ internal fun HomeRoute(
                         pinnedOnly = false,
                         hideEmpty = false,
                         requestId = System.nanoTime(),
+                        useSavedDefaults = true,
                     ),
                 )
             }
@@ -201,6 +203,9 @@ internal fun HomeRoute(
                 mainNavigator.openTopLevel(LocalNavKey)
             }
         }
+        val onHomeConfigureQuickActionsClick = remember(appRouter) {
+            { appRouter.showHomeSectionsConfigSheet(HOME_SECTIONS_TAB_QUICK_ACTIONS) }
+        }
         val onHomeDownloadsClick = remember(appRouter) { { appRouter.openDownloads() } }
         val onHomeRandomClick = remember(viewModel) { { viewModel.openRandom() } }
         val onHomeAutoTranslateClick = remember(appRouter) { { appRouter.openTranslationSettings() } }
@@ -213,6 +218,7 @@ internal fun HomeRoute(
             onHomeConfigureHistoryClick,
             onHomeConfigureUpdatesClick,
             onHomeConfigureRecommendationsClick,
+            onHomeConfigureQuickActionsClick,
             onHomeRecentSearchClick,
             onHomeSetupWizardClick,
             onHomeManageSourcesClick,
@@ -232,6 +238,7 @@ internal fun HomeRoute(
                 onConfigureHistoryClick = onHomeConfigureHistoryClick,
                 onConfigureUpdatesClick = onHomeConfigureUpdatesClick,
                 onConfigureRecommendationsClick = onHomeConfigureRecommendationsClick,
+                onConfigureQuickActionsClick = onHomeConfigureQuickActionsClick,
                 onRecentSearchClick = onHomeRecentSearchClick,
                 onSetupWizardClick = onHomeSetupWizardClick,
                 onManageSourcesClick = onHomeManageSourcesClick,

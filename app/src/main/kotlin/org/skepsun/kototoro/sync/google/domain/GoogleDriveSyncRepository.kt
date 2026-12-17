@@ -23,6 +23,9 @@ import kotlinx.serialization.json.Json
 import org.skepsun.kototoro.BuildConfig
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.library.GoogleDriveSyncCoordinator
+import org.skepsun.kototoro.core.library.applyDriveTrackingBindings
+import org.skepsun.kototoro.core.library.applySyncedHistory
+import org.skepsun.kototoro.core.library.dumpDriveTrackingBindings
 import org.skepsun.kototoro.core.db.MangaDatabase
 import org.skepsun.kototoro.core.db.entity.ExternalExtensionRepoEntity
 import org.skepsun.kototoro.core.db.entity.JsonSourceEntity
@@ -37,6 +40,8 @@ import org.skepsun.kototoro.parsers.network.CloudFlareHelper
 import org.skepsun.kototoro.sync.google.data.GoogleDriveSyncApi
 import org.skepsun.kototoro.sync.google.data.GoogleDriveSyncAuth
 import org.skepsun.kototoro.sync.google.data.GoogleDriveSyncSettings
+import org.skepsun.kototoro.sync.google.data.applySyncStats
+import org.skepsun.kototoro.sync.google.data.dumpSyncStats
 import org.skepsun.kototoro.sync.google.data.model.GoogleDriveSyncSnapshot
 import org.skepsun.kototoro.sync.google.data.model.MAX_SYNC_PACKAGE_SIZE_BYTES
 import org.skepsun.kototoro.sync.google.data.model.SyncContent
@@ -48,7 +53,6 @@ import org.skepsun.kototoro.sync.google.data.model.SyncFeedState
 import org.skepsun.kototoro.sync.google.data.model.SyncHistory
 import org.skepsun.kototoro.sync.google.data.model.SyncJsonSource
 import org.skepsun.kototoro.sync.google.data.model.SyncSourceState
-import org.skepsun.kototoro.sync.google.data.model.SyncStats
 import org.skepsun.kototoro.sync.google.data.model.SyncTrack
 import org.skepsun.kototoro.sync.google.data.model.SyncTrackLog
 import org.skepsun.kototoro.favourites.data.FavouriteEntity
@@ -407,7 +411,7 @@ class GoogleDriveSyncRepository @Inject constructor(
         val logs = database.getTrackLogsDao().dump()
         val history = database.getHistoryDao().findAllEntriesIncludingDeleted()
         val favourites = database.getFavouritesDao().findAllEntriesIncludingDeleted()
-        val stats = database.getStatsDao().dump().toList()
+        val stats = database.dumpSyncStats()
         val categories = database.getFavouriteCategoriesDao().dump()
         val contentIds = (
             tracks.map { it.mangaId } +
@@ -427,11 +431,12 @@ class GoogleDriveSyncRepository @Inject constructor(
             categories = categories.map(::SyncFavouriteCategory),
             history = history.map(::SyncHistory),
             favourites = favourites.map(::SyncFavourite),
-            stats = stats.map(::SyncStats),
+            stats = stats,
             feed = SyncFeedState(
                 tracks = tracks.map(::SyncTrack),
                 logs = logs.map(::SyncTrackLog),
             ),
+            trackingBindings = database.dumpDriveTrackingBindings(),
             repositories = dumpRepositories(),
             sourceStates = dumpSourceStates(),
             jsonSources = dumpJsonSources(),
@@ -453,8 +458,12 @@ class GoogleDriveSyncRepository @Inject constructor(
         sourceStateModifiedStore.withStateLock {
             val appliedSourceStates = mutableListOf<SyncSourceState>()
             database.withTransaction {
+                val contentStore = database.syncContentStore()
                 val contentImport = runSyncStep("apply content") {
-                    importSyncContent(norm.content, database.syncContentStore())
+                    importSyncContent(norm.content, contentStore)
+                }
+                runSyncStep("apply tracking bindings") {
+                    database.applyDriveTrackingBindings(norm.trackingBindings, contentStore)
                 }
 
                 val categoryIdMapping = LinkedHashMap<Long, Long>()
@@ -472,10 +481,7 @@ class GoogleDriveSyncRepository @Inject constructor(
                     norm.history.forEach { remote ->
                         val localMangaId = contentImport.localIdOf(remote.mangaId) ?: return@forEach
                         if (!database.getMangaDao().contains(localMangaId)) return@forEach
-                        val local = database.getHistoryDao().find(localMangaId)
-                        if (local == null || remote.updatedAt >= local.updatedAt) {
-                            database.getHistoryDao().upsertSync(remote.toEntity(localMangaId))
-                        }
+                        database.applySyncedHistory(localMangaId, remote)
                     }
                 }
 
@@ -495,7 +501,7 @@ class GoogleDriveSyncRepository @Inject constructor(
                     norm.stats.forEach { remote ->
                         val localMangaId = contentImport.localIdOf(remote.mangaId) ?: return@forEach
                         if (!database.getMangaDao().contains(localMangaId)) return@forEach
-                        database.getStatsDao().upsert(remote.toEntity(localMangaId))
+                        database.applySyncStats(remote, localMangaId)
                     }
                 }
 
@@ -634,6 +640,7 @@ class GoogleDriveSyncRepository @Inject constructor(
             favourites = norm.favourites,
             stats = norm.stats,
             feed = norm.feed,
+            trackingBindings = norm.trackingBindings,
             config = norm.config,
             repositories = norm.repositories,
             sourceStates = norm.sourceStates,

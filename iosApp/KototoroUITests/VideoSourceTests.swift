@@ -5,13 +5,65 @@ final class VideoSourceTests: XCTestCase {
     private let api = "http://127.0.0.1:8765/api.php/provide/vod/"
 
     @MainActor
+    func testVideoDetailsFeedbackUsesOneComposerAndDoesNotPublishByDefault() throws {
+        try requireFixture()
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-space.enabled", "YES", "-space.kind", "VIDEO",
+                               "-details.panorama", "YES", "-community_enabled", "YES"]
+        app.launch()
+        app.openSourceCatalog()
+        func search() {
+            let field = app.pageSearchField()
+            field.tap()
+            field.typeText("评价面板验证")
+        }
+        search()
+        let source = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                      "source.JSON_TVBOX_", "评价面板验证")).firstMatch
+        if !source.waitForExistence(timeout: 4) {
+            app.terminate(); app.launch()
+            importVideoSite(app, url: "http://127.0.0.1:8765/feedback/api.php/provide/vod/", title: "评价面板验证")
+            search()
+        }
+        XCTAssertTrue(source.waitForExistence(timeout: 20), app.debugDescription)
+        source.tap()
+        let work = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                    "source.content.", "测试动画")).firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 20), app.debugDescription)
+        work.tap()
+        XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 20), app.debugDescription)
+        attach(app, "Video hero before scrolling")
+
+        let feedback = app.buttons["details.community.rate"]
+        let list = app.collectionViews.firstMatch
+        let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.34))
+        start.press(forDuration: 0.08, thenDragTo: end)
+        attach(app, "Video hero during scroll")
+        for _ in 0..<8 where !feedback.isHittable { list.swipeUp(velocity: .slow) }
+        XCTAssertTrue(feedback.isHittable, app.debugDescription)
+        XCTAssertFalse(app.buttons["details.community.comments"].exists)
+        XCTAssertFalse(app.buttons["details.community.inlineCompose"].exists)
+        feedback.tap()
+        let publish = app.buttons["details.feedback.publish"]
+        XCTAssertTrue(publish.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.textViews["tracking.community.editor"].exists)
+        let comment = app.switches["details.feedback.includeComment"]
+        XCTAssertTrue(comment.waitForExistence(timeout: 8), app.debugDescription)
+        comment.tap()
+        XCTAssertTrue(app.textViews["tracking.community.editor"].exists)
+        XCTAssertFalse(publish.isEnabled, "Publishing must require an explicitly selected destination")
+    }
+
+    @MainActor
     func testRelatedRecommendationsAlignAndOpenDetails() throws {
         try requireFixture()
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-space.enabled", "YES", "-space.kind", "VIDEO"]
         app.launch()
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         func searchForSite() {
             let field = app.pageSearchField()
             field.tap(); field.typeText("相关推荐裁剪验证")
@@ -60,7 +112,7 @@ final class VideoSourceTests: XCTestCase {
         app.launch()
         importVideoSite(app, url: api, title: "本地测试影视")
         func openSource() -> String {
-            app.mainTab("浏览").tap()
+            app.openSourceCatalog()
             resetBrowseFilters(app)
             let field = app.pageSearchField()
             XCTAssertTrue(field.waitForExistence(timeout: 10))
@@ -249,7 +301,7 @@ final class VideoSourceTests: XCTestCase {
 
         app.terminate()
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         let restoredSearch = app.pageSearchField()
         XCTAssertTrue(restoredSearch.waitForExistence(timeout: 10))
         restoredSearch.tap(); restoredSearch.typeText("本地测试影视")
@@ -376,7 +428,7 @@ final class VideoSourceTests: XCTestCase {
         app.launchArguments = ["-sources.grouping", "none",
                                "-sources.hiddenKinds", "", "-sources.hiddenEcosystems", ""]
         app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         openBrowseMenu(app)
         tapMenuItem(app, "列表")
         dismissMenu(app)
@@ -400,7 +452,7 @@ final class VideoSourceTests: XCTestCase {
         XCTAssertTrue(fresh.exists)
         attach(app, "New-only filtered list")
         app.terminate(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         searchSources()
         XCTAssertTrue(fresh.waitForExistence(timeout: 30))
         XCTAssertFalse(old.exists, "The new-only filter must persist")
@@ -494,7 +546,7 @@ final class VideoSourceTests: XCTestCase {
         expectFirst("使用排序甲", before: "使用排序乙")
         attach(app, "Stored-work popularity ordering")
         app.terminate(); app.launch()
-        app.tabBars.buttons["浏览"].tap()
+        app.openSourceCatalog()
         searchSources()
         expectFirst("使用排序甲", before: "使用排序乙")
         chooseSort("最近使用")
@@ -578,7 +630,7 @@ final class VideoSourceTests: XCTestCase {
                                "-space.enabled", "YES", "-space.kind", "",
                                "-suggestions", "YES", "-suggestions_preferred_tags", "动画"]
         app.launch()
-        app.mainTab("浏览").tap()
+        app.openSourceCatalog()
         let list = app.scrollViews.firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 30))
         let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "source."))
@@ -722,7 +774,7 @@ final class VideoSourceTests: XCTestCase {
 /// Apple CMS / TVBox sites are added and listed in extension management (仓库与扩展 → 添加仓库, type 苹果 CMS /
 /// TVBox), then the test returns to the browse list.
 func importVideoSite(_ app: XCUIApplication, url: String, title: String?, timeout: TimeInterval = 30) {
-    app.tabBars.buttons["浏览"].tap()
+    app.openSourceCatalog()
     let repositories = app.buttons["sources.repositories"]
     XCTAssertTrue(repositories.waitForExistence(timeout: 30))
     repositories.tap()

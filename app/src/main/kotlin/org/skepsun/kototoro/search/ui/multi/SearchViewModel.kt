@@ -95,10 +95,14 @@ class SearchViewModel @AssistedInject constructor(
         ): SearchViewModel
     }
 
-    val query = query
-    val kind = kind
+    @Volatile
+    private var currentQuery: String = query
 
-    val advancedQuery = if (kind == SearchKind.ADVANCED) {
+    @Volatile
+    private var currentKind: SearchKind = kind
+
+    @Volatile
+    private var currentAdvancedQuery: AdvancedSearchParams? = if (kind == SearchKind.ADVANCED) {
         AdvancedSearchParams(
             query = query,
             title = advancedTitle,
@@ -107,16 +111,25 @@ class SearchViewModel @AssistedInject constructor(
         )
     } else null
 
+    val query: String get() = currentQuery
+    val kind: SearchKind get() = currentKind
+    val advancedQuery: AdvancedSearchParams? get() = currentAdvancedQuery
+
+    // Tier 2: the search scope is persisted separately from the global browsing preset, so applying filters here
+    // never reassigns AppSettings.activeSourcePresetId (which Explore, Home, the top bar and Space switching own).
+    private val storedSearchScope: SearchFilters? = appSettings.searchScopePrefs.loadOrNull()
+
     private val _filters = MutableStateFlow(
         SearchFilters(
             sourceTypes = sourceTypesFromNames(sourceTypeNames)
+                ?: storedSearchScope?.sourceTypes
                 ?: sourceTypesFromTags(globalFavoritesState.selectedSourceTags.value),
-            contentKinds = searchContentKindsFromNames(contentKindNames) ?: ALL_SEARCH_CONTENT_KINDS,
-            pinnedOnly = initialPinnedOnly,
-            // "Hide empty sources" is remembered across searches: callers that open the search screen without a
-            // scope never pass it, so the stored preference is the fallback that keeps the user's last choice.
-            hideEmpty = initialHideEmpty || appSettings.isSearchHideEmptySourcesEnabled,
-            languagePresetId = appSettings.activeSourcePresetId,
+            contentKinds = searchContentKindsFromNames(contentKindNames)
+                ?: storedSearchScope?.contentKinds
+                ?: ALL_SEARCH_CONTENT_KINDS,
+            pinnedOnly = initialPinnedOnly || (storedSearchScope?.pinnedOnly == true),
+            hideEmpty = initialHideEmpty || (storedSearchScope?.hideEmpty == true),
+            languagePresetId = storedSearchScope?.languagePresetId ?: SearchFilters.PRESET_FOLLOW_GLOBAL,
         ).normalized(),
     )
     val filters = _filters.asStateFlow()
@@ -132,7 +145,9 @@ class SearchViewModel @AssistedInject constructor(
         key = AppSettings.KEY_GLOBAL_TAG_BLACKLIST,
         valueProducer = { appSettings.globalTagBlacklist },
     )
-    private val _searchState = MutableStateFlow(SearchResultsState())
+    private val _searchState = MutableStateFlow(
+        SearchResultsState(hasSearched = currentQuery.isNotBlank() || currentAdvancedQuery != null),
+    )
     val searchState = _searchState.asStateFlow()
 
     private var searchJob: Job? = null
@@ -144,10 +159,98 @@ class SearchViewModel @AssistedInject constructor(
         filters,
     ) { state, filters ->
         state.asListModels(filters.hideEmpty)
-    }.stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, listOf(LoadingState))
+    }.stateIn(
+        viewModelScope + Dispatchers.Default,
+        SharingStarted.Eagerly,
+        if (currentQuery.isNotBlank() || currentAdvancedQuery != null) listOf(LoadingState) else emptyList(),
+    )
 
     init {
+        if (currentQuery.isNotBlank() || currentAdvancedQuery != null) {
+            doSearch()
+        }
+    }
+
+    /**
+     * Runs a new extension search in-place on this ViewModel session (used by the unified frosted
+     * search overlay so submitting a query never navigates away to a separate page).
+     */
+    fun submitSearch(
+        query: String,
+        kind: SearchKind = SearchKind.SIMPLE,
+        advancedQuery: AdvancedSearchParams? = null,
+        filters: SearchFilters = _filters.value,
+        persistScope: Boolean = true,
+    ) {
+        val trimmed = query.trim()
+        val hasAdvanced = advancedQuery != null && (
+            !advancedQuery.title.isNullOrBlank() ||
+                !advancedQuery.tags.isNullOrBlank() ||
+                !advancedQuery.author.isNullOrBlank()
+            )
+        if (trimmed.isEmpty() && !hasAdvanced) return
+        val normalizedFilters = filters.normalized()
+        currentQuery = trimmed
+        currentKind = if (hasAdvanced) SearchKind.ADVANCED else kind
+        currentAdvancedQuery = if (hasAdvanced) advancedQuery else null
+        _filters.value = normalizedFilters
+        if (persistScope) {
+            appSettings.searchScopePrefs.save(normalizedFilters)
+        }
         doSearch()
+    }
+
+    /**
+     * Atomically applies updated [filters] and optional [advancedQuery] in a single operation so
+     * changing both scope and advanced fields triggers at most one search generation.
+     */
+    fun applyFiltersAndAdvanced(
+        filters: SearchFilters,
+        query: String,
+        advancedQuery: AdvancedSearchParams?,
+    ) {
+        val trimmed = query.trim()
+        val normalized = filters.normalized()
+        val hasAdvanced = advancedQuery != null && (
+            !advancedQuery.title.isNullOrBlank() ||
+                !advancedQuery.tags.isNullOrBlank() ||
+                !advancedQuery.author.isNullOrBlank()
+            )
+        val normalizedAdvanced = if (hasAdvanced) advancedQuery else null
+        val previousFilters = _filters.value
+        val scopeChanged = !previousFilters.hasSameSearchScope(normalized)
+        val queryChanged = currentQuery != trimmed || currentAdvancedQuery != normalizedAdvanced
+
+        _filters.value = normalized
+        appSettings.searchScopePrefs.save(normalized)
+
+        if (trimmed.isEmpty() && normalizedAdvanced == null) {
+            // Removing the last advanced criterion with blank text returns to idle suggestions.
+            if (currentQuery.isNotEmpty() || currentAdvancedQuery != null) {
+                cancelAndReset()
+            }
+            return
+        }
+        val preservedKind = if (currentKind == SearchKind.ADVANCED) SearchKind.SIMPLE else currentKind
+        val nextKind = if (normalizedAdvanced != null) SearchKind.ADVANCED else preservedKind
+        val kindChanged = currentKind != nextKind
+        currentQuery = trimmed
+        currentKind = nextKind
+        currentAdvancedQuery = normalizedAdvanced
+        if (scopeChanged || queryChanged || kindChanged) {
+            doSearch()
+        }
+    }
+
+    /** Cancels any in-flight source requests and returns this ViewModel to its idle state. */
+    fun cancelAndReset() {
+        searchJob?.cancel()
+        searchJob = null
+        searchGeneration++
+        currentQuery = ""
+        currentKind = SearchKind.SIMPLE
+        currentAdvancedQuery = null
+        _searchState.value = SearchResultsState(hasSearched = false)
     }
 
     fun getItems(ids: LongSet): Set<Content> {
@@ -196,17 +299,11 @@ class SearchViewModel @AssistedInject constructor(
     fun applyFilters(filters: SearchFilters) {
         val normalized = filters.normalized()
         val previous = _filters.value
-        val currentPresetId = appSettings.activeSourcePresetId.takeIf { it > 0L } ?: -1L
-        val scopeChanged = !previous.hasSameSearchScope(normalized) ||
-            currentPresetId != normalized.languagePresetId
+        val scopeChanged = !previous.hasSameSearchScope(normalized)
         _filters.value = normalized
-        if (currentPresetId != normalized.languagePresetId) {
-            appSettings.activeSourcePresetId = normalized.languagePresetId
-        }
-        if (appSettings.isSearchHideEmptySourcesEnabled != normalized.hideEmpty) {
-            appSettings.isSearchHideEmptySourcesEnabled = normalized.hideEmpty
-        }
-        if (scopeChanged) doSearch()
+        // Persist to the search scope only: the global browsing preset stays untouched.
+        appSettings.searchScopePrefs.save(normalized)
+        if (scopeChanged && (currentQuery.isNotBlank() || currentAdvancedQuery != null)) doSearch()
     }
 
     fun continueSearch() {
@@ -236,10 +333,12 @@ class SearchViewModel @AssistedInject constructor(
             it.copy(
                 isSearching = true,
                 isRefreshing = true,
+                hasSearched = true,
                 completedSources = 0,
                 totalSources = 0,
                 canSearchDisabledSources = !filters.pinnedOnly,
                 retryingSectionKeys = emptySet(),
+                retryTotal = 0,
             )
         }
         searchJob = launchLoadingJob(Dispatchers.Default) {
@@ -273,8 +372,7 @@ class SearchViewModel @AssistedInject constructor(
         _searchState.update {
             it.copy(
                 isSearching = true,
-                completedSources = 0,
-                totalSources = sections.size,
+                retryTotal = sections.size,
                 retryingSectionKeys = sections.mapTo(mutableSetOf()) { section -> section.sectionKey },
             )
         }
@@ -293,7 +391,6 @@ class SearchViewModel @AssistedInject constructor(
                             }
                             updateSearchState(generation) {
                                 it.withResult(result, section).copy(
-                                    completedSources = it.completedSources + 1,
                                     retryingSectionKeys = it.retryingSectionKeys - section.sectionKey,
                                 )
                             }
@@ -316,8 +413,13 @@ class SearchViewModel @AssistedInject constructor(
             },
         )
 
-    private fun currentFilters(): SearchFilters =
-        filters.value.copy(languagePresetId = appSettings.activeSourcePresetId).normalized()
+    /**
+     * The filters to search with. A pinned search preset (an explicit "All" or a concrete preset) wins over the global
+     * browsing preset; [SearchFilters.PRESET_FOLLOW_GLOBAL] resolves to it on every call.
+     */
+    private fun currentFilters(): SearchFilters = filters.value.copy(
+        languagePresetId = filters.value.resolveLanguagePresetId(appSettings.activeSourcePresetId),
+    ).normalized()
 
     private suspend fun resolveSources(filters: SearchFilters, includeDisabled: Boolean): List<ContentSource> {
         val sources = when {

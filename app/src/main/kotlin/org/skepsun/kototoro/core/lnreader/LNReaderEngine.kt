@@ -35,6 +35,7 @@ class LNReaderEngine(
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+    private val pluginStorage: LNReaderPluginStorage? = context?.let(::LNReaderPluginStorage)
 
     /**
      * Load a LNReader plugin and set up its execution environment.
@@ -65,6 +66,9 @@ class LNReaderEngine(
 
             // 5. Register native crypto helpers
             registerCryptoBridge(qjs)
+
+            // 5b. Persistent @libs/storage backing
+            registerStorageBridge(qjs, pluginId)
 
             // 6. Setup module system for plugins
             setupModuleSystem(qjs)
@@ -206,147 +210,9 @@ class LNReaderEngine(
      * Register global polyfills for missing QuickJs properties like URL, URLSearchParams, atob, btoa
      */
     private suspend fun registerGlobalPolyfills(qjs: QuickJs) {
+        qjs.evaluate<Any?>(LNREADER_URL_POLYFILL, "<url-polyfill>")
         qjs.evaluate<Any?>(
             """
-			// Setup URL API polyfill with comprehensive error handling
-			globalThis.URL = function(url, base) {
-				if (url === null || url === undefined) throw new Error('Invalid URL');
-				if (typeof url === 'object' && url.href) url = url.href;
-				url = String(url);
-				let fullUrl = url;
-				if (base && !url.match(/^[a-zA-Z]+:\/\//)) {
-					base = String(base);
-					if (url.startsWith('/')) {
-						const baseMatch = base.match(/^(https?:\/\/[^\/]+)/);
-						fullUrl = baseMatch ? baseMatch[1] + url : url;
-					} else if (url.startsWith('?')) {
-						const baseMatch = base.match(/^([^?#]+)/);
-						fullUrl = baseMatch ? baseMatch[1] + url : url;
-					} else if (url.startsWith('#')) {
-						const baseMatch = base.match(/^([^#]+)/);
-						fullUrl = baseMatch ? baseMatch[1] + url : url;
-					} else {
-						const match = base.match(/^(https?:\/\/[^\/]+)(.*)${'$'}/);
-						if (match) {
-							const origin = match[1];
-							let path = match[2] || '/';
-							if (path.indexOf('?') >= 0) path = path.substring(0, path.indexOf('?'));
-							if (path.indexOf('#') >= 0) path = path.substring(0, path.indexOf('#'));
-							path = path.substring(0, path.lastIndexOf('/') + 1);
-							fullUrl = origin + path + url;
-						} else {
-							fullUrl = base.endsWith('/') ? base + url : base + '/' + url;
-						}
-					}
-				}
-				// Resolve dot segments (. and ..)
-				let urlMatch = fullUrl.match(/^(https?:\/\/[^\/]+)(.*)${'$'}/);
-				if (urlMatch) {
-					let origin = urlMatch[1];
-					let pathAndRest = urlMatch[2] || '/';
-					let queryHash = '';
-					let qIdx = pathAndRest.indexOf('?');
-					let hIdx = pathAndRest.indexOf('#');
-					let splitIdx = qIdx >= 0 ? qIdx : (hIdx >= 0 ? hIdx : -1);
-					if (splitIdx >= 0) {
-						queryHash = pathAndRest.substring(splitIdx);
-						pathAndRest = pathAndRest.substring(0, splitIdx);
-					}
-					let segments = pathAndRest.split('/');
-					let resolved = [];
-					for (let seg of segments) {
-						if (seg === '.') continue;
-						if (seg === '..') {
-							if (resolved.length > 0 && resolved[resolved.length - 1] !== '') {
-								resolved.pop();
-							}
-						} else {
-							resolved.push(seg);
-						}
-					}
-					fullUrl = origin + resolved.join('/') + queryHash;
-				}
-				const match = fullUrl.match(/^(https?):\/\/([^/?#]+)(\/[^?#]*)?(\\?[^#]*)?(#.*)?${'$'}/);
-				if (!match) throw new Error('Invalid URL: ' + fullUrl);
-				
-				const protocol = match[1] || 'http';
-				const hostWithPort = match[2] || '';
-				const pathname = match[3] || '/';
-				const search = match[4] || '';
-				const hash = match[5] || '';
-				
-				const hostParts = (hostWithPort || '').split(':');
-				this.protocol = String(protocol) + ':';
-				this.host = String(hostWithPort);
-				this.hostname = String(hostParts[0] || '');
-				this.port = String(hostParts[1] || '');
-				this.pathname = String(pathname);
-				this.search = String(search);
-				this.hash = String(hash);
-				this.href = String(fullUrl);
-				this.origin = String(protocol) + '://' + String(hostWithPort);
-				this.toString = function() { return this.href; };
-				this.toJSON = function() { return this.href; };
-			};
-			
-			// Setup URLSearchParams
-			globalThis.URLSearchParams = function(init) {
-				this.params = {};
-				if (typeof init === 'string') {
-					const query = init.startsWith('?') ? init.substring(1) : init;
-					if (query) {
-						query.split('&').forEach(function(pair) {
-							const parts = pair.split('=');
-							const key = decodeURIComponent(parts[0]);
-							const value = parts[1] ? decodeURIComponent(parts[1]) : '';
-							if (!this.params[key]) this.params[key] = [];
-							this.params[key].push(value);
-						}.bind(this));
-					}
-				} else if (init && typeof init === 'object') {
-					for (const key in init) {
-						if (init.hasOwnProperty(key)) this.params[key] = [String(init[key])];
-					}
-				}
-				this.append = function(key, value) {
-					if (!this.params[key]) this.params[key] = [];
-					this.params[key].push(String(value));
-				};
-				this.delete = function(key) { delete this.params[key]; };
-				this.get = function(key) { return this.params[key] ? this.params[key][0] : null; };
-				this.getAll = function(key) { return this.params[key] || []; };
-				this.has = function(key) { return key in this.params; };
-				this.set = function(key, value) { this.params[key] = [String(value)]; };
-				this.toString = function() {
-					const parts = [];
-					for (const key in this.params) {
-						if (this.params.hasOwnProperty(key)) {
-							this.params[key].forEach(function(value) {
-								parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));
-							});
-						}
-					}
-					return parts.join('&');
-				};
-				this.entries = function() {
-					const entries = [];
-					for (const key in this.params) {
-						if (this.params.hasOwnProperty(key)) {
-							this.params[key].forEach(function(value) { entries.push([key, value]); });
-						}
-					}
-					return entries;
-				};
-				this.keys = function() { return Object.keys(this.params); };
-				this.values = function() {
-					const values = [];
-					for (const key in this.params) {
-						if (this.params.hasOwnProperty(key)) values.push(...this.params[key]);
-					}
-					return values;
-				};
-			};
-			
 			if (typeof globalThis.atob === 'undefined') {
 				globalThis.atob = function(str) {
 					const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
@@ -538,6 +404,112 @@ class LNReaderEngine(
     }
 
     /**
+     * Port of LNReader's `@libs/pluginError` so plugins can classify blocked / missing responses.
+     */
+    private fun getPluginErrorLibrary(): String = """
+(function() {
+	var PluginError = {
+		Captcha: 'Captcha error, please open in webview',
+		Cloudflare: 'Cloudflare is blocking requests. Try again later.',
+		RateLimited: 'Too many requests (429). Please try again later.',
+		NotFound: 'Content not found (404), it may have been removed from this source.',
+		NovelNotFound: 'Novel not found (404), it may have been removed from this source.',
+		ChapterNotFound: 'Chapter not found (404), it may have been removed from this source.',
+		AuthRequired: 'Authentication required. Please log in via WebView.',
+		EmptyContent: 'No readable content was found.',
+		InvalidResponse: 'Invalid response from source.',
+		NetworkError: 'Could not reach site, please try to open in webview.'
+	};
+	var STATUS_TO_CODE = {
+		401: PluginError.AuthRequired, 403: PluginError.Cloudflare, 404: PluginError.NotFound,
+		429: PluginError.RateLimited, 503: PluginError.Cloudflare
+	};
+	var CHALLENGE_TITLES = ['bot verification', 'you are being redirected...', 'un instant...', 'one moment...',
+		'just a moment...', 'redirecting...', 'attention required! | cloudflare'];
+	function hostBase(url) {
+		var m = String(url || '').match(/^https?:\/\/([^/?#]+)/i);
+		var host = (m ? m[1] : '').toLowerCase().replace(/^www\./, '');
+		if (!host) return '';
+		var parts = host.split('.');
+		if (parts.length > 1) parts.pop();
+		return parts.join('.');
+	}
+	function createPluginError(code, options) {
+		var error = new Error((options && options.message) || code);
+		error.name = 'PluginError';
+		error.code = code;
+		if (options && options.status !== undefined) error.status = options.status;
+		if (options && options.url) error.url = options.url;
+		return error;
+	}
+	function httpError(status, message, url) {
+		var code = STATUS_TO_CODE[status] || PluginError.NetworkError;
+		var fallback = code === PluginError.NetworkError && status
+			? 'Could not reach site (' + status + '), please try to open in webview.' : code;
+		return createPluginError(code, { status: status, message: message || fallback, url: url });
+	}
+	function checkResponse(response, options) {
+		if (response.ok || (options && options.search && response.status === 404)) return response;
+		if (response.status === 404 && options && options.notFoundCode) {
+			throw createPluginError(options.notFoundCode, {
+				status: response.status, message: options.message, url: response.url || undefined
+			});
+		}
+		throw httpError(response.status, options && options.message, response.url || undefined);
+	}
+	function isChallengeHtml(html, requestUrl, responseUrl) {
+		if (requestUrl && responseUrl) {
+			var a = hostBase(requestUrl), b = hostBase(responseUrl);
+			if (a && b && a !== b) return true;
+		}
+		var t = String(html || '').match(/<title[^>]*>([^<]*)<\/title>/i);
+		var title = t ? t[1].trim().toLowerCase() : '';
+		if (!title) return false;
+		return CHALLENGE_TITLES.indexOf(title) !== -1 || /\bcloudflare\b/i.test(title);
+	}
+	function assertNoChallenge(html, requestUrl, responseUrl, message) {
+		if (isChallengeHtml(html, requestUrl, responseUrl)) {
+			throw createPluginError(PluginError.Captcha, { status: 403, message: message, url: responseUrl || requestUrl });
+		}
+	}
+	function isPluginError(error) {
+		if (!(error instanceof Error)) return false;
+		var code = error.code;
+		return typeof code === 'string' && Object.keys(PluginError).some(function(k) { return PluginError[k] === code; });
+	}
+	return { PluginError: PluginError, createPluginError: createPluginError, httpError: httpError,
+		checkResponse: checkResponse, isChallengeHtml: isChallengeHtml, assertNoChallenge: assertNoChallenge,
+		isPluginError: isPluginError };
+})()
+    """.trimIndent()
+
+    /**
+     * Native side of `@libs/storage`: raw JSON items keyed per plugin, persisted in [LNReaderPluginStorage].
+     * Expiry and (de)serialisation stay in JS, which is where LNReader implements them.
+     */
+    private fun registerStorageBridge(qjs: QuickJs, pluginId: String) {
+        val store = pluginStorage
+        qjs.defineBinding("__lnStorageGet", FunctionBinding<String?> { args ->
+            val key = args.getOrNull(0) as? String ?: return@FunctionBinding null
+            store?.getRaw(pluginId, key)
+        })
+        qjs.defineBinding("__lnStorageSet", FunctionBinding<String?> { args ->
+            val key = args.getOrNull(0) as? String ?: return@FunctionBinding null
+            val item = args.getOrNull(1) as? String ?: return@FunctionBinding null
+            store?.setRaw(pluginId, key, item)
+            null
+        })
+        qjs.defineBinding("__lnStorageDelete", FunctionBinding<String?> { args ->
+            val key = args.getOrNull(0) as? String ?: return@FunctionBinding null
+            store?.delete(pluginId, key)
+            null
+        })
+        qjs.defineBinding("__lnStorageKeys", FunctionBinding<String?> { _ ->
+            org.json.JSONArray(store?.keys(pluginId).orEmpty()).toString()
+        })
+    }
+
+    /**
      * Setup module stubs for common LNReader require imports.
      */
     private suspend fun setupModuleSystem(qjs: QuickJs) {
@@ -550,10 +522,72 @@ class LNReaderEngine(
 			globalThis.cheerio = ${getNativeCheerioBridge()};
 			globalThis.htmlparser2 = ${getHtmlParser2Library()};
 			
+			// publicUrl via the plugin's own resolveUrl(path, isNovel), when it declares one.
+			globalThis.__lnPublicUrl = function(plugin, path, isNovel) {
+				try {
+					if (plugin && typeof plugin.resolveUrl === 'function' && path) {
+						var r = plugin.resolveUrl(String(path), isNovel);
+						if (typeof r === 'string' && r) return r;
+					}
+				} catch (e) {}
+				return undefined;
+			};
+			globalThis.__lnWithPublicUrl = function(plugin, items) {
+				if (!Array.isArray(items)) return items;
+				return items.map(function(item) {
+					if (!item || typeof item !== 'object') return item;
+					var u = globalThis.__lnPublicUrl(plugin, item.path, true);
+					return u ? Object.assign({}, item, { publicUrl: u }) : item;
+				});
+			};
+			// The plugin's declared imageRequestInit.headers as a flat string map ('referrer' is treated as Referer).
+			globalThis.__lnImageHeaders = function(plugin) {
+				var out = {};
+				try {
+					var h = plugin && plugin.imageRequestInit && plugin.imageRequestInit.headers;
+					if (h && typeof h.forEach === 'function' && typeof h.get === 'function') {
+						h.forEach(function(v, k) { out[String(k)] = String(v); });
+					} else if (h && typeof h === 'object') {
+						Object.keys(h).forEach(function(k) { if (h[k] != null) out[k] = String(h[k]); });
+					}
+				} catch (e) {}
+				return out;
+			};
 			globalThis.__libs_novelStatus = ${getNovelStatusLibrary()};
 			globalThis.__libs_filterInputs = ${getFilterInputsLibrary()};
 			globalThis.__libs_dayjs = ${getDayjsLibrary()};
 			globalThis.__libs_aes = ${getAesLibrary()};
+			globalThis.__libs_pluginError = ${getPluginErrorLibrary()};
+			globalThis.__libs_storage = (function() {
+				function read(key, raw) {
+					var s = __lnStorageGet(String(key));
+					if (!s) return undefined;
+					var item;
+					try { item = JSON.parse(s); } catch (e) { return undefined; }
+					if (item.expires && Date.now() > item.expires) {
+						__lnStorageDelete(String(key));
+						return undefined;
+					}
+					return raw ? item : item.value;
+				}
+				var storage = {
+					set: function(key, value, expires) {
+						var item = {
+							created: new Date().toISOString(),
+							value: value,
+							expires: expires instanceof Date ? expires.getTime() : expires
+						};
+						__lnStorageSet(String(key), JSON.stringify(item));
+					},
+					get: read,
+					delete: function(key) { __lnStorageDelete(String(key)); },
+					getAllKeys: function() { return JSON.parse(__lnStorageKeys() || '[]'); },
+					clearAll: function() { this.getAllKeys().forEach(function(k) { __lnStorageDelete(k); }); }
+				};
+				// WebView-captured storage has no equivalent here; same "nothing captured" answer LNReader gives.
+				var web = { get: function() { return undefined; } };
+				return { storage: storage, localStorage: web, sessionStorage: web };
+			})();
 			
 			// Module stubs for LNReader plugin imports
 			if (typeof globalThis.require === 'undefined') {
@@ -561,34 +595,51 @@ class LNReaderEngine(
 					console.log('REQUIRE:', name);
 					if (name === '@libs/fetch') return {
 						fetchApi: function(url, options) { return globalThis.fetch(url, options); },
-						fetchText: function(url, options) { return globalThis.fetch(url, options).then(function(res) { return res.text(); }); },
+						// Mirrors LNReader: '' on any failure / non-2xx, optional charset for legacy sites.
+						fetchText: function(url, options, encoding) {
+							var init = Object.assign({}, options || {});
+							if (encoding) init.__responseCharset = encoding;
+							return globalThis.fetch(url, init).then(function(res) {
+								return res.ok ? res.text() : '';
+							}).catch(function() { return ''; });
+						},
 						fetchProto: function(protoInit, url, options) { return globalThis.fetchProto(protoInit, url, options); },
+						fetchViaWebview: function() {
+							return Promise.reject(new Error('fetchViaWebview is not supported in Kototoro. Open the source in the in-app browser instead.'));
+						},
 						fetchFile: function(url) { return globalThis.fetch(url).then(function(res) { return res.text(); }); }
 					};
 					if (name === '@libs/novelStatus') return globalThis.__libs_novelStatus;
 					if (name === '@libs/filterInputs') return globalThis.__libs_filterInputs;
 					if (name === '@libs/aes') return globalThis.__libs_aes;
 					
-					if (name === '@libs/storage') return {
-						storage: { get: function(key) { return null; }, set: function(key, value) {}, delete: function(key) {} },
-						get: function(key) { return null; },
-						set: function(key, value) {},
-						delete: function(key) {}
+					if (name === '@libs/storage') return globalThis.__libs_storage;
+					if (name === '@libs/defaultCover') return {
+						defaultCover: 'https://github.com/lnreader/lnreader-plugins/blob/master/public/static/coverNotAvailable.webp?raw=true'
 					};
-					if (name === '@libs/defaultCover') return { defaultCover: '' };
-					if (name === '@libs/isAbsoluteUrl') return {
+					if (name === '@libs/isAbsoluteUrl' || name === '@libs/isUrlAbsolute') return {
 						isUrlAbsolute: function(url) {
-							if (!url) return false;
-							return /^https?:\/\//i.test(url);
+							if (url) {
+								if (url.indexOf('//') === 0) return true;
+								if (url.indexOf('://') === -1) return false;
+								if (url.indexOf('.') === -1) return false;
+								if (url.indexOf('/') === -1) return false;
+								if (url.indexOf(':') > url.indexOf('/')) return false;
+								if (url.indexOf('://') < url.indexOf('.')) return true;
+							}
+							return false;
 						}
 					};
-					if (name === '@libs/isUrlAbsolute') return {
-						isUrlAbsolute: function(url) {
-							if (!url) return false;
-							return /^https?:\/\//i.test(url);
-						}
+					if (name === 'urlencode') return {
+						encode: function(str) { return encodeURIComponent(String(str)); },
+						decode: function(str) { try { return decodeURIComponent(String(str)); } catch (e) { return String(str); } }
 					};
-					
+					if (name === '@libs/utils') return {
+						utf8ToBytes: function(str) { return new TextEncoder().encode(String(str)); },
+						bytesToUtf8: function(bytes) { return new TextDecoder().decode(bytes); }
+					};
+					if (name === '@libs/pluginError') return globalThis.__libs_pluginError;
+
 					if (name === 'htmlparser2') return globalThis.htmlparser2;
 					if (name === 'cheerio') return globalThis.cheerio;
 					if (name === 'dayjs') return globalThis.__libs_dayjs;
@@ -845,6 +896,19 @@ class LNReaderEngine(
                             else if (subSel.isNotEmpty() && !prev.`is`(subSel)) org.jsoup.select.Elements()
                             else org.jsoup.select.Elements(prev)
                         }
+                        selector.startsWith("__nextUntil__") || selector.startsWith("__prevUntil__") -> {
+                            // cheerio nextUntil/prevUntil: following/preceding siblings up to (not including)
+                            // the first one matching the selector, or all of them when nothing matches.
+                            val forward = selector.startsWith("__nextUntil__")
+                            val stopSel = selector.substringAfter("__", "").substringAfter("__").removePrefix(":")
+                            val result = org.jsoup.select.Elements()
+                            var sib = if (forward) parent.nextElementSibling() else parent.previousElementSibling()
+                            while (sib != null && (stopSel.isEmpty() || !sib.`is`(stopSel))) {
+                                result.add(sib)
+                                sib = if (forward) sib.nextElementSibling() else sib.previousElementSibling()
+                            }
+                            result
+                        }
                         selector.startsWith("__nextAll__") -> {
                             val subSel = selector.substringAfter("__nextAll__").removePrefix(":")
                             val allSibs = parent.parent()?.children() ?: org.jsoup.select.Elements()
@@ -919,17 +983,17 @@ class LNReaderEngine(
                         if (wt.contains("\n")) wt else selection.text()
                     }
 
+                    // cheerio's attr() reads any attribute of the first match.
+                    val firstAttrs = JsonObject(
+                        selection.firstOrNull()?.attributes()?.associate { it.key to JsonPrimitive(it.value) }.orEmpty()
+                    )
+
                     val resultJson = """
 						{
 							"text": ${json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(selText))},
 							"html": ${json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(selection.html()))},
-							"attrs": {
-								"href": ${json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(selection.attr("href")))},
-								"src": ${json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(selection.attr("src")))},
-								"class": ${json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(selection.attr("class")))},
-								"id": ${json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(selection.attr("id")))}
-							},
-							"items": [${resultItems.joinToString(",")}]
+							"attrs": ${json.encodeToString(JsonObject.serializer(), firstAttrs)},
+							"items":[${resultItems.joinToString(",")}]
 						}
                     """.trimIndent()
 
@@ -968,7 +1032,24 @@ class LNReaderEngine(
 					const docIdStr = globalThis.__nativeCheerio('parse', html);
 					const docId = parseInt(docIdStr);
 					
+					// Bumped on every DOM write so that older selections stop answering from their query-time text.
+					let domVersion = 0;
+
+					// The single-node selection handed to each/map/filter callbacks.
+					function wrapNode(item) {
+						const wrapper = createSelection(parseInt(item.id), {
+							items: [item], text: item.text, html: item.html, attrs: item.attrs || {}
+						});
+						wrapper.nodeType = item.type === 'text' ? 3 : (item.type === 'comment' ? 8 : 1);
+						return wrapper;
+					}
+
 					function createSelection(parentId, result) {
+						const createdVersion = domVersion;
+						function markMutated() {
+							result._mutated = true;
+							domVersion++;
+						}
 						function parseQuery(targetId, selector) {
 							const resultStr = globalThis.__nativeCheerio('query', targetId, selector || '');
 							let r = {items:[]};
@@ -996,13 +1077,15 @@ class LNReaderEngine(
 										});
 									}
 									result.text = String(val);
+									markMutated();
 									return this;
 								}
-								if (result._mutated) {
-									if (result.items && result.items.length === 1) {
-										return globalThis.__nativeCheerio('query', result.items[0].id, '__text__') || '';
-									}
-									return globalThis.__nativeCheerio('query', parentId, '__text__') || '';
+								if (result._mutated || createdVersion !== domVersion) {
+									return (result.items || []).map(function(item) {
+										// Text and comment nodes from contents() have no element to query.
+										if (item.type && item.type !== 'tag') return item.data || '';
+										return globalThis.__nativeCheerio('query', item.id, '__text__') || '';
+									}).join('');
 								}
 								if (result.text !== undefined) return result.text;
 								if (result.items && result.items.length > 0) {
@@ -1045,6 +1128,7 @@ class LNReaderEngine(
 										});
 									}
 									result.html = String(val);
+									markMutated();
 									return this;
 								}
 								if (result.html !== undefined) return result.html;
@@ -1055,7 +1139,7 @@ class LNReaderEngine(
 							},
 							replaceWith: function(content) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									const valStr = typeof content === 'function' ? '' : String(content !== undefined ? content : '');
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'replaceWith', valStr);
@@ -1065,7 +1149,7 @@ class LNReaderEngine(
 							},
 							before: function(content) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									const valStr = String(content !== undefined ? content : '');
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'before', valStr);
@@ -1075,7 +1159,7 @@ class LNReaderEngine(
 							},
 							after: function(content) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									const valStr = String(content !== undefined ? content : '');
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'after', valStr);
@@ -1085,7 +1169,7 @@ class LNReaderEngine(
 							},
 							append: function(content) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									const valStr = String(content !== undefined ? content : '');
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'append', valStr);
@@ -1095,7 +1179,7 @@ class LNReaderEngine(
 							},
 							prepend: function(content) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									const valStr = String(content !== undefined ? content : '');
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'prepend', valStr);
@@ -1105,7 +1189,7 @@ class LNReaderEngine(
 							},
 							empty: function() {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'empty', '');
 									});
@@ -1114,7 +1198,7 @@ class LNReaderEngine(
 							},
 							wrap: function(content) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									const valStr = String(content !== undefined ? content : '');
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'wrap', valStr);
@@ -1124,7 +1208,7 @@ class LNReaderEngine(
 							},
 							unwrap: function() {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									result.items.forEach(function(item) {
 										globalThis.__nativeCheerio('mutate', item.id, 'unwrap', '');
 									});
@@ -1236,6 +1320,20 @@ class LNReaderEngine(
 								const q = subSel ? ('__nextAll__:' + subSel) : '__nextAll__';
 								return createSelection(docId, parseQuery(result.items[0].id, q));
 							},
+							nextUntil: function(stopSel) {
+								if (!result.items || result.items.length === 0) return createSelection(parentId, {items:[]});
+								return createSelection(docId, parseQuery(result.items[0].id, '__nextUntil__:' + (stopSel || '')));
+							},
+							prevUntil: function(stopSel) {
+								if (!result.items || result.items.length === 0) return createSelection(parentId, {items:[]});
+								return createSelection(docId, parseQuery(result.items[0].id, '__prevUntil__:' + (stopSel || '')));
+							},
+							toString: function() {
+								if (!result.items) return '';
+								return result.items.map(function(item) {
+									return globalThis.__nativeCheerio('outerHtml', item.id) || '';
+								}).join('');
+							},
 							prev: function(subSel) {
 								if (!result.items || result.items.length === 0) return createSelection(parentId, {items:[]});
 								const q = subSel ? ('__prev__:' + subSel) : '__prev__';
@@ -1270,7 +1368,7 @@ class LNReaderEngine(
 							},
 							remove: function(subSel) {
 								if (result.items) {
-									result._mutated = true;
+									markMutated();
 									result.items.forEach(function(item) {
 										if (!subSel || globalThis.__nativeCheerio('query', item.id, '__is__:' + subSel) === 'true') {
 											globalThis.__nativeCheerio('mutate', item.id, 'remove', '');
@@ -1311,8 +1409,7 @@ class LNReaderEngine(
 							each: function(callback) {
 								if (result.items) {
 									result.items.forEach(function(item, index) {
-										const elId = parseInt(item.id);
-										const itemObj = createSelection(elId, item);
+										const itemObj = wrapNode(item);
 										callback.call(itemObj, index, itemObj);
 									});
 								}
@@ -1323,8 +1420,7 @@ class LNReaderEngine(
 								if (typeof callback === 'function') {
 									const results = [];
 									result.items.forEach(function(item, index) {
-										const elId = parseInt(item.id);
-										const itemObj = createSelection(elId, item);
+										const itemObj = wrapNode(item);
 										if (callback.call(itemObj, index, itemObj)) {
 											results.push(item);
 										}
@@ -1343,8 +1439,7 @@ class LNReaderEngine(
 								const results = [];
 								if (result.items) {
 									result.items.forEach(function(item, index) {
-										const elId = parseInt(item.id);
-										const itemObj = createSelection(elId, item);
+										const itemObj = wrapNode(item);
 										const value = callback.call(itemObj, index, itemObj);
 										if (value !== null && value !== undefined) {
 											results.push(value);

@@ -2,6 +2,8 @@ package org.skepsun.kototoro.main.ui.navigation3
 
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
@@ -10,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import org.skepsun.kototoro.core.ui.compose.GlassDetailsMotion
 import org.skepsun.kototoro.main.ui.compose.MainNavigationMotion
 
 /**
@@ -94,6 +97,21 @@ internal object KototoroMotionCatalog {
         },
     )
 
+    // Keep the list stationary and alive under the details backdrop. The child visibility
+    // transition supplies the clock, including during interactive Back.
+    private fun stationary(scope: AnimatedContentTransitionScope<*>): ContentTransform = with(scope) {
+        EnterTransition.None togetherWith ExitTransition.KeepUntilTransitionsFinished
+    }
+
+    fun glassDetails(motion: GlassDetailsMotion): KototoroMotionPreset =
+        if (motion.reduced) reducedReveal else stagedReveal
+
+    private val stagedReveal = preset(enter = ::stationary, pop = ::stationary)
+    private val reducedReveal = preset(
+        enter = { EnterTransition.None togetherWith ExitTransition.None },
+        pop = { EnterTransition.None togetherWith ExitTransition.None },
+    )
+
     private val fade: FiniteAnimationSpec<Float> = tween(MainNavigationMotion.FadeMillis, easing = LinearEasing)
 
     // Sibling / space switches: crossfade with a barely visible depth hint.
@@ -156,6 +174,8 @@ internal object KototoroMotionCatalog {
     // Entity expansion: cover hero / shared bounds do the heavy lifting (they live
     // inside the content); the scene itself only applies a shallow depth + Z
     // expansion so it never fights the hero with a full page turn.
+    // Details is above its origin on push and pop. Fading just that foreground
+    // blends the scenes without compositing the entire list into another alpha layer.
     private val heroExpand = preset(
         enter = { scope ->
             scope.slideIntoContainer(
@@ -173,7 +193,7 @@ internal object KototoroMotionCatalog {
                 ) + scaleOut(
                     targetScale = MainNavigationMotion.HeroBackScale,
                     animationSpec = tween(MainNavigationMotion.HeroMillis, easing = LinearEasing),
-                ) + fadeOut(fade)
+                )
                 )
         },
         pop = { scope ->
@@ -184,7 +204,7 @@ internal object KototoroMotionCatalog {
             ) + scaleIn(
                 initialScale = MainNavigationMotion.HeroBackScale,
                 animationSpec = tween(MainNavigationMotion.HeroMillis, easing = LinearEasing),
-            ) + fadeIn(fade) togetherWith (
+            ) togetherWith (
                 scope.slideOutOfContainer(
                     towards = AnimatedContentTransitionScope.SlideDirection.Right,
                     animationSpec = tween(MainNavigationMotion.HeroMillis, easing = LinearEasing),

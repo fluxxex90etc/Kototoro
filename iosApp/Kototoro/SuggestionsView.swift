@@ -24,6 +24,8 @@ struct SuggestionsView: View {
     @AppStorage("list.gridSize.suggestions") private var gridSize = ContentGridSize.legacyDefault
     @AppStorage("suggestions.updatedAt") private var updatedAt = 0.0
     @AppStorage("suggestions.configuration") private var savedConfiguration = ""
+    /// Android's key: the genres the last successful run asked for, reused until a refresh is requested.
+    @AppStorage("suggestions_rotation_seed") private var rotationSeed = 0
     @State private var items: [IosSourceContent] = []
     @State private var loading = false
     @State private var error: String?
@@ -33,17 +35,31 @@ struct SuggestionsView: View {
     @State private var cancellation: IosCancellation?
     @State private var direction = "ALL"
 
-    private var candidates: [IosSource] {
+    private var candidates: [IosSource] { Self.candidates(sources) }
+    private var settings: IosSuggestionSettings {
+        Self.settings(excludeNsfw: !showAdult || excludeAdult, preferredTags: preferredTags, excludedTags: excludedTags,
+                      preferredSources: preferredSources, excludedSources: excludedSources,
+                      language: recommendationLanguage, languageOnly: recommendationLanguageOnly,
+                      communityEnabled: communityEnabled, weighSources: weighSources)
+    }
+
+    /// Enabled online sources: the pool suggestions are generated from and their cache is read against.
+    static func candidates(_ sources: SourcesModel) -> [IosSource] {
         sources.sources.filter { $0.kind != "local" && sources.isEnabled($0) }
     }
-    private var settings: IosSuggestionSettings {
-        IosSuggestionSettings(excludeNsfw: !showAdult || excludeAdult, preferredTags: preferredTags,
+
+    /// The stored preferences as the shared generator reads them; the browse home reads the same cache with these.
+    static func settings(excludeNsfw: Bool, preferredTags: String, excludedTags: String, preferredSources: String,
+                         excludedSources: String, language: String, languageOnly: Bool, communityEnabled: Bool,
+                         weighSources: Bool) -> IosSuggestionSettings {
+        IosSuggestionSettings(excludeNsfw: excludeNsfw, preferredTags: preferredTags,
                               excludedTags: excludedTags,
                               preferredSources: SourceFilterOption.decode(preferredSources).sorted(),
                               excludedSources: SourceFilterOption.decode(excludedSources).sorted(),
-                              language: recommendationLanguage, languageOnly: recommendationLanguageOnly,
+                              language: language, languageOnly: languageOnly,
                               systemLanguage: Locale.current.language.languageCode?.identifier ?? "en", communityEnabled: communityEnabled,
-                              weighSourcesByUse: weighSources)
+                              weighSourcesByUse: weighSources,
+                              globalTagBlacklist: TagFilterStore.shared.selected.sorted())
     }
     private var configuration: String {
         // JSON avoids collisions between user-entered tags and source identities; the timestamp is persistent.
@@ -73,10 +89,31 @@ struct SuggestionsView: View {
             (kind == nil || $0.mediaKind == kind) &&
                 (selected == "ALL" || $0.suggestionDirection == selected)
         }.map { content in
-            let reason = content.suggestionDirection == "COMMUNITY"
-                ? content.suggestionReason.map { String(localized: "因为你喜欢《\($0)》") } ?? String(localized: "社区推荐")
-                : nil
-            return ContentItem(content: content, subtitle: reason)
+            ContentItem(content: content, subtitle: Self.reason(content))
+        }
+    }
+
+    /// The genre a suggestion was asked for, named in the app's language.
+    static func reasonLabel(_ content: IosSourceContent) -> String? {
+        let localization = Bundle.main.preferredLocalizations.first ?? "en"
+        return content.suggestionReasonLabel(language: localization.hasPrefix("zh") ? "zh" : "en",
+                                             traditional: localization == "zh-Hant")
+    }
+
+    /// Android's reason line under each suggestion: why this work, by the list it came from. [strict] leaves out the
+    /// generic lines used when the stored suggestion names no genre or work, so only recorded evidence is shown.
+    static func reason(_ content: IosSourceContent, strict: Bool = false) -> String? {
+        let label = reasonLabel(content)
+        if strict && label == nil && ["TASTE", "EXPLORE"].contains(content.suggestionDirection) { return nil }
+        if strict && content.suggestionDirection == "COMMUNITY" && content.suggestionReason == nil { return nil }
+        switch content.suggestionDirection {
+        case "TASTE": return label.map { String(localized: "你常读 \($0)") } ?? String(localized: "与你的阅读口味相近")
+        case "EXPLORE": return label.map { String(localized: "试试 \($0)") } ?? String(localized: "走出熟悉的题材，试试新的故事。")
+        case "POPULAR": return String(localized: "来源热门")
+        case "NEW": return String(localized: "新作与近期更新")
+        case "COMMUNITY":
+            return content.suggestionReason.map { String(localized: "因为你喜欢《\($0)》") } ?? String(localized: "社区推荐")
+        default: return nil
         }
     }
 
@@ -84,6 +121,7 @@ struct SuggestionsView: View {
         page
             .task(id: taskIdentity) { await load(force: false) }
             .onChange(of: communityEnabled) { if !communityEnabled && direction == "COMMUNITY" { direction = "ALL" } }
+            .sensoryFeedback(.selection, trigger: direction)
             .onDisappear { cancellation?.cancel(); request = nil; loading = false }
             .sheet(isPresented: $editing) { SuggestionPreferencesView() }
             .sheet(item: $favouriteRequest) { request in FavouriteCategoriesView(contents: request.contents) }
@@ -94,19 +132,24 @@ struct SuggestionsView: View {
         let settings = self.settings
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                ScrollView(.horizontal) {
-                    HStack {
-                        directionButton("ALL", title: "为你推荐")
-                        directionButton("TASTE", title: "常读题材")
-                        directionButton("POPULAR", title: "热门榜")
-                        directionButton("NEW", title: "新作与更新")
-                        directionButton("EXPLORE", title: "换换口味")
-                        // Offered whenever the community is on; the tab explains itself while it has no picks yet.
-                        if communityEnabled {
-                            directionButton("COMMUNITY", title: "社区")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            directionButton("ALL", title: "为你推荐")
+                            directionButton("TASTE", title: "常读题材")
+                            directionButton("POPULAR", title: "热门榜")
+                            directionButton("NEW", title: "新作与更新")
+                            directionButton("EXPLORE", title: "换换口味")
+                            // Offered whenever the community is on; the tab explains itself while it has no picks yet.
+                            if communityEnabled {
+                                directionButton("COMMUNITY", title: "社区")
+                            }
                         }
-                    }.padding(.horizontal)
-                }.scrollIndicators(.hidden)
+                        .padding(.horizontal)
+                        .padding(.vertical, 2)
+                    }
+                }
+                .scrollClipDisabled()
                 if !spacesEnabled && ContentKindPicker.isShown(availableKinds) {
                     ContentKindPicker(selection: $pageKind, available: availableKinds).padding(.horizontal)
                 }
@@ -116,7 +159,7 @@ struct SuggestionsView: View {
                     } description: {
                         Text("根据收藏、阅读记录和偏好标签，从已启用的来源寻找作品。")
                     } actions: {
-                        Button("开启推荐") { enabled = true }.buttonStyle(.borderedProminent)
+                        Button("开启推荐") { enabled = true }.buttonStyle(.glassProminent)
                             .accessibilityIdentifier("suggestions.enable")
                     }
                 } else if candidates.filter({ !settings.excludedSources.contains($0.name) &&
@@ -170,6 +213,10 @@ struct SuggestionsView: View {
             }.padding(.vertical, 16)
         }
         .toolbar {
+            // Beside the back button, as on the browse, library and records pages: the list follows the space.
+            ToolbarItem(placement: .topBarLeading) {
+                if spacesEnabled { SpaceMenu() }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 ContentListModeMenu(mode: $mode, gridSize: $gridSize)
                 Button { editing = true } label: { Label("推荐偏好", systemImage: "slider.horizontal.3") }
@@ -203,28 +250,38 @@ struct SuggestionsView: View {
                 Date().timeIntervalSince1970 - updatedAt > Double(max(intervalHours - 1, 1)) * 60 * 60
             guard force || config != savedConfiguration || expired else { return }
             loading = true
+            // A requested refresh asks for other genres; every other run repeats the last successful one, as on Android.
+            let seed = force ? Int64(Date().timeIntervalSince1970 * 1000) : Int64(rotationSeed)
             let cancellation = IosCancellation()
             self.cancellation = cancellation
             _ = try await withTaskCancellationHandler {
                 try await database.suggestions.refresh(runtime: runtime, sources: allowed,
-                                                       settings: settings, cancellation: cancellation, manual: force)
+                                                       settings: settings, cancellation: cancellation, seed: seed)
             } onCancel: { cancellation.cancel() }
             guard !Task.isCancelled, request == token else { return }
             items = try await database.suggestions.items(sources: candidates, settings: settings)
             updatedAt = Date().timeIntervalSince1970
             savedConfiguration = config
+            rotationSeed = Int(seed)
         } catch {
             guard !Task.isCancelled, request == token else { return }
             self.error = error.localizedDescription
         }
     }
 
+    @ViewBuilder
     private func directionButton(_ value: String, title: LocalizedStringKey) -> some View {
-        Button { direction = value } label: { Text(title) }
-            .buttonStyle(.bordered)
-            .tint(direction == value ? .accentColor : .secondary)
-            .accessibilityAddTraits(direction == value ? .isSelected : [])
-            .accessibilityIdentifier("suggestion-direction:\(value)")
+        let selected = direction == value
+        let button = Button { withAnimation(.snappy) { direction = value } } label: {
+            Text(title).lineLimit(1)
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("suggestion-direction:\(value)")
+        if selected {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.glass)
+        }
     }
 }
 

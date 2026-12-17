@@ -22,11 +22,13 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.skepsun.kototoro.core.db.MangaDatabase
+import org.skepsun.kototoro.core.model.LocalVideoSource
 import org.skepsun.kototoro.core.parser.ContentDataRepository
 import org.skepsun.kototoro.core.parser.StoredContentIdentityResolver
 import org.skepsun.kototoro.core.prefs.AppSettings
@@ -118,6 +120,20 @@ class LocalDirectoryIndexTest {
     }
 
     @Test
+    fun downloadedArchiveKeepsRemoteIdentityAndLocalStorageUri() = runBlocking {
+        val remoteUrl = "https://example.org/manga/42"
+        val archive = createArchive(root, "Downloaded", remoteUrl)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", archive)
+        val file = checkNotNull(UniFile.fromUri(context, uri))
+        val local = LocalContentParser(file, context.cacheDir).getContent(withDetails = true)
+
+        assertEquals(42L, local.manga.id)
+        assertEquals(remoteUrl, local.manga.url)
+        assertEquals(remoteUrl, local.manga.publicUrl)
+        assertEquals(uri, local.toUri())
+    }
+
+    @Test
     fun contentUriArchiveScanningReleasesCopiesAndPreservesIdentity() = runBlocking {
         val directory = File(root, "scoped-copy-directory").apply { mkdirs() }
         val archive = createArchive(directory)
@@ -192,6 +208,33 @@ class LocalDirectoryIndexTest {
     }
 
     @Test
+    fun linkedVideoDirectoryIndexesOriginalEpisodesInNaturalOrder() = runBlocking {
+        assertTrue(repository.getList(0, null, null).isEmpty())
+        val directory = File(root, "Season directory").apply { mkdirs() }
+        val episode10 = File(directory, "Episode 10.mkv").apply { writeText("original ten") }
+        val episode2 = File(directory, "Episode 2.MKV").apply { writeText("original two") }
+        File(directory, "Episode 2.srt").writeText("subtitles")
+        settings.userSpecifiedVideoDirectoryUris = setOf(directory.toUri())
+
+        val item = repository.getList(0, null, null).single()
+        val details = repository.getDetails(item)
+        assertEquals(LocalVideoSource, item.source)
+        assertEquals(directory.toUri().toString(), db.getLocalContentIndexDao().findPath(item.id))
+        assertEquals(
+            listOf(episode2.toUri().toString(), episode10.toUri().toString()),
+            details.chapters.orEmpty().map { it.url },
+        )
+        assertEquals(details.chapters, index.get(item.id, withDetails = true)?.manga?.chapters)
+        assertFalse(File(directory, "index.json").exists())
+        assertFalse(repository.delete(item))
+
+        settings.userSpecifiedVideoDirectoryUris = emptySet()
+        assertTrue(repository.getList(0, null, null).isEmpty())
+        assertEquals("original two", episode2.readText())
+        assertEquals("original ten", episode10.readText())
+    }
+
+    @Test
     fun removingDirectoryDropsItsIndexButUnchangedRootsDoNotRescanOnEveryRead() = runBlocking {
         val directory = File(root, "picked-directory").apply { mkdirs() }
         settings.userSpecifiedContentDirectoryUris = setOf(directory.toUri())
@@ -210,7 +253,7 @@ class LocalDirectoryIndexTest {
         assertTrue("A removed directory must not leave stale entries", repository.getList(0, null, null).isEmpty())
     }
 
-    private fun createArchive(directory: File, embeddedTitle: String? = null): File {
+    private fun createArchive(directory: File, embeddedTitle: String? = null, remoteUrl: String? = null): File {
         val archive = File(directory, "Directory sample.cbz")
         val bitmap = Bitmap.createBitmap(32, 48, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
         try {
@@ -222,8 +265,9 @@ class LocalDirectoryIndexTest {
                     val metadata = org.json.JSONObject()
                         .put("id", 42)
                         .put("title", embeddedTitle)
-                        .put("url", archive.toUri().toString())
-                        .put("source", org.skepsun.kototoro.core.model.LocalMangaSource.name)
+                        .put("url", remoteUrl ?: archive.toUri().toString())
+                        .put("public_url", remoteUrl)
+                        .put("source", if (remoteUrl == null) org.skepsun.kototoro.core.model.LocalMangaSource.name else "TEST")
                         .put("tags", org.json.JSONArray())
                         .put("chapters", org.json.JSONObject())
                     zip.putNextEntry(ZipEntry("index.json"))

@@ -12,6 +12,7 @@ import org.skepsun.kototoro.core.dictionary.TranslationDictionaryRepository
 import org.skepsun.kototoro.reader.translate.data.ReaderTranslationTextCache
 import org.skepsun.kototoro.reader.translate.domain.OnnxReaderTranslationEngine
 import org.skepsun.kototoro.reader.translate.domain.ReaderTranslationCoordinator
+import org.skepsun.kototoro.reader.translate.domain.isRemoteTranslationAllowed
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -50,6 +51,8 @@ class NovelTranslationProcessor @Inject constructor(
             isAcceptableTranslation = ::isAcceptableTranslation,
             log = { msg -> if (settings.isReaderTranslationDebugLogsEnabled) Log.d(LOG_TAG, msg()) },
             oneLine = ::oneLine,
+            openAiTextDescription = "novel text",
+            openAiSingleTextHints = emptyList(),
         )
     }
 
@@ -88,7 +91,13 @@ class NovelTranslationProcessor @Inject constructor(
         targetLang: String,
         displayMode: NovelTranslationDisplayMode,
         bookKey: String? = null,
+        style: NovelTranslationStyle = NovelTranslationStyle.STANDARD,
+        customPrompt: String = "",
     ): Flow<NovelChapterTranslation> = flow {
+        if (!settings.isRemoteTranslationAllowed(isNovel = true)) {
+            Log.w(LOG_TAG, "translateChapterFlow skipped: remote translation endpoint not consented")
+            return@flow
+        }
         Log.d(LOG_TAG, "translateChapterFlow start: chapter=$chapterIndex, contentLength=${content.length}, source=$sourceLang, target=$targetLang")
         val paragraphs = NovelParagraphSplitter.split(content)
         Log.d(LOG_TAG, "Split into ${paragraphs.size} paragraphs")
@@ -99,6 +108,7 @@ class NovelTranslationProcessor @Inject constructor(
         }
         Log.d(LOG_TAG, "Filtered to ${textParagraphs.size} text paragraphs")
         val glossary = bookKey?.let { translationDictionaryRepository.get(it).pairs }.orEmpty()
+        val promptOptions = novelTranslationPromptOptions(style, customPrompt)
 
         val accumulated = mutableMapOf<Int, String>()
 
@@ -114,6 +124,7 @@ class NovelTranslationProcessor @Inject constructor(
                     sourceLang = sourceLang,
                     targetLang = targetLang,
                     glossary = glossary,
+                    promptOptions = promptOptions,
                     onDiscoveredPairs = { pairs ->
                         if (bookKey != null && pairs.isNotEmpty()) {
                             translationDictionaryRepository.mergeDiscoveredPairs(bookKey, pairs)

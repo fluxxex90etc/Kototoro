@@ -4,12 +4,18 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.skepsun.kototoro.mihon.compat.MihonRequestContext
+import org.skepsun.kototoro.mihon.compat.MihonSourceAddressOverride
+import org.skepsun.kototoro.parsers.model.ContentSource
 
 class ExternalExtensionManagerRuntime<ResultT, SuccessT, ErrorT, SourceT, WrappedSourceT>(
     private val context: Context,
@@ -53,10 +59,23 @@ class ExternalExtensionManagerRuntime<ResultT, SuccessT, ErrorT, SourceT, Wrappe
                 val results = loadResults(context)
                 val loadMs = SystemClock.elapsedRealtime() - loadStartedAt
                 val processed = processResults(results)
+                // A source whose extension was uninstalled must not keep redirecting its host.
+                sourceSnapshot.wrappedSourceById.forEach { (id, wrapped) ->
+                    if (id !in processed.wrappedSourceById) {
+                        (wrapped as? ContentSource)?.let(MihonSourceAddressOverride::forget)
+                    }
+                }
                 sourceSnapshot = SourceSnapshot(
                     sourceById = processed.sourceById,
                     wrappedSourceById = processed.wrappedSourceById,
                 )
+                // Install stored addresses now: covers and other saved URLs are requested before a
+                // source makes its first repository call.
+                processed.wrappedSourceById.values.forEach { wrapped ->
+                    (wrapped as? ContentSource)?.let { source ->
+                        MihonRequestContext.onSourceRegistered?.let { install -> runCatching { install(source) } }
+                    }
+                }
                 _installedExtensions.value = processed.successful
                 _failedExtensions.value = processed.failed
                 _changes.value++
@@ -85,8 +104,25 @@ class ExternalExtensionManagerRuntime<ResultT, SuccessT, ErrorT, SourceT, Wrappe
 
     private fun registerPackageObserver(loadAction: suspend () -> Unit) {
         if (isPackageObserverRegistered) return
+        // Broadcasts only request a reload: requests that arrive while one is pending (a burst of
+        // package events, or a batch update holding ExternalExtensionReloadGate) fold into one.
+        val reloadRequests = Channel<Unit>(Channel.CONFLATED)
         registerExternalExtensionPackageObserver(context) {
-            loadAction()
+            reloadRequests.trySend(Unit)
+        }
+        scope.launch {
+            ExternalExtensionReloadGate.forcedReloads.drop(1).collect {
+                reloadRequests.trySend(Unit)
+            }
+        }
+        scope.launch {
+            for (request in reloadRequests) {
+                delay(PACKAGE_RELOAD_DEBOUNCE_MS)
+                ExternalExtensionReloadGate.awaitOpen()
+                reloadRequests.tryReceive()
+                runCatching { loadAction() }
+                    .onFailure { Log.e("ExtensionRuntime", "$ecosystem package reload failed", it) }
+            }
         }
         isPackageObserverRegistered = true
     }
@@ -95,6 +131,10 @@ class ExternalExtensionManagerRuntime<ResultT, SuccessT, ErrorT, SourceT, Wrappe
         launch {
             loadAction()
         }
+    }
+
+    private companion object {
+        const val PACKAGE_RELOAD_DEBOUNCE_MS = 1_000L
     }
 
     private data class SourceSnapshot<SourceT, WrappedSourceT>(

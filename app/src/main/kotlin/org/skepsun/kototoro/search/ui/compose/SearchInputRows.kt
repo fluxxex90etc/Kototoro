@@ -228,6 +228,7 @@ internal fun SourceListTopActionsRow(
     onListModeChange: (ListMode) -> Unit,
     onGridSizeChange: (Int) -> Unit,
     onShowDisplayOptionsSheet: () -> Unit,
+    onJumpToPage: (() -> Unit)? = null,
 ) {
     val tokens = LocalInterfaceStyleTokens.current
     val controlSize = tokens.topBarButtonSize
@@ -277,6 +278,15 @@ internal fun SourceListTopActionsRow(
                 minWidth = 532.dp,
             ),
         ) + listOfNotNull(
+            onJumpToPage?.let {
+                TopBarActionItem(
+                    key = "jump_to_page",
+                    icon = painterResource(R.drawable.ic_filter_menu),
+                    label = stringResource(R.string.source_jump_to_page),
+                    onClick = it,
+                    overflowOnly = true,
+                )
+            },
             TopBarActionItem(
                 key = "reset",
                 icon = rememberVectorPainter(Icons.Default.Clear),
@@ -364,11 +374,17 @@ internal fun QuickFilterPinnedRow(
     activeQuery: String?,
     onClearActiveQuery: () -> Unit,
     onQuickFilterOptionClick: (ListFilterOption) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     LazyRow(
-        contentPadding = PaddingValues(horizontal = CompactTopBarHorizontalPadding, vertical = 4.dp),
+        contentPadding = PaddingValues(
+            start = CompactTopBarHorizontalPadding,
+            top = SearchPinnedRowTopPadding,
+            end = CompactTopBarHorizontalPadding,
+            bottom = SearchPinnedRowBottomPadding,
+        ),
         horizontalArrangement = Arrangement.spacedBy(CompactTopBarItemSpacing),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         activeQuery?.takeIf { it.isNotBlank() }?.let { query ->
             item(key = "active_query") {
@@ -422,12 +438,18 @@ internal fun SourceTagsPinnedRow(
     activeQuery: String?,
     onClearActiveQuery: () -> Unit,
     onToggleTag: (ContentTag, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     if (tags.isEmpty() && activeQuery.isNullOrBlank()) return
     LazyRow(
-        contentPadding = PaddingValues(horizontal = CompactTopBarHorizontalPadding, vertical = 4.dp),
+        contentPadding = PaddingValues(
+            start = CompactTopBarHorizontalPadding,
+            top = SearchPinnedRowTopPadding,
+            end = CompactTopBarHorizontalPadding,
+            bottom = SearchPinnedRowBottomPadding,
+        ),
         horizontalArrangement = Arrangement.spacedBy(CompactTopBarItemSpacing),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         activeQuery?.takeIf { it.isNotBlank() }?.let { query ->
             item(key = "active_query") {

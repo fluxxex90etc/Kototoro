@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.animateIntSizeAsState
@@ -30,13 +31,17 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -45,6 +50,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -54,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
@@ -75,11 +82,16 @@ import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassBackdrop
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
 import org.skepsun.kototoro.core.ui.theme.LocalAmoledTheme
 import org.skepsun.kototoro.core.ui.theme.LocalInterfaceStyle
+import org.skepsun.kototoro.core.ui.continuebar.FloatingContinueBarMetrics
+import org.skepsun.kototoro.core.ui.continuebar.resolveContinueBarOuterGeometry
+import org.skepsun.kototoro.core.ui.continuebar.resolveExpandedContinueBarHeightDp
 import org.skepsun.kototoro.core.ui.glass.GlassComponentRole
 import org.skepsun.kototoro.core.ui.glass.GlassDefaults
 import org.skepsun.kototoro.core.ui.glass.GlassSurface
+import org.skepsun.kototoro.core.ui.glass.GlassSurfaceRoute
 import org.skepsun.kototoro.core.ui.glass.GlassStyle
 import org.skepsun.kototoro.core.ui.glass.backdropSurfaceAlpha
+import org.skepsun.kototoro.core.ui.glass.currentGlassSurfaceRoute
 import org.skepsun.kototoro.core.ui.glass.rememberGlassPrefsOrFallback
 import org.skepsun.kototoro.core.ui.theme.isDarkTheme
 import org.skepsun.kototoro.core.util.FoldableUtils
@@ -96,7 +108,9 @@ import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightStyle
 import com.kyant.backdrop.shadow.InnerShadow
 import coil3.compose.rememberAsyncImagePainter
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Gap between the tablet's vertical bar and the screen edges. */
 internal val TabletVerticalBarEdgeGap = 10.dp
@@ -134,6 +148,9 @@ fun KototoroBottomNav(
     railHeaderContent: (@Composable () -> Unit)? = null,
     railActionsContent: (@Composable () -> Unit)? = null,
     adjacentAction: (@Composable () -> Unit)? = null,
+    floatingAccessory: (@Composable (collapseProgressProvider: () -> Float, expandedBarWidthPxProvider: () -> Int) -> Unit)? = null,
+    floatingAccessoryCollapseProgress: (() -> Float)? = null,
+    onNavBarHeightMeasured: ((Int) -> Unit)? = null,
 ) {
     val navState by state.collectAsStateWithLifecycle()
     val clickPulses = remember { mutableStateMapOf<Int, Int>() }
@@ -317,10 +334,172 @@ fun KototoroBottomNav(
             accessory = adjacentAction,
         )
     } else if (isFloating) {
-        BoxWithConstraints(
-            modifier = floatingNavModifier,
-            contentAlignment = Alignment.Center,
-        ) {
+        val hasMorphingAccessory = floatingAccessory != null && floatingAccessoryCollapseProgress != null
+        if (hasMorphingAccessory) {
+            val fabSize = resolveNavBarHeight(
+                isFloating = true,
+                navHeight = navHeight,
+                navFloatingHeight = navFloatingHeight,
+            )
+            val density = LocalDensity.current
+            val titleLineHeightDp = with(density) { MaterialTheme.typography.titleSmall.lineHeight.toDp() }
+            val subtitleLineHeightDp = with(density) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
+            val expandedBarHeight = resolveExpandedContinueBarHeightDp(
+                titleLineHeightDp = titleLineHeightDp,
+                subtitleLineHeightDp = subtitleLineHeightDp,
+            )
+            val stableNavSlotHeightPx = with(density) {
+                val navHeight = if (useFullWidthIndicator) (navFloatingHeight + 4).dp else currentExplicitHeight
+                (navHeight + floatingVerticalPadding * 2 + navigationBarsBottomInset).roundToPx()
+            }
+            LaunchedEffect(stableNavSlotHeightPx, onNavBarHeightMeasured) {
+                onNavBarHeightMeasured?.invoke(stableNavSlotHeightPx)
+            }
+            val expandedBarWidthPxHolder = remember { intArrayOf(0) }
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                val layoutSpec = remember(
+                    maxWidth,
+                    activeItems.size,
+                    showSelectedLabels,
+                    isExpressivePillEnabled,
+                    navFloatingHeight,
+                ) {
+                    resolveBottomNavLayout(
+                        availableWidth = maxWidth,
+                        itemCount = activeItems.size,
+                        fabWidth = fabSize,
+                        showLabels = showSelectedLabels,
+                        isExpressivePill = isExpressivePillEnabled,
+                    )
+                }
+                Layout(
+                    content = {
+                        Box(modifier = Modifier.layoutId("bottom_nav_bar")) {
+                            if (useFullWidthIndicator) {
+                                FullWidthFloatingBottomNavRow(
+                                    items = activeItems,
+                                    selectedItemId = navState.selectedItemId,
+                                    badges = navState.badges,
+                                    clickPulses = clickPulses,
+                                    showSelectedLabels = showSelectedLabels,
+                                    labelsAlwaysVisible = labelsAlwaysVisible,
+                                    labelsToTheRight = isExpressivePillEnabled,
+                                    accentOverride = sampleAccent,
+                                    snapIndicatorOnResize = true,
+                                    capsuleEnabled = isCapsuleEnabled,
+                                    onItemSelected = onItemSelected,
+                                    onItemReselected = onItemReselected,
+                                    barStyle = navContainerStyle,
+                                    barShape = Capsule(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height((navFloatingHeight + 4).dp),
+                                )
+                            } else {
+                                FloatingBottomNavRow(
+                                    items = activeItems,
+                                    selectedItemId = navState.selectedItemId,
+                                    badges = navState.badges,
+                                    clickPulses = clickPulses,
+                                    showSelectedLabels = layoutSpec.showLabels,
+                                    useExpressivePill = isExpressivePillEnabled,
+                                    labelsAlwaysVisible = labelsAlwaysVisible,
+                                    capsuleEnabled = isCapsuleEnabled,
+                                    itemSpacing = layoutSpec.itemSpacing,
+                                    horizontalPadding = layoutSpec.horizontalPadding,
+                                    labelScale = layoutSpec.labelScale,
+                                    labelMaxWidth = layoutSpec.labelMaxWidth,
+                                    accentOverride = sampleAccent,
+                                    fillAvailableWidth = true,
+                                    snapIndicatorOnResize = true,
+                                    onItemSelected = onItemSelected,
+                                    onItemReselected = onItemReselected,
+                                    barStyle = navContainerStyle,
+                                    barShape = Capsule(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(currentExplicitHeight),
+                                )
+                            }
+                        }
+                        Box(modifier = Modifier.layoutId("continue_reading_bar")) {
+                            floatingAccessory(
+                                floatingAccessoryCollapseProgress,
+                                { expandedBarWidthPxHolder[0] },
+                            )
+                        }
+                    },
+                ) { measurables, constraints ->
+                    // Keep spring overshoot unclamped so the geometry solver renders a genuine bounce.
+                    val rawProgress = floatingAccessoryCollapseProgress()
+                    val containerWidthPx = constraints.maxWidth.toFloat()
+                    val outerPadPx = layoutSpec.outerHorizontalPadding.toPx()
+                    val topShadowPadPx = floatingVerticalPadding.toPx()
+                    val bottomShadowPadPx = floatingVerticalPadding.toPx()
+                    val barNavGapPx = FloatingContinueBarMetrics.BarNavGap.toPx()
+                    val fabGapPx = layoutSpec.fabGap.toPx()
+                    val navHeightPx = (if (useFullWidthIndicator) (navFloatingHeight + 4).dp else currentExplicitHeight).toPx()
+                    val expandedBarHeightPx = expandedBarHeight.toPx()
+                    val fabSizePx = fabSize.toPx()
+
+                    val navMeasurable = measurables.first { it.layoutId == "bottom_nav_bar" }
+                    val barMeasurable = measurables.first { it.layoutId == "continue_reading_bar" }
+
+                    val geometry = resolveContinueBarOuterGeometry(
+                        collapseProgress = rawProgress,
+                        containerWidth = containerWidthPx,
+                        outerHorizontalPadding = outerPadPx,
+                        topShadowPadding = topShadowPadPx,
+                        bottomShadowPadding = bottomShadowPadPx,
+                        barNavGap = barNavGapPx,
+                        fabGap = fabGapPx,
+                        navHeight = navHeightPx,
+                        measuredWrapNavWidth = 0f,
+                        expandedBarHeight = expandedBarHeightPx,
+                        minExpandedBarWidth = FloatingContinueBarMetrics.MinExpandedWidth.toPx(),
+                        maxExpandedBarWidth = FloatingContinueBarMetrics.MaxExpandedWidth.toPx(),
+                        fabSize = fabSizePx,
+                        useFullWidthNav = useFullWidthIndicator,
+                    )
+                    expandedBarWidthPxHolder[0] = geometry.expandedBarWidth.roundToInt()
+
+                    val navPlaceable = navMeasurable.measure(
+                        Constraints.fixed(
+                            width = geometry.navWidth.roundToInt().coerceAtLeast(0),
+                            height = navHeightPx.roundToInt().coerceAtLeast(0),
+                        ),
+                    )
+                    val barPlaceable = barMeasurable.measure(
+                        Constraints.fixed(
+                            width = geometry.barWidth.roundToInt().coerceAtLeast(0),
+                            height = geometry.barHeight.roundToInt().coerceAtLeast(0),
+                        ),
+                    )
+
+                    layout(constraints.maxWidth, geometry.totalHeight.roundToInt().coerceAtLeast(0)) {
+                        navPlaceable.placeRelative(
+                            x = geometry.navX.roundToInt(),
+                            y = geometry.navY.roundToInt(),
+                            zIndex = 0f,
+                        )
+                        barPlaceable.placeRelative(
+                            x = geometry.barX.roundToInt(),
+                            y = geometry.barY.roundToInt(),
+                            zIndex = 1f,
+                        )
+                    }
+                }
+            }
+        } else {
+            BoxWithConstraints(
+                modifier = floatingNavModifier,
+                contentAlignment = Alignment.Center,
+            ) {
             val layoutSpec = remember(
                 maxWidth,
                 activeItems.size,
@@ -408,6 +587,7 @@ fun KototoroBottomNav(
                 }
             }
         }
+        }
     } else {
         Row(
             modifier = navBarModifier
@@ -488,19 +668,43 @@ private fun MainNavBottomContainer(
     modifier: Modifier,
     style: GlassStyle,
     shape: Shape,
-    exportedBackdrop: LayerBackdrop? = null,
+    shellBackdrop: LayerBackdrop? = null,
     lensEnabled: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     GlassSurface(
-        modifier = modifier,
+        // Capture the finished shell, including its outline clip and rim. drawBackdrop's
+        // exported material is recorded inside that clip and below the rim modifiers.
+        modifier = if (shellBackdrop != null) modifier.layerBackdrop(shellBackdrop) else modifier,
         style = style,
         shape = shape,
         componentRole = GlassComponentRole.BottomBar,
-        exportedBackdrop = exportedBackdrop,
         lensEnabled = lensEnabled,
         content = content,
     )
+}
+
+@Composable
+private fun rememberBottomNavShellBackdrop(
+    pressProgress: Float,
+    indicatorOffset: IntOffset,
+    indicatorSize: IntSize,
+): LayerBackdrop {
+    val progress by rememberUpdatedState(pressProgress)
+    val indicatorCenter by rememberUpdatedState(
+        Offset(indicatorOffset.x + indicatorSize.width / 2f, indicatorOffset.y + indicatorSize.height / 2f),
+    )
+    val drawShell: ContentDrawScope.() -> Unit = remember {
+        capture@{
+            // Use the catalog's 8dp height difference to set a uniform scale around the lens.
+            val inset = 8.dp.toPx() * progress.coerceIn(0f, 1f)
+            val shellScale = 1f - (inset / size.height.coerceAtLeast(1f)).coerceAtMost(1f)
+            val center = indicatorCenter
+            val pivot = if (layoutDirection == LayoutDirection.Rtl) center.copy(x = size.width - center.x) else center
+            scale(scaleX = shellScale, scaleY = shellScale, pivot = pivot) { this@capture.drawContent() }
+        }
+    }
+    return rememberLayerBackdrop(onDraw = drawShell)
 }
 
 internal data class BottomNavPillEffectSpec(
@@ -581,6 +785,75 @@ private data class BottomNavSettleMotion(
     val startCenterX: Float,
     val targetCenterX: Float,
 )
+
+/**
+ * Tracks the floating bottom-nav selection pill offset and size.
+ *
+ * When [snapOnContainerResize] is false (Material 3, docked, layered, and non-morphing floating
+ * navigation), preserves the exact stock `animateIntOffsetAsState` / `animateIntSizeAsState`
+ * behavior. When [snapOnContainerResize] is true (morphing iOS Continue bar active), snaps
+ * instantaneously only when [containerWidthPx] itself changes during a bar-width morph while
+ * continuing to animate tab switches and Expressive Pill label expansions smoothly.
+ */
+@Composable
+private fun rememberFloatingNavIndicatorGeometry(
+    displayedSelectedItemId: Int,
+    targetIndicatorOffset: IntOffset,
+    targetIndicatorSize: IntSize,
+    containerWidthPx: Int,
+    isDirectlyPositioned: Boolean,
+    snapOnContainerResize: Boolean,
+    labelPrefix: String,
+): Pair<IntOffset, IntSize> {
+    if (!snapOnContainerResize) {
+        val animatedOffset by animateIntOffsetAsState(
+            targetValue = targetIndicatorOffset,
+            label = "${labelPrefix}Offset",
+        )
+        val animatedSize by animateIntSizeAsState(
+            targetValue = targetIndicatorSize,
+            label = "${labelPrefix}Size",
+        )
+        return if (isDirectlyPositioned) {
+            targetIndicatorOffset to targetIndicatorSize
+        } else {
+            animatedOffset to animatedSize
+        }
+    }
+
+    val indicatorOffsetAnim = remember { Animatable(targetIndicatorOffset, IntOffset.VectorConverter) }
+    val indicatorSizeAnim = remember { Animatable(targetIndicatorSize, IntSize.VectorConverter) }
+    var lastContainerWidthPx by remember { mutableIntStateOf(containerWidthPx) }
+    var lastSelectedItemId by remember { mutableIntStateOf(displayedSelectedItemId) }
+    val isContainerResizing = lastContainerWidthPx != containerWidthPx
+
+    LaunchedEffect(displayedSelectedItemId, targetIndicatorOffset, targetIndicatorSize, containerWidthPx) {
+        if (targetIndicatorSize == IntSize.Zero) return@LaunchedEffect
+        val widthChanged = lastContainerWidthPx != containerWidthPx
+        val tabChanged = lastSelectedItemId != displayedSelectedItemId
+        lastContainerWidthPx = containerWidthPx
+        lastSelectedItemId = displayedSelectedItemId
+        val hasInitialSize = indicatorSizeAnim.value != IntSize.Zero
+        if (widthChanged && !tabChanged) {
+            indicatorOffsetAnim.snapTo(targetIndicatorOffset)
+            indicatorSizeAnim.snapTo(targetIndicatorSize)
+        } else if (hasInitialSize) {
+            coroutineScope {
+                launch { indicatorOffsetAnim.animateTo(targetIndicatorOffset) }
+                launch { indicatorSizeAnim.animateTo(targetIndicatorSize) }
+            }
+        } else {
+            indicatorOffsetAnim.snapTo(targetIndicatorOffset)
+            indicatorSizeAnim.snapTo(targetIndicatorSize)
+        }
+    }
+
+    return if (isDirectlyPositioned || (isContainerResizing && lastSelectedItemId == displayedSelectedItemId)) {
+        targetIndicatorOffset to targetIndicatorSize
+    } else {
+        indicatorOffsetAnim.value to indicatorSizeAnim.value
+    }
+}
 
 
 @Composable
@@ -675,6 +948,8 @@ private fun FloatingBottomNavRow(
     labelsAlwaysVisible: Boolean,
     capsuleEnabled: Boolean,
     accentOverride: Color? = null,
+    fillAvailableWidth: Boolean = false,
+    snapIndicatorOnResize: Boolean = false,
     itemSpacing: Dp,
     horizontalPadding: Dp,
     labelScale: Float,
@@ -686,16 +961,6 @@ private fun FloatingBottomNavRow(
     modifier: Modifier = Modifier,
 ) {
     val backdrop = LocalLiquidGlassBackdrop.current
-    val navigationShellBackdrop = rememberLayerBackdrop()
-    val navigationContentBackdrop = rememberLayerBackdrop()
-    val indicatorBackdrop = if (backdrop != null) {
-        // BiliPai/InstallerX ordering: page, tinted dock material, then dock
-        // foreground. The moving indicator samples all three, while the
-        // shell's final hairline/highlight stays outside the capture.
-        rememberCombinedBackdrop(backdrop, navigationShellBackdrop, navigationContentBackdrop)
-    } else {
-        null
-    }
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
     // The shared moving capsule is the indicator for the labels-below
     // arrangement (labels-below + non-full-width previously had no capsule at
@@ -825,18 +1090,26 @@ private fun FloatingBottomNavRow(
     } else {
         IntSize.Zero
     }
-    val animatedIndicatorOffset by animateIntOffsetAsState(
-        targetValue = targetIndicatorOffset,
-        label = "bottomNavGlassPillOffset",
-    )
-    val animatedIndicatorSize by animateIntSizeAsState(
-        targetValue = targetIndicatorSize,
-        label = "bottomNavGlassPillSize",
-    )
     val isIndicatorDirectlyPositioned = dragIndicatorCenterX != null || settleMotion != null
-    val indicatorOffset = if (isIndicatorDirectlyPositioned) targetIndicatorOffset else animatedIndicatorOffset
-    val indicatorSize = if (isIndicatorDirectlyPositioned) targetIndicatorSize else animatedIndicatorSize
+    val (indicatorOffset, indicatorSize) = rememberFloatingNavIndicatorGeometry(
+        displayedSelectedItemId = displayedSelectedItemId,
+        targetIndicatorOffset = targetIndicatorOffset,
+        targetIndicatorSize = targetIndicatorSize,
+        containerWidthPx = containerSize.width,
+        isDirectlyPositioned = isIndicatorDirectlyPositioned,
+        snapOnContainerResize = snapIndicatorOnResize,
+        labelPrefix = "bottomNavGlassPill",
+    )
     val pillEffectProgress = maxOf(pillSelectPulse.value, pillPressProgress.value)
+    val navigationShellBackdrop = rememberBottomNavShellBackdrop(pillEffectProgress, indicatorOffset, indicatorSize)
+    val navigationContentBackdrop = rememberLayerBackdrop()
+    val indicatorBackdrop = if (useSharedLiquidGlassPill && backdrop != null &&
+        currentGlassSurfaceRoute(backdrop, GlassComponentRole.BottomBar) == GlassSurfaceRoute.Live
+    ) {
+        rememberCombinedBackdrop(backdrop, navigationShellBackdrop, navigationContentBackdrop)
+    } else {
+        null
+    }
     Box(
         modifier = modifier
             .onGloballyPositioned { coordinates ->
@@ -849,7 +1122,7 @@ private fun FloatingBottomNavRow(
             modifier = Modifier.matchParentSize(),
             style = barStyle,
             shape = barShape,
-            exportedBackdrop = navigationShellBackdrop,
+            shellBackdrop = navigationShellBackdrop.takeIf { indicatorBackdrop != null },
         ) {}
         if (useSharedLiquidGlassPill && targetIndicatorSize != IntSize.Zero) {
             val indicatorShape = Capsule()
@@ -867,7 +1140,7 @@ private fun FloatingBottomNavRow(
                     .zIndex(2f)
                     .mainNavBackdrop(
                         shape = indicatorShape,
-                        enabled = backdrop != null,
+                        enabled = indicatorBackdrop != null,
                         backdrop = indicatorBackdrop,
                         selectionTint = pillSelectionTint,
                         pressProgress = { pillEffectProgress },
@@ -877,10 +1150,15 @@ private fun FloatingBottomNavRow(
         }
         Row(
             modifier = Modifier
+                .then(if (fillAvailableWidth) Modifier.fillMaxWidth() else Modifier)
                 .align(Alignment.Center)
                 .padding(horizontal = horizontalPadding)
                 .layerBackdrop(navigationContentBackdrop),
-            horizontalArrangement = Arrangement.spacedBy(itemSpacing, Alignment.CenterHorizontally),
+            horizontalArrangement = if (fillAvailableWidth) {
+                Arrangement.SpaceEvenly
+            } else {
+                Arrangement.spacedBy(itemSpacing, Alignment.CenterHorizontally)
+            },
             verticalAlignment = Alignment.CenterVertically,
         ) {
         items.forEach { item ->
@@ -1129,6 +1407,7 @@ private fun FullWidthFloatingBottomNavRow(
     labelsAlwaysVisible: Boolean,
     labelsToTheRight: Boolean = false,
     accentOverride: Color? = null,
+    snapIndicatorOnResize: Boolean = false,
     capsuleEnabled: Boolean,
     onItemSelected: (Int) -> Unit,
     onItemReselected: (Int) -> Unit,
@@ -1137,13 +1416,6 @@ private fun FullWidthFloatingBottomNavRow(
     modifier: Modifier = Modifier,
 ) {
     val backdrop = LocalLiquidGlassBackdrop.current
-    val navigationShellBackdrop = rememberLayerBackdrop()
-    val navigationContentBackdrop = rememberLayerBackdrop()
-    val indicatorBackdrop = if (backdrop != null) {
-        rememberCombinedBackdrop(backdrop, navigationShellBackdrop, navigationContentBackdrop)
-    } else {
-        null
-    }
     val accentColor = accentOverride ?: MaterialTheme.colorScheme.primary
     val pillSelectionTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
     // pointerInput blocks only restart when their keys change, so any parameter
@@ -1253,18 +1525,26 @@ private fun FullWidthFloatingBottomNavRow(
     } else {
         IntSize.Zero
     }
-    val animatedIndicatorOffset by animateIntOffsetAsState(
-        targetValue = targetIndicatorOffset,
-        label = "bottomNavSamplePillOffset",
-    )
-    val animatedIndicatorSize by animateIntSizeAsState(
-        targetValue = targetIndicatorSize,
-        label = "bottomNavSamplePillSize",
-    )
     val isIndicatorDirectlyPositioned = dragIndicatorCenterX != null || settleMotion != null
-    val indicatorOffset = if (isIndicatorDirectlyPositioned) targetIndicatorOffset else animatedIndicatorOffset
-    val indicatorSize = if (isIndicatorDirectlyPositioned) targetIndicatorSize else animatedIndicatorSize
+    val (indicatorOffset, indicatorSize) = rememberFloatingNavIndicatorGeometry(
+        displayedSelectedItemId = displayedSelectedItemId,
+        targetIndicatorOffset = targetIndicatorOffset,
+        targetIndicatorSize = targetIndicatorSize,
+        containerWidthPx = containerSize.width,
+        isDirectlyPositioned = isIndicatorDirectlyPositioned,
+        snapOnContainerResize = snapIndicatorOnResize,
+        labelPrefix = "bottomNavFullWidthGlassPill",
+    )
     val pillEffectProgress = maxOf(pillSelectPulse.value, pillPressProgress.value)
+    val navigationShellBackdrop = rememberBottomNavShellBackdrop(pillEffectProgress, indicatorOffset, indicatorSize)
+    val navigationContentBackdrop = rememberLayerBackdrop()
+    val indicatorBackdrop = if (capsuleEnabled && backdrop != null &&
+        currentGlassSurfaceRoute(backdrop, GlassComponentRole.BottomBar) == GlassSurfaceRoute.Live
+    ) {
+        rememberCombinedBackdrop(backdrop, navigationShellBackdrop, navigationContentBackdrop)
+    } else {
+        null
+    }
     Box(
         modifier = modifier.onGloballyPositioned { coordinates ->
             containerPositionInRoot = coordinates.positionInRoot()
@@ -1276,7 +1556,7 @@ private fun FullWidthFloatingBottomNavRow(
             modifier = Modifier.matchParentSize(),
             style = barStyle,
             shape = barShape,
-            exportedBackdrop = navigationShellBackdrop,
+            shellBackdrop = navigationShellBackdrop.takeIf { indicatorBackdrop != null },
         ) {}
         if (capsuleEnabled && targetIndicatorSize != IntSize.Zero) {
             Box(
@@ -1293,7 +1573,7 @@ private fun FullWidthFloatingBottomNavRow(
                     .zIndex(2f)
                     .mainNavBackdrop(
                         shape = Capsule(),
-                        enabled = backdrop != null,
+                        enabled = indicatorBackdrop != null,
                         backdrop = indicatorBackdrop,
                         selectionTint = pillSelectionTint,
                         pressProgress = { pillEffectProgress },

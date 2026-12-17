@@ -1,5 +1,7 @@
 package org.skepsun.kototoro.video.ui
 
+import androidx.activity.result.contract.ActivityResultContracts
+import org.skepsun.kototoro.video.ui.compose.SubtitleEdgeStyle
 import android.os.Bundle
 import android.view.View
 import android.view.KeyEvent
@@ -16,7 +18,16 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.os.Handler
 import android.os.Looper
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
+import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
+import java.util.UUID
 import android.provider.MediaStore
 import android.util.Rational
 import android.util.Base64
@@ -55,6 +66,7 @@ import org.skepsun.kototoro.core.network.ContentHttpClient
 import org.skepsun.kototoro.core.exceptions.resolve.ExceptionResolver
 import org.skepsun.kototoro.core.network.webview.WebViewExecutor
 import org.skepsun.kototoro.core.parser.tvbox.TVBoxPlayback
+import org.skepsun.kototoro.core.ui.progress.CircularProgressIndicator
 import org.skepsun.kototoro.core.ui.BaseComposeFullscreenActivity
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
 import org.skepsun.kototoro.core.ui.adaptive.resolveUiPresentationConfig
@@ -65,6 +77,16 @@ import org.skepsun.kototoro.core.model.parcelable.ParcelableContent
 import org.skepsun.kototoro.core.nav.ReaderIntent
 import androidx.core.net.toUri
 import androidx.media3.ui.PlayerView
+import org.skepsun.kototoro.video.ui.compose.LocalFloatingPlayerControls
+import org.skepsun.kototoro.video.ui.compose.LocalPlayerGlass
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import androidx.compose.runtime.CompositionLocalProvider
+import org.skepsun.kototoro.video.ui.compose.AssVideoGeometry
+import org.skepsun.kototoro.list.domain.videoEpisodeProgress
 import org.skepsun.kototoro.local.data.ContentIndex
 import org.skepsun.kototoro.reader.ui.ReaderState
 import org.skepsun.kototoro.parsers.model.Content
@@ -98,6 +120,7 @@ import org.skepsun.kototoro.history.domain.HistoryUpdateUseCase
 import org.skepsun.kototoro.readingrecord.data.ReadingRecordRepository
 import org.skepsun.kototoro.reader.ui.ReaderNavigationCallback
 import org.skepsun.kototoro.parsers.model.ContentChapter
+import org.skepsun.kototoro.parsers.model.ContentExternalTrack
 import org.skepsun.kototoro.parsers.model.ContentPage
 import org.skepsun.kototoro.reader.ui.pager.ReaderPage
 import org.skepsun.kototoro.bookmarks.domain.Bookmark
@@ -113,10 +136,12 @@ import org.skepsun.kototoro.video.player.PlaybackRequest
 import org.skepsun.kototoro.video.player.PlaybackRequestNormalizer
 import org.skepsun.kototoro.video.player.HlsManifestProbe
 import org.skepsun.kototoro.video.player.VideoStreamSizeProbe
+import org.skepsun.kototoro.video.player.withPlaybackInterceptor
 import org.skepsun.kototoro.video.player.isAniyomiLocalHlsProxyUrl
 import org.skepsun.kototoro.video.player.VideoPlayerEngine
 import org.skepsun.kototoro.video.data.VideoLocalCacheProxy
 import org.skepsun.kototoro.video.data.VideoCache
+import org.skepsun.kototoro.video.data.VideoEpisodeTimingStore
 import org.skepsun.kototoro.video.data.ExternalPlayerHelper
 import org.skepsun.kototoro.video.data.TorrentStreamService
 import org.skepsun.kototoro.video.data.isTorrentLocator
@@ -129,10 +154,11 @@ import org.skepsun.kototoro.video.performance.PlaybackFallbackController
 import org.skepsun.kototoro.video.performance.PlaybackFallbackReason
 import org.skepsun.kototoro.video.performance.PlaybackSessionDiagnostics
 import org.skepsun.kototoro.video.performance.VideoPlaybackPolicy
-import org.skepsun.kototoro.video.domain.resolveCloudstreamVideo
+import org.skepsun.kototoro.video.domain.PlaybackVideoCatalog
 import org.skepsun.kototoro.video.domain.formatVideoSize
 import org.skepsun.kototoro.video.domain.parseVideoSizeHint
 import org.skepsun.kototoro.video.domain.isSuspiciousCloudstreamPlaybackDuration
+import org.skepsun.kototoro.video.domain.nextCloudstreamMirror
 import org.skepsun.kototoro.video.domain.isStalledCloudstreamPlayback
 import org.skepsun.kototoro.video.domain.shouldProbeCloudstreamAsHls
 import org.skepsun.kototoro.video.domain.sortedCloudstreamVideos
@@ -142,6 +168,8 @@ import org.skepsun.kototoro.video.domain.SubtitleOrigin
 import org.skepsun.kototoro.video.domain.SubtitleSelectionExecutor
 import org.skepsun.kototoro.video.domain.SubtitleSelectionResult
 import org.skepsun.kototoro.video.domain.SubtitleSessionController
+import org.skepsun.kototoro.video.domain.buildSubtitleDisplayNames
+import org.skepsun.kototoro.video.domain.resolveSubtitleLineByUniqueHost
 import org.skepsun.kototoro.video.domain.toCloudstreamPlaybackSubtitle
 import org.skepsun.kototoro.video.domain.toPlaybackSubtitle
 import org.skepsun.kototoro.video.domain.toPlaybackSubtitles
@@ -158,6 +186,8 @@ import org.skepsun.kototoro.space.ui.SpaceSwitcherDelegate
 import org.skepsun.kototoro.space.domain.awaitCompletion
 import com.bytedance.danmaku.render.engine.DanmakuView
 import eu.kanade.tachiyomi.animesource.model.Video
+import org.skepsun.kototoro.video.player.RememberedVideoStream
+import org.skepsun.kototoro.video.player.indexOfRemembered
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.math.roundToInt
@@ -171,9 +201,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -181,6 +211,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.SnackbarDuration
@@ -222,6 +253,7 @@ import org.skepsun.kototoro.video.ui.compose.VideoSuperResolutionDialog
 import org.skepsun.kototoro.video.ui.compose.VideoSuperResolutionDialogState
 import org.skepsun.kototoro.video.ui.compose.DlnaDeviceDialog
 import org.skepsun.kototoro.video.ui.compose.DlnaDeviceDialogState
+import org.skepsun.kototoro.video.ui.compose.VideoPlaybackLayout
 import org.skepsun.kototoro.video.ui.compose.VideoPlayerRenderLayer
 import org.skepsun.kototoro.video.ui.compose.VideoAnnotationDialog
 import org.skepsun.kototoro.video.ui.compose.VideoAnnotationState
@@ -230,6 +262,33 @@ import java.io.FileOutputStream
 
 @AndroidEntryPoint
 class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCallback {
+
+    private val pipBroadcastAction by lazy { "$packageName.video.PIP.${UUID.randomUUID()}" }
+    private var pipReceiverRegistered = false
+    private var lastPipParams: Pair<VideoPipActionState, Float>? = null
+    private var inVideoPip by mutableStateOf(false)
+    private var chapterSelectionJob: Job? = null
+    private val supportsVideoPip by lazy {
+        packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !isInPictureInPictureMode ||
+                intent.action != pipBroadcastAction
+            ) return
+
+            val command = VideoPipCommand.entries.getOrNull(intent.getIntExtra("command", -1)) ?: return
+            if (!currentPipActionState().isEnabled(command)) return
+            when (command) {
+                VideoPipCommand.PREVIOUS -> navigateChapter(-1)
+                VideoPipCommand.PLAY -> videoPlayer?.play()
+                VideoPipCommand.PAUSE -> videoPlayer?.pause()
+                VideoPipCommand.NEXT -> navigateChapter(1)
+            }
+            refreshPipParams()
+        }
+    }
+
     companion object {
         private const val CLOUDSTREAM_PLAYBACK_HEALTH_CHECK_DELAY_MS = 5_000L
         private const val CLOUDSTREAM_HLS_PROBE_TIMEOUT_MS = 10_000L
@@ -276,6 +335,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private val shownFallbackHints = mutableSetOf<PlaybackFallbackReason>()
     private val shownPlaybackErrorHints = mutableSetOf<PlaybackFailureCategory>()
     private val playbackDiagnostics = PlaybackSessionDiagnostics()
+    private var showStartupIndicator by mutableStateOf(false)
+    private val startup = VideoStartupIndicator { showStartupIndicator = it }
     private var hasCurrentMediaLoaded = false
     private var playbackHealthCheckGeneration = 0L
     private var suspiciousAdRetryCount = 0
@@ -286,7 +347,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var tvPresentationEnabled = false
     private var autoNextTriggered: Boolean = false
     // Screen lock state
-    private var isScreenLocked: Boolean = false
+    private var isScreenLocked by mutableStateOf(false)
     // Intro/outro skip state (loaded per manga)
     private var currentMangaId: Long = 0L
     private var introEndMs: Long = 0L
@@ -299,7 +360,10 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var initialTouchX: Float = 0f
     private var initialScrubPositionStart: Long = 0L
     private var lastScrubPosition: Long = 0L
-    private var availableVideos: List<Video> = emptyList()
+    private var videoCatalog = PlaybackVideoCatalog.other()
+    private var availableVideos: List<Video>
+        get() = videoCatalog.videos
+        set(value) { videoCatalog = PlaybackVideoCatalog.other(value) }
     // Best-effort stream sizes for the quality list: cached per url, probed once per session.
     private val videoSizeCache = HashMap<String, Long>()
     private val probedVideoSizeUrls = HashSet<String>()
@@ -308,6 +372,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var qualityDialogVideos: List<Video>? = null
     private var cloudstreamLinkJob: Job? = null
     private var cloudstreamFallbackJob: Job? = null
+    private val failedCloudstreamMirrors = mutableSetOf<String>()
+    private val cloudstreamPlaybackLinks = HashMap<String, CloudstreamPlaybackEvent.Link>()
     private var isPlaybackKeepingScreenOn = false
     private var screenOnCloudstreamPlaybackInstance: Long? = null
     private var externalTrackLoadingJob: Job? = null
@@ -315,6 +381,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var torrentConsent: Boolean? = null
     private var cloudstreamPlaybackInstance: Long = 0L
     private var playbackRequestGeneration: Long = 0L
+    private var loopbackDashErrorJob: Job? = null
     private var currentVideoIndex: Int = 0
     private var currentVideoSource: ParsersContentSource? = null
     private var currentMediaHeaders: Map<String, String>? = null
@@ -323,15 +390,16 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var skipHistorySeekForCurrentMedia: Boolean = false
     private var pendingExternalSubtitles: List<PlaybackSubtitle> = emptyList()
     private var activePlaybackSubtitles: List<PlaybackSubtitle> = emptyList()
+    private val failedExternalSubtitleIds = HashSet<String>()
     private var pendingExternalAudio: List<eu.kanade.tachiyomi.animesource.model.Track> = emptyList()
     private lateinit var subtitleSessionController: SubtitleSessionController
     private var pendingSubtitleReload: PendingSubtitleReload? = null
     private lateinit var playerView: PlayerView
     private lateinit var enhancementView: EnhancedVideoSurfaceView
     private var enhancementVideoSurface: Surface? = null
-    private var enhancementSessionEnabled = false
+    private var enhancementSessionEnabled by mutableStateOf(false)
     private var enhancementSurfaceReady = false
-    private var enhancementOutputAttached = false
+    private var enhancementOutputAttached by mutableStateOf(false)
     private var enhancementFallbackGeneration = 0L
     private var enhancementDisplayedFirstFrame = false
     private var currentEnhancementConfig: VideoEnhancementConfig? = null
@@ -346,6 +414,20 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var superResolutionDialogVisible by mutableStateOf(false)
     private var superResolutionDialogVersion by mutableStateOf(0)
     private var dlnaDialogState by mutableStateOf<DlnaDeviceDialogState?>(null)
+    private val subtitleFontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            val name = withContext(Dispatchers.IO) { SubtitleFontStore.import(applicationContext, uri) }
+            if (name == null) {
+                showPlayerMessage(R.string.video_subtitle_font_invalid)
+            } else {
+                appSettings.videoSubtitleCustomFont = name
+                appSettings.videoSubtitleFontFamily = SubtitleFontFamily.CUSTOM.prefValue
+                applySubtitleOverlayStyle()
+            }
+        }
+    }
+
     private val dlnaLocalNetworkPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -358,6 +440,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private lateinit var videoZoomController: VideoZoomController
     private var gestureOverlayState by mutableStateOf(VideoGestureOverlayState())
     private var subtitleOverlayState by mutableStateOf(VideoSubtitleOverlayState())
+    private var assVideoGeometry by mutableStateOf(AssVideoGeometry())
     private var unlockButtonVisible by mutableStateOf(false)
     private var seekFeedbackState by mutableStateOf<VideoSeekFeedbackState?>(null)
     private var seekFeedbackDismissJob: Job? = null
@@ -380,6 +463,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
      * which on TV throws the remote user back to the player chrome while the note dialog is opening.
      */
     private var videoAnnotationCapturePending by mutableStateOf(false)
+    private var portraitEpisodesExpanded by mutableStateOf(false)
     private var chapterDialogState by mutableStateOf<VideoChapterDialogState?>(null)
     private var subtitleSettingsDialogVisible by mutableStateOf(false)
     private var submenuAnchorBounds = IntRect.Zero
@@ -424,8 +508,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     lateinit var bookNotesRepository: BookNotesRepository
 
     // ReaderState（用于历史保存时提供章节与页信息?
-    private var readerState: ReaderState? = null
-    private var mangaContent: Content? = null
+    private var readerState by mutableStateOf<ReaderState?>(null)
+    private var mangaContent by mutableStateOf<Content?>(null)
     private var sessionStartAt: Long = 0L
     private var sessionStartState: ReaderState? = null
     private var sessionStartPercent: Float = 0f
@@ -441,10 +525,15 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private var subtitlePollCounter = 0
     // Track user's manual subtitle selection to restore after file reload
     private var userManualSubtitleSelection: ManualSubtitleSelection? = null
+    // Track user's manual audio selection so a reload never swaps it back to the system language
+    private var userManualAudioSelection: ManualSubtitleSelection.Track? = null
     // In-memory selected subtitle-track index (0 = off) for the subtitle panel, refreshed immediately on selection
     private var subtitlePanelSelectedIndex by mutableIntStateOf(0)
     private var subtitleCatalogVersion by mutableIntStateOf(0)
     private val playerListener = object : VideoPlayerEngine.Listener {
+        override fun onBufferingChanged(isBuffering: Boolean) {
+            runOnUiThread { startup.setBuffering(isBuffering) }
+        }
         override fun onDurationChanged(durationMs: Long) {
             runOnUiThread {
                 syncComposeControlState()
@@ -477,6 +566,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
 
         override fun onPlaybackEnded() {
+            startup.finishLoad()
             val dur = videoPlayer?.durationMs ?: 0L
             val isCloudstreamShortPlayback = currentVideoSource is CloudstreamSource &&
                 isSuspiciousCloudstreamPlaybackDuration(dur)
@@ -523,7 +613,9 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
 
         override fun onFileLoaded() {
             runOnUiThread {
+                startup.finishLoad(ready = true)
                 hasCurrentMediaLoaded = true
+                refreshPipParams()
                 autoNextTriggered = false
                 applySuperResolutionFromSettings()
                 danmakuController.start()
@@ -537,25 +629,67 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             }
         }
 
+        override fun onLoopbackDashPreparationFailed(message: String) {
+            finishPlaybackFailure(message)
+            loopbackDashErrorJob?.cancel()
+            loopbackDashErrorJob = lifecycleScope.launch {
+                val result = snackbarHostState.showSnackbar(
+                    message,
+                    actionLabel = getString(R.string.video_loopback_dash_choose_stream),
+                    duration = SnackbarDuration.Long,
+                )
+                if (result == SnackbarResult.ActionPerformed) showQualityDialog()
+            }
+        }
+
         override fun onPlaybackFailed(message: String?) {
             runOnUiThread {
-                pendingSubtitleReload?.let { pending ->
-                    pending.completion.complete(
-                        SubtitleSelectionResult.Failed(message ?: "Playback failed while reloading subtitle"),
-                    )
-                    pendingSubtitleReload = null
-                }
-                setPlaybackKeepScreenOn(false)
+                finishPlaybackFailure(message)
                 handlePlaybackFallback("media3_playback_error", message)
             }
         }
 
-        override fun onSubtitleTextChanged(text: String?) {
+        private fun finishPlaybackFailure(message: String?) {
+            pendingSubtitleReload?.let { pending ->
+                pending.completion.complete(
+                    SubtitleSelectionResult.Failed(message ?: "Playback failed while reloading subtitle"),
+                )
+                pendingSubtitleReload = null
+            }
+            setPlaybackKeepScreenOn(false)
+            startup.finishLoad()
+        }
+
+        override fun onVideoAspectChanged(aspect: Float) {
+            assVideoGeometry = assVideoGeometry.copy(aspect = aspect)
+            refreshPipParams()
+        }
+
+        override fun onSubtitleChanged(text: String?) {
             updateSubtitleOverlay(text)
         }
 
         override fun onSubtitleTracksChanged(tracks: List<VideoPlayerEngine.TrackInfo>) {
             runOnUiThread { updateSubtitleSessionFromPlayer(tracks) }
+        }
+
+        override fun onExternalSubtitleLoadFailed(trackId: String, message: String?) {
+            runOnUiThread {
+                failedExternalSubtitleIds += trackId
+                val pending = pendingSubtitleReload
+                if (pending?.trackId == trackId) {
+                    pending.completion.complete(
+                        SubtitleSelectionResult.Failed(message ?: getString(R.string.video_subtitle_load_failed)),
+                    )
+                    pendingSubtitleReload = null
+                }
+                val state = subtitleSessionController.state.value
+                if (state.selectedTrackId == trackId || state.pendingTrackId == trackId) {
+                    videoPlayer?.setSubtitleTrack(null)
+                    subtitleSessionController.updateSelection(null)
+                    showPlayerMessage(R.string.video_subtitle_load_failed)
+                }
+            }
         }
 
         override fun onPositionChanged(positionMs: Long) {
@@ -708,6 +842,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
     }
     private fun applyVideoZoomTransform(scale: Float, translationX: Float, translationY: Float) {
+        assVideoGeometry = assVideoGeometry.copy(scale = scale, translationX = translationX, translationY = translationY)
         if (::playerView.isInitialized) {
             val target = playerView.videoSurfaceView ?: playerView
             target.pivotX = target.width / 2f
@@ -819,174 +954,240 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 noteDialogWasOpen = noteDialogOpen
             }
             KototoroTheme {
-                Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                    VideoPlayerRenderLayer(
-                        onPlayerViewCreated = ::onPlayerViewCreated,
-                        onEnhancementViewCreated = ::onEnhancementViewCreated,
-                        onDanmakuViewCreated = danmakuController::attach,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    VideoPlayerControls(
-                        state = composeControlState,
-                        onAction = ::onComposePlayerAction,
-                        onInteractionStart = ::pauseControlsAutoHide,
-                        onInteractionEnd = ::restartControlsAutoHide,
-                        noteButtonFocusRequester = noteButtonFocusRequester,
-                        modifier = if (presentationConfig.isTv) {
-                            Modifier.padding(horizontal = 12.dp)
-                        } else {
-                            Modifier
-                        },
-                    )
-                    VideoGestureOverlays(state = gestureOverlayState)
-                    VideoSubtitleOverlay(state = subtitleOverlayState)
-                    VideoScreenLockOverlay(
-                        locked = isScreenLocked,
-                        unlockButtonVisible = unlockButtonVisible,
-                        onLockedAreaClick = ::showLockedUi,
-                        onUnlockClick = ::exitScreenLock,
-                    )
-                    seekFeedbackState?.let { VideoSeekFeedback(it) }
-                    actionDialogState?.let { state ->
-                        VideoActionDialog(
-                            state = state,
-                            hidden = presentationConfig.isTv && tvPanelCoveredByWindow,
-                            onDismissRequest = {
-                                actionDialogState = null
-                                closeSelectionDialog()
-                                superResolutionDialogVisible = false
-                            },
-                            onItemSelected = { item, itemBounds ->
-                                val selectedDialog = actionDialogState
-                                val backAction = selectedDialog?.onBack
-                                submenuAnchorBounds = itemBounds
-                                submenuPlacement = PlayerMenuPlacement.BesideAnchor
-                                item.onClick()
-                                if (item.checked != null) {
-                                    showVideoSettingsPanel(lastSettingsAnchorBounds, backAction)
-                                    return@VideoActionDialog
+                // Real glass needs the video on a texture (decided once per player: the view type cannot change under a
+                // running player) and Android 12's render effects. Video enhancement draws on its own GL surface,
+                // which cannot be sampled, so the controls fall back to the drawn look while it is on.
+                val glassControls = remember { appSettings.isVideoGlassControlsEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S }
+                val videoBackdrop = rememberLayerBackdrop()
+                val details by chaptersViewModel.mangaDetails.collectAsState()
+                val chapters = remember(details, mangaContent) { playerChapterList() }
+                val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+                val canExpandEpisodes = canShowPortraitEpisodes(
+                    isPortrait, presentationConfig.isTv, inVideoPip, isScreenLocked, chapters.isNotEmpty(),
+                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    VideoPlaybackLayout(
+                        showEpisodes = portraitEpisodesExpanded && canExpandEpisodes,
+                        animateEpisodeResize = canExpandEpisodes,
+                        videoAspect = assVideoGeometry.aspect,
+                        onCollapseEpisodes = { collapsePortraitEpisodes() },
+                        title = details?.toContent()?.title,
+                        description = details?.description?.toString(),
+                        chapters = chapters,
+                        currentChapterId = readerState?.chapterId,
+                        onChapterSelected = ::onChapterSelected,
+                    ) { compactPreview ->
+                        VideoPlayerRenderLayer(
+                            onPlayerViewCreated = ::onPlayerViewCreated,
+                            onEnhancementViewCreated = ::onEnhancementViewCreated,
+                            onDanmakuViewCreated = danmakuController::attach,
+                            onAssSubtitleViewCreated = { videoPlayer?.attachAssSubtitleView(it) },
+                            assVideoGeometry = assVideoGeometry,
+                            modifier = Modifier.fillMaxSize().then(
+                                if (glassControls) Modifier.layerBackdrop(videoBackdrop) else Modifier,
+                            ),
+                            textureSurface = glassControls,
+                        )
+                        if (inVideoPip) {
+                            VideoSubtitleOverlay(state = subtitleOverlayState)
+                            return@VideoPlaybackLayout
+                        }
+                        CompositionLocalProvider(
+                            LocalFloatingPlayerControls provides true,
+                            LocalPlayerGlass provides if (glassControls && !enhancementSessionEnabled) {
+                                { m, shape ->
+                                    m.drawBackdrop(
+                                        backdrop = videoBackdrop,
+                                        shape = { shape },
+                                        effects = {
+                                            vibrancy()
+                                            blur(10.dp.toPx())
+                                        },
+                                        onDrawSurface = { drawRect(Color.Black.copy(alpha = 0.18f)) },
+                                    )
                                 }
-                                if (
-                                    actionDialogState === selectedDialog &&
-                                    selectionDialogState == null &&
-                                    !superResolutionDialogVisible &&
-                                    videoInfoDialogText == null &&
-                                    dlnaDialogState == null &&
-                                    !videoAnnotationCapturePending
-                                ) {
+                            } else {
+                                null
+                            },
+                        ) {
+                        VideoPlayerControls(
+                            state = composeControlState,
+                            onAction = ::onComposePlayerAction,
+                            onInteractionStart = ::pauseControlsAutoHide,
+                            onInteractionEnd = ::restartControlsAutoHide,
+                            noteButtonFocusRequester = noteButtonFocusRequester,
+                            compactPreview = compactPreview,
+                            modifier = if (presentationConfig.isTv) {
+                                Modifier.padding(horizontal = 12.dp)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        }
+                        if (showStartupIndicator) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.align(Alignment.Center),
+                                color = Color.White,
+                                trackColor = Color.White.copy(alpha = 0.2f),
+                            )
+                        }
+                        VideoGestureOverlays(state = gestureOverlayState)
+                        VideoSubtitleOverlay(state = subtitleOverlayState)
+                        VideoScreenLockOverlay(
+                            locked = isScreenLocked,
+                            unlockButtonVisible = unlockButtonVisible,
+                            onLockedAreaClick = ::showLockedUi,
+                            onUnlockClick = ::exitScreenLock,
+                        )
+                        seekFeedbackState?.let { VideoSeekFeedback(it) }
+                        actionDialogState?.let { state ->
+                            VideoActionDialog(
+                                state = state,
+                                hidden = presentationConfig.isTv && tvPanelCoveredByWindow,
+                                onDismissRequest = {
                                     actionDialogState = null
-                                }
-                            },
+                                    closeSelectionDialog()
+                                    superResolutionDialogVisible = false
+                                },
+                                onItemSelected = { item, itemBounds ->
+                                    val selectedDialog = actionDialogState
+                                    val backAction = selectedDialog?.onBack
+                                    submenuAnchorBounds = itemBounds
+                                    submenuPlacement = PlayerMenuPlacement.BesideAnchor
+                                    item.onClick()
+                                    if (item.checked != null) {
+                                        showVideoSettingsPanel(lastSettingsAnchorBounds, backAction)
+                                        return@VideoActionDialog
+                                    }
+                                    if (
+                                        actionDialogState === selectedDialog &&
+                                        selectionDialogState == null &&
+                                        !superResolutionDialogVisible &&
+                                        videoInfoDialogText == null &&
+                                        dlnaDialogState == null &&
+                                        !videoAnnotationCapturePending
+                                    ) {
+                                        actionDialogState = null
+                                    }
+                                },
+                            )
+                        }
+                        if (subtitleSettingsDialogVisible) {
+                            VideoSubtitleSettingsDialog(
+                                state = buildSubtitleSettingsDialogState(),
+                                onDismissRequest = { subtitleSettingsDialogVisible = false },
+                                onSubtitleTrackSelected = ::selectSubtitleTrack,
+                                onStyleChanged = { newState ->
+                                    appSettings.videoSubtitleFontSize = newState.fontSizeSp
+                                    appSettings.videoSubtitleBold = newState.bold
+                                    appSettings.videoSubtitleItalic = newState.italic
+                                    appSettings.videoSubtitleFontFamily = newState.fontFamily.prefValue
+                                    appSettings.videoSubtitleTextColor = newState.textColor
+                                    appSettings.videoSubtitleBorderColor = newState.borderColor
+                                    appSettings.videoSubtitleBorderSize = newState.borderSize
+                                    appSettings.videoSubtitleBgColor = newState.backgroundColor
+                                    appSettings.videoSubtitleBackgroundStyle = newState.backgroundStyle.prefValue
+                                    appSettings.videoSubtitleBackgroundCornerRadius = newState.backgroundCornerRadiusDp
+                                    appSettings.videoSubtitleBackgroundPaddingHorizontal =
+                                        newState.backgroundPaddingHorizontalDp
+                                    appSettings.videoSubtitleBackgroundPaddingVertical =
+                                        newState.backgroundPaddingVerticalDp
+                                    appSettings.videoSubtitleAlignX = newState.alignX
+                                    appSettings.videoSubtitlePosition = newState.position
+                                    appSettings.videoSubtitleEdgeStyle = newState.edgeStyle.prefValue
+                                    applySubtitleOverlayStyle()
+                                },
+                                onImportFont = {
+                                    // The panel keeps its own copy of the style, so it is reopened after the pick.
+                                    subtitleSettingsDialogVisible = false
+                                    subtitleFontPicker.launch(arrayOf("*/*"))
+                                },
+                            )
+                        }
+                        chapterDialogState?.let { state ->
+                            val bookmarks by chaptersViewModel.bookmarks.collectAsState()
+                            // Bookmarks belong to the loaded details; before they load there is nothing to attach one to.
+                            val bookmarkedChapterIds = remember(bookmarks) { bookmarks.mapTo(HashSet()) { it.chapterId } }
+                            VideoChapterDialog(
+                                state = state,
+                                onDismissRequest = { chapterDialogState = null },
+                                onChapterSelected = { chapter ->
+                                    chapterDialogState = null
+                                    onChapterSelected(chapter)
+                                },
+                                onGridViewChanged = chaptersViewModel::setChaptersInGridView,
+                                bookmarkedChapterIds = bookmarkedChapterIds,
+                                onBookmarkToggle = { chapter: ContentChapter ->
+                                    val bookmarked = chapter.id in bookmarkedChapterIds
+                                    chaptersViewModel.setBookmarksForChapters(setOf(chapter.id), removeExisting = bookmarked)
+                                    showPlayerMessage(if (bookmarked) R.string.bookmark_removed else R.string.bookmark_added)
+                                }.takeIf { details != null },
+                            )
+                        }
+                        videoInfoDialogText?.let { details ->
+                            VideoPlayerInfoDialog(
+                                details = details,
+                                onDismissRequest = { videoInfoDialogText = null },
+                            )
+                        }
+                        selectionDialogState?.let { dialogState ->
+                            VideoSelectionDialog(
+                                state = dialogState,
+                                onDismissRequest = { closeSelectionDialog() },
+                                onSelect = { index ->
+                                    closeSelectionDialog()
+                                    actionDialogState = null
+                                    dialogState.onSelect(index)
+                                },
+                            )
+                        }
+                        if (nativeInitErrorVisible) {
+                            VideoPlayerNativeInitErrorDialog(onDismissRequest = ::finishAfterTransition)
+                        }
+                        if (superResolutionDialogVisible) {
+                            @Suppress("UNUSED_EXPRESSION")
+                            superResolutionDialogVersion
+                            VideoSuperResolutionDialog(
+                                state = buildSuperResolutionDialogState(),
+                                onDismissRequest = { superResolutionDialogVisible = false },
+                                onEnabledChange = ::setVideoEnhancementEnabled,
+                                onAlgorithmSelected = ::selectVideoEnhancementAlgorithm,
+                                onAnime4KPresetSelected = ::selectAnime4KPreset,
+                                onFsrSharpnessChanged = ::setFsrSharpness,
+                                onRememberAcrossVideosChanged = ::setRememberVideoEnhancement,
+                            )
+                        }
+                        dlnaDialogState?.let { state ->
+                            DlnaDeviceDialog(
+                                state = state,
+                                onDismissRequest = { dlnaDialogState = null },
+                                onDeviceSelected = ::castToDlnaDevice,
+                            )
+                        }
+                        videoAnnotationState?.let { state ->
+                            VideoAnnotationDialog(
+                                state = state,
+                                onDismissRequest = { videoAnnotationState = null },
+                                onSave = { note ->
+                                    saveVideoAnnotation(state, note)
+                                    videoAnnotationState = null
+                                },
+                            )
+                        }
+                    }
+                    if (!inVideoPip) {
+                        spaceSwitcherDelegate.Fab(
+                            modifier = Modifier.fillMaxSize(),
                         )
-                    }
-                    if (subtitleSettingsDialogVisible) {
-                        VideoSubtitleSettingsDialog(
-                            state = buildSubtitleSettingsDialogState(),
-                            onDismissRequest = { subtitleSettingsDialogVisible = false },
-                            onSubtitleTrackSelected = ::selectSubtitleTrack,
-                            onStyleChanged = { newState ->
-                                appSettings.videoSubtitleFontSize = newState.fontSizeSp
-                                appSettings.videoSubtitleBold = newState.bold
-                                appSettings.videoSubtitleItalic = newState.italic
-                                appSettings.videoSubtitleFontFamily = newState.fontFamily.prefValue
-                                appSettings.videoSubtitleTextColor = newState.textColor
-                                appSettings.videoSubtitleBorderColor = newState.borderColor
-                                appSettings.videoSubtitleBorderSize = newState.borderSize
-                                appSettings.videoSubtitleBgColor = newState.backgroundColor
-                                appSettings.videoSubtitleBackgroundStyle = newState.backgroundStyle.prefValue
-                                appSettings.videoSubtitleBackgroundCornerRadius = newState.backgroundCornerRadiusDp
-                                appSettings.videoSubtitleBackgroundPaddingHorizontal =
-                                    newState.backgroundPaddingHorizontalDp
-                                appSettings.videoSubtitleBackgroundPaddingVertical =
-                                    newState.backgroundPaddingVerticalDp
-                                appSettings.videoSubtitleAlignX = newState.alignX
-                                appSettings.videoSubtitlePosition = newState.position
-                                applySubtitleOverlayStyle()
-                            },
+                        KototoroSnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(16.dp),
                         )
+                        spaceSwitcherDelegate.Overlays()
                     }
-                    chapterDialogState?.let { state ->
-                        val bookmarks by chaptersViewModel.bookmarks.collectAsState()
-                        // Bookmarks belong to the loaded details; before they load there is nothing to attach one to.
-                        val detailsLoaded = chaptersViewModel.mangaDetails.collectAsState().value != null
-                        val bookmarkedChapterIds = remember(bookmarks) { bookmarks.mapTo(HashSet()) { it.chapterId } }
-                        VideoChapterDialog(
-                            state = state,
-                            onDismissRequest = { chapterDialogState = null },
-                            onChapterSelected = { chapter ->
-                                chapterDialogState = null
-                                onChapterSelected(chapter)
-                            },
-                            onGridViewChanged = chaptersViewModel::setChaptersInGridView,
-                            bookmarkedChapterIds = bookmarkedChapterIds,
-                            onBookmarkToggle = { chapter: ContentChapter ->
-                                val bookmarked = chapter.id in bookmarkedChapterIds
-                                chaptersViewModel.setBookmarksForChapters(setOf(chapter.id), removeExisting = bookmarked)
-                                showPlayerMessage(if (bookmarked) R.string.bookmark_removed else R.string.bookmark_added)
-                            }.takeIf { detailsLoaded },
-                        )
-                    }
-                    videoInfoDialogText?.let { details ->
-                        VideoPlayerInfoDialog(
-                            details = details,
-                            onDismissRequest = { videoInfoDialogText = null },
-                        )
-                    }
-                    selectionDialogState?.let { dialogState ->
-                        VideoSelectionDialog(
-                            state = dialogState,
-                            onDismissRequest = { closeSelectionDialog() },
-                            onSelect = { index ->
-                                closeSelectionDialog()
-                                actionDialogState = null
-                                dialogState.onSelect(index)
-                            },
-                        )
-                    }
-                    if (nativeInitErrorVisible) {
-                        VideoPlayerNativeInitErrorDialog(onDismissRequest = ::finishAfterTransition)
-                    }
-                    if (superResolutionDialogVisible) {
-                        @Suppress("UNUSED_EXPRESSION")
-                        superResolutionDialogVersion
-                        VideoSuperResolutionDialog(
-                            state = buildSuperResolutionDialogState(),
-                            onDismissRequest = { superResolutionDialogVisible = false },
-                            onEnabledChange = ::setVideoEnhancementEnabled,
-                            onAlgorithmSelected = ::selectVideoEnhancementAlgorithm,
-                            onAnime4KPresetSelected = ::selectAnime4KPreset,
-                            onFsrSharpnessChanged = ::setFsrSharpness,
-                            onRememberAcrossVideosChanged = ::setRememberVideoEnhancement,
-                        )
-                    }
-                    dlnaDialogState?.let { state ->
-                        DlnaDeviceDialog(
-                            state = state,
-                            onDismissRequest = { dlnaDialogState = null },
-                            onDeviceSelected = ::castToDlnaDevice,
-                        )
-                    }
-                    videoAnnotationState?.let { state ->
-                        VideoAnnotationDialog(
-                            state = state,
-                            onDismissRequest = { videoAnnotationState = null },
-                            onSave = { note ->
-                                saveVideoAnnotation(state, note)
-                                videoAnnotationState = null
-                            },
-                        )
-                    }
-                    spaceSwitcherDelegate.Fab(
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    KototoroSnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(16.dp),
-                    )
-                    spaceSwitcherDelegate.Overlays()
                 }
             }
         }
@@ -1127,13 +1328,19 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
 
     private fun onComposePlayerAction(action: VideoPlayerAction) {
         when (action) {
-            VideoPlayerAction.NavigateBack -> finishAfterTransition()
+            VideoPlayerAction.NavigateBack -> if (!collapsePortraitEpisodes()) leaveVideoPlayer()
             VideoPlayerAction.TogglePlayback -> videoPlayer?.let { player ->
                 if (player.isPlaying) player.pause() else player.play()
             }
             is VideoPlayerAction.SeekTo -> {
                 hideSeekFeedback()
                 videoPlayer?.seekTo(action.positionMs)
+            }
+            is VideoPlayerAction.SkipForward -> videoPlayer?.let { player ->
+                hideSeekFeedback()
+                val duration = player.durationMs
+                val target = player.positionMs + action.deltaMs
+                player.seekTo(if (duration > 0L) target.coerceAtMost(duration) else target)
             }
             VideoPlayerAction.PreviousChapter -> navigateChapter(-1)
             VideoPlayerAction.NextChapter -> navigateChapter(1)
@@ -1146,7 +1353,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 prepareDirectMenu(action.anchorBounds)
                 showAudioTrackDialog()
             }
-            is VideoPlayerAction.OpenChapterSelection -> showChapterSelectionPanel(action.anchorBounds)
+            is VideoPlayerAction.OpenChapterSelection -> openEpisodeSelection(action.anchorBounds)
             is VideoPlayerAction.OpenPlaybackSpeed -> {
                 prepareDirectMenu(action.anchorBounds)
                 showPlaybackSpeedDialog()
@@ -1181,9 +1388,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     }
 
     private fun syncComposeControlState() {
-        val chapters = chaptersViewModel.chapters.value.map { it.chapter }.ifEmpty {
-            currentMangaContent()?.chapters.orEmpty()
-        }
+        val chapters = navigationChapters()
         val currentId = readerState?.chapterId
         val currentIndex = chapters.indexOfFirst { it.id == currentId }.takeIf { it >= 0 } ?: 0
         val currentChapter = playerChapterList().find { it.id == currentId }
@@ -1208,6 +1413,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 aspectRatioOptions[appSettings.videoAspectRatio.coerceIn(0, aspectRatioOptions.lastIndex)],
             ),
         )
+        refreshPipParams(chapters)
     }
 
     private fun initializePlayerRuntime(): Boolean {
@@ -1241,8 +1447,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             override fun handleOnBackPressed() {
                 if (tvPresentationEnabled) {
                     handleTvBackPressed()
-                } else {
-                    finishAfterTransition()
+                } else if (!collapsePortraitEpisodes()) {
+                    leaveVideoPlayer()
                 }
             }
         })
@@ -1283,9 +1489,11 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             },
             progressFlusher = SpaceProgressFlusher { flushForSpaceSwitch() },
         )
-        lifecycleScope.launch {
-            if (!playerReady.await()) return@launch
+        startup.launchResolution(lifecycleScope) {
+            if (!playerReady.await()) return@launchResolution
             mangaContent = resolveLaunchContent()
+            // The content arrives after the first load of the markers (onCreate), so read them again for it.
+            loadIntroOutroSettings()
 
             // 使用新的统一方法设置标题和副标题
             updateTitleAndSubtitle()
@@ -1314,7 +1522,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             if (url.isNullOrEmpty()) {
                 // No URL provided ?nothing to play
                 finishAfterTransition()
-                return@launch
+                return@launchResolution
             }
 
             prepareAndPlay(url, source)
@@ -1689,7 +1897,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 }
             }
             playerUiState == PlayerUiState.ControlsVisible -> setUiIsVisible(false)
-            else -> finishAfterTransition()
+            else -> leaveVideoPlayer()
         }
         syncComposeControlState()
     }
@@ -1897,7 +2105,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
 
         if (manga != null) {
-            lifecycleScope.launch {
+            startup.launchResolution(lifecycleScope) {
                 try {
                     val effectiveManga = if (!manga.chapters.isNullOrEmpty()) {
                         manga
@@ -1905,6 +2113,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                         runCatching {
                             val details = mangaRepositoryFactory.create(manga.source).getDetails(manga)
                             mangaContent = details
+                            loadIntroOutroSettings()
                             updateTitleAndSubtitle()
                             details
                         }.getOrNull() ?: manga
@@ -1913,7 +2122,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                     if (chapters.isEmpty()) {
                         android.util.Log.e("VideoPlayer", "Cannot resolve non-direct URL without chapters")
                         showPlayerMessage(org.skepsun.kototoro.R.string.error_occurred, SnackbarDuration.Long)
-                        return@launch
+                        return@launchResolution
                     }
                     val repo = mangaRepositoryFactory.create(effectiveManga.source)
                     android.util.Log.d("VideoPlayer", "repo=${repo::class.simpleName} chapters=${chapters.size} source=${effectiveManga.source.name}")
@@ -1942,11 +2151,10 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                                                     videos.joinToString { it.videoTitle.ifBlank { "<untitled>" } },
                                             )
                                         }
-                                        availableVideos = videos
+                                        videoCatalog = PlaybackVideoCatalog.fromAniyomi(videos)
                                         updateQualityButtonVisibility()
                                         currentVideoSource = manga.source
-                                        currentVideoIndex = videos.indexOfFirst { it.preferred }
-                                            .takeIf { it >= 0 } ?: 0
+                                        currentVideoIndex = initialVideoIndex(videos, manga.id)
                                         val selected = videos[currentVideoIndex]
                                         val mergedHeaders = mergeHeaders(repo.getRequestHeaders(), headersToMap(selected.headers))
                                         updateExternalSubtitleCatalog(
@@ -2055,7 +2263,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                         } catch (e: Exception) {
                             android.util.Log.e("VideoPlayer", "Failed to get stream URL", e)
                             if (resolvePlaybackException(e, normalizedUrl, source, headers, startMs)) {
-                                return@launch
+                                return@launchResolution
                             }
                             false
                         }
@@ -2077,7 +2285,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 } catch (e: Exception) {
                     android.util.Log.e("VideoPlayer", "Failed to load video", e)
                     if (resolvePlaybackException(e, normalizedUrl, source, headers, startMs)) {
-                        return@launch
+                        return@launchResolution
                     }
                     showPlayerMessage(org.skepsun.kototoro.R.string.error_occurred, SnackbarDuration.Long)
                 }
@@ -2120,7 +2328,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         source: ParsersContentSource?,
         headers: Map<String, String>?,
     ) {
-        lifecycleScope.launch {
+        startup.launchResolution(lifecycleScope) {
             val sniffed = runCatching {
                 webViewExecutor.sniffMediaUrl(
                     url = url,
@@ -2141,7 +2349,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                     source = source,
                     headers = mergeHeaders(headers, sniffed.headers),
                 )
-                return@launch
+                return@launchResolution
             }
 
             Log.d("VideoPlayer", "No playable media sniffed from web page, fallback to browser: $url")
@@ -2200,6 +2408,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         startMs: Long? = null,
         isTorrent: Boolean = url.isTorrentLocator(),
         forceHls: Boolean = false,
+        attachExternalSubtitles: Boolean = true,
     ) {
         hideSeekFeedback()
         externalTrackLoadingJob?.cancel()
@@ -2210,17 +2419,23 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
         if (currentMediaUrl != url) {
             torrentStreamService.release(currentMediaUrl)
+            failedExternalSubtitleIds.clear()
         }
         hasRestoredProgress = false
         hasCurrentMediaLoaded = false
         currentMediaUrl = url
+        if (source is CloudstreamSource) failedCloudstreamMirrors.remove(url)
         currentVideoSource = source
         currentMediaHeaders = headers
         currentMediaForceHls = forceHls
         maybeLoadDanmaku()
+        val cloudstreamLink = cloudstreamPlaybackLinks[url]?.takeIf { it.page.source == source }
+        val videoInterceptor = cloudstreamLink?.videoInterceptor
         val declaredKind = when {
             isTorrent -> PlaybackMediaKind.TORRENT
             forceHls -> PlaybackMediaKind.HLS
+            cloudstreamLink?.type == com.lagradost.cloudstream3.utils.ExtractorLinkType.M3U8 -> PlaybackMediaKind.HLS
+            cloudstreamLink?.type == com.lagradost.cloudstream3.utils.ExtractorLinkType.DASH -> PlaybackMediaKind.DASH
             else -> PlaybackMediaKind.AUTO
         }
         val normalized = PlaybackRequestNormalizer.normalize(
@@ -2265,12 +2480,17 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         } else {
             null
         }
-        val dynamicCloudstreamPlaylistUrl = createCloudstreamPlaylistProxyUrl(
-            url = url,
-            headers = mergedHeaders,
-            source = source,
-            forceHls = forceHls,
-        )
+        val dynamicCloudstreamPlaylistUrl = if (videoInterceptor != null) {
+            // Let the plugin's getVideoInterceptor see original playlist/key/segment URLs directly.
+            null
+        } else {
+            createCloudstreamPlaylistProxyUrl(
+                url = url,
+                headers = mergedHeaders,
+                source = source,
+                forceHls = forceHls,
+            )
+        }
         val (playUrl, playHeaders) = if (aniyomiPlaylistProxyUrl != null) {
             Log.d("VideoPlayerActivity", "Using Aniyomi HLS compatibility proxy for URL: $url")
             aniyomiPlaylistProxyUrl to emptyMap<String, String>()
@@ -2295,28 +2515,43 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 "aniyomiCompat=${aniyomiPlaylistProxyUrl != null}",
         )
 
+        loopbackDashErrorJob?.cancel()
+        loopbackDashErrorJob = null
         val requestId = "${++playbackRequestGeneration}:${playUrl.hashCode()}"
         val mediaKind = normalized.mediaKind.takeUnless { dynamicCloudstreamPlaylistUrl != null }
             ?: PlaybackMediaKind.HLS
-        activePlaybackSubtitles = pendingExternalSubtitles
+        activePlaybackSubtitles = if (attachExternalSubtitles) pendingExternalSubtitles else emptyList()
         if (::subtitleSessionController.isInitialized) {
-            subtitleSessionController.updateExternalTracks(activePlaybackSubtitles)
+            subtitleSessionController.setActivePlaybackLine(url)
+            subtitleSessionController.updateExternalTracks(
+                resolveSubtitleLineByUniqueHost(
+                    pendingExternalSubtitles,
+                    availableVideos.map { it.videoUrl to it.videoTitle },
+                ),
+            )
             subtitleSessionController.updateEmbeddedTracks(emptyList())
         }
         if (::videoZoomController.isInitialized) {
             videoZoomController.reset()
         }
-        videoPlayer?.load(
-            PlaybackRequest(
-                requestId = requestId,
-                uri = Uri.parse(playUrl),
-                mediaKind = mediaKind,
-                headers = playHeaders,
-                subtitles = activePlaybackSubtitles,
-                externalAudio = pendingExternalAudio,
-                startPositionMs = initialStartMs ?: 0L,
-            ),
-        )
+        val player = videoPlayer ?: return
+        startup.load {
+            player.load(
+                PlaybackRequest(
+                    requestId = requestId,
+                    uri = Uri.parse(playUrl),
+                    mediaKind = mediaKind,
+                    headers = playHeaders,
+                    subtitles = activePlaybackSubtitles,
+                    externalAudio = cloudstreamLink?.audioTracks
+                        ?: pendingExternalAudio.map { ContentExternalTrack(it.url, it.lang) },
+                    startPositionMs = initialStartMs ?: 0L,
+                    httpInterceptor = videoInterceptor,
+                    allowAniyomiLoopbackDashCodecProbe =
+                        videoCatalog.allowsAniyomiLoopbackProbe(source, currentVideoIndex, url, playUrl),
+                ),
+            )
+        }
         pendingExternalSubtitles = emptyList()
         pendingExternalAudio = emptyList()
         updateTitleAndSubtitle()
@@ -2336,7 +2571,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     ) {
         val resolveAndPlay = {
             torrentResolutionJob?.cancel()
-            torrentResolutionJob = lifecycleScope.launch {
+            torrentResolutionJob = startup.launchResolution(lifecycleScope) {
                 runCatching {
                     torrentStreamService.resolve(locator, headers.orEmpty())
                 }.onSuccess { streamUrl ->
@@ -2717,6 +2952,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
         currentVideoSource = source
         availableVideos = emptyList()
+        failedCloudstreamMirrors.clear()
+        cloudstreamPlaybackLinks.clear()
         currentVideoIndex = 0
         pendingExternalSubtitles = emptyList()
         pendingExternalAudio = emptyList()
@@ -2748,7 +2985,6 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 .takeIf { it >= 0 }
                 ?: 0
             updateExternalSubtitleCatalog(subtitlesByUrl.values.toList())
-            pendingExternalAudio = selected.audioTracks
             Log.d(
                 "VideoPlayerActivity",
                 "Starting Cloudstream playback after link collection url=${selected.videoUrl} " +
@@ -2806,10 +3042,17 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                         },
                     )
                     if (videosByUrl.putIfAbsent(video.videoUrl, updatedVideo) != null) return@collect
+                    cloudstreamPlaybackLinks[video.videoUrl] = event
                     refreshVideos()
                     // Match Cloudstream's generator behavior: publish and consume links as callbacks
                     // arrive instead of waiting for every extractor to finish.
-                    startPlayerFromAvailableLink()
+                    if (startedVideoUrl != null && currentMediaUrl in failedCloudstreamMirrors &&
+                        cloudstreamFallbackJob?.isActive != true
+                    ) {
+                        tryNextCloudstreamMirror("new_mirror_available", null)
+                    } else {
+                        startPlayerFromAvailableLink()
+                    }
                 }
                 is CloudstreamPlaybackEvent.Subtitle -> {
                     if (!event.track.url.startsWith("http://") && !event.track.url.startsWith("https://")) {
@@ -2860,6 +3103,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (newConfig.orientation != Configuration.ORIENTATION_PORTRAIT) collapsePortraitEpisodes()
         applyPlayerUiState(playerUiState)
         applyControlsAlpha()
         applySubtitleOverlayStyle()
@@ -2957,6 +3201,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private val hideLockUiRunnable = Runnable { unlockButtonVisible = false }
 
     private fun enterScreenLock() {
+        collapsePortraitEpisodes()
         isScreenLocked = true
         spaceSwitcherDelegate.invalidateAvailability()
         updateScreenLockButtonState()
@@ -3035,12 +3280,12 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 ),
                 VideoActionDialogItem(
                     title = getString(R.string.video_mark_intro),
-                    iconRes = R.drawable.ic_fast_forward,
+                    iconRes = R.drawable.ic_mark_intro,
                     onClick = { onComposePlayerAction(VideoPlayerAction.ToggleIntroMarker) },
                 ),
                 VideoActionDialogItem(
                     title = getString(R.string.video_mark_outro),
-                    iconRes = R.drawable.ic_fast_rewind,
+                    iconRes = R.drawable.ic_mark_outro,
                     onClick = { onComposePlayerAction(VideoPlayerAction.ToggleOutroMarker) },
                 ),
                 VideoActionDialogItem(
@@ -3061,7 +3306,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 VideoActionDialogItem(
                     title = getString(R.string.video_picture_in_picture),
                     iconRes = R.drawable.ic_picture_in_picture,
-                    onClick = ::enterPictureInPicture,
+                    onClick = { enterPictureInPicture(showUnsupported = true) },
                 ),
                 VideoActionDialogItem(
                     title = getString(R.string.ai_video_enhancement_settings),
@@ -3181,7 +3426,40 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                     appSettings.videoAutoNextEnabled = !appSettings.videoAutoNextEnabled
                 },
             ),
-        )
+            PlayerSettingsAction(
+                title = getString(R.string.video_auto_picture_in_picture),
+                subtitle = if (appSettings.videoAutoPictureInPicture) enabledText else disabledText,
+                iconRes = R.drawable.ic_picture_in_picture,
+                isChecked = appSettings.videoAutoPictureInPicture,
+                onClick = {
+                    appSettings.videoAutoPictureInPicture = !appSettings.videoAutoPictureInPicture
+                    refreshPipParams()
+                },
+            ).takeIf { supportsVideoPip },
+        ).filterNotNull()
+    }
+
+    private fun collapsePortraitEpisodes(): Boolean {
+        if (!portraitEpisodesExpanded) return false
+        portraitEpisodesExpanded = false
+        return true
+    }
+
+    private fun openEpisodeSelection(anchorBounds: IntRect) {
+        if (canShowPortraitEpisodes(
+                resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT,
+                tvPresentationEnabled,
+                inVideoPip,
+                isScreenLocked,
+                playerChapterList().isNotEmpty(),
+            )
+        ) {
+            actionDialogState = null
+            chapterDialogState = null
+            portraitEpisodesExpanded = !portraitEpisodesExpanded
+        } else {
+            showChapterSelectionPanel(anchorBounds)
+        }
     }
 
     private fun showChapterSelectionPanel(anchorBounds: IntRect) {
@@ -3255,8 +3533,15 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
     }
 
+    /** The work the markers belong to; the content can arrive after the first load, so it is resolved again here. */
+    private fun markerTargetId(): Long {
+        if (currentMangaId == 0L) currentMangaId = currentMangaContent()?.id ?: 0L
+        if (currentMangaId == 0L) showPlayerMessage(R.string.video_skip_marker_unavailable)
+        return currentMangaId
+    }
+
     private fun toggleIntroMarker() {
-        if (currentMangaId == 0L) return
+        if (markerTargetId() == 0L) return
         if (introEndMs > 0) {
             introEndMs = 0L
             appSettings.clearIntroEndMs(currentMangaId)
@@ -3271,7 +3556,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     }
 
     private fun toggleOutroMarker() {
-        if (currentMangaId == 0L) return
+        if (markerTargetId() == 0L) return
         if (outroStartMs > 0) {
             outroStartMs = 0L
             appSettings.clearOutroStartMs(currentMangaId)
@@ -3344,8 +3629,13 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     }
 
     private fun updateExternalSubtitleCatalog(tracks: List<PlaybackSubtitle>) {
-        pendingExternalSubtitles = tracks.distinctBy(PlaybackSubtitle::id)
+        val associated = resolveSubtitleLineByUniqueHost(
+            tracks.distinctBy(PlaybackSubtitle::id),
+            availableVideos.map { it.videoUrl to it.videoTitle },
+        )
+        pendingExternalSubtitles = associated
         if (::subtitleSessionController.isInitialized) {
+            subtitleSessionController.setActivePlaybackLine(currentMediaUrl)
             subtitleSessionController.updateExternalTracks(pendingExternalSubtitles)
         }
         subtitleCatalogVersion++
@@ -3383,6 +3673,9 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         if (track.origin == SubtitleOrigin.EMBEDDED || track.uri == null) {
             return SubtitleSelectionResult.Failed("Subtitle track is not available in the current media")
         }
+        if (track.id in failedExternalSubtitleIds) {
+            return SubtitleSelectionResult.Failed(getString(R.string.video_subtitle_load_failed))
+        }
         val existingReload = pendingSubtitleReload
         if (existingReload?.trackId == track.id) return existingReload.completion.await()
         val mediaUrl = currentMediaUrl
@@ -3398,7 +3691,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             completion = completion,
         )
         pendingExternalSubtitles = subtitleSessionController.state.value.tracks
-            .filter { it.origin != SubtitleOrigin.EMBEDDED }
+            .filter { it.origin != SubtitleOrigin.EMBEDDED && it.id !in failedExternalSubtitleIds }
         startPlayback(
             url = mediaUrl,
             source = currentVideoSource,
@@ -3431,14 +3724,13 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         // Media3 pushes CueGroup updates through VideoPlayerEngine.Listener.
     }
 
-    /**
-     * Update the subtitle overlay TextView with the given text.
-     * Can be called from any thread ?dispatches to UI thread.
-     */
     fun applySubtitleOverlayStyle() {
         val settings = appSettings
+        val geometry = videoPipSubtitleGeometry(
+            settings.videoSubtitleFontSize, settings.videoSubtitlePosition, inVideoPip,
+        )
         subtitleOverlayState = subtitleOverlayState.copy(
-            fontSizeSp = settings.videoSubtitleFontSize,
+            fontSizeSp = geometry.fontSizeSp,
             bold = settings.videoSubtitleBold,
             italic = settings.videoSubtitleItalic,
             fontFamily = SubtitleFontFamily.fromPrefValue(settings.videoSubtitleFontFamily),
@@ -3451,14 +3743,17 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             backgroundPaddingHorizontalDp = settings.videoSubtitleBackgroundPaddingHorizontal,
             backgroundPaddingVerticalDp = settings.videoSubtitleBackgroundPaddingVertical,
             alignX = settings.videoSubtitleAlignX,
-            bottomPositionDp = settings.videoSubtitlePosition,
+            bottomPositionDp = geometry.bottomDp,
+            horizontalMarginDp = geometry.horizontalDp,
+            edgeStyle = SubtitleEdgeStyle.fromPrefValue(settings.videoSubtitleEdgeStyle),
+            customFontPath = SubtitleFontStore.file(this, settings.videoSubtitleCustomFont)?.absolutePath,
         )
     }
 
     private fun updateSubtitleOverlay(text: String?) {
         runOnUiThread {
             applySubtitleOverlayStyle()
-            subtitleOverlayState = subtitleOverlayState.copy(text = text?.takeIf(String::isNotBlank))
+            subtitleOverlayState = subtitleOverlayState.copy(text = text)
         }
     }
 
@@ -3481,8 +3776,10 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                     Log.d("VideoPlayerActivity", "Restored manual selection: subtitles off")
                 }
                 is ManualSubtitleSelection.Track -> {
-                    // Try to find a matching track by language or title
-                    val match = subTracks.find { track ->
+                    // Prefer exact stable track ID match after reload, then fall back to language or title.
+                    val match = manualSelection.id?.let { savedId ->
+                        subTracks.find { it.id == savedId }
+                    } ?: subTracks.find { track ->
                         (!manualSelection.language.isNullOrBlank() && track.language?.equals(manualSelection.language, ignoreCase = true) == true) ||
                         (!manualSelection.title.isNullOrBlank() && track.title?.equals(manualSelection.title, ignoreCase = true) == true)
                     }
@@ -3501,14 +3798,22 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             }
         }
 
-        // Auto-select audio track matching system language (if multiple audio tracks exist)
+        // Audio: restore the user's manual choice; only without one fall back to the system language
         val audioTracks = player.getAudioTracks()
         if (audioTracks.size > 1) {
+            val manualAudio = userManualAudioSelection
+            val manualMatch = manualAudio?.let { selection ->
+                audioTracks.find { track ->
+                    (!selection.language.isNullOrBlank() && track.language?.equals(selection.language, ignoreCase = true) == true) ||
+                    (!selection.title.isNullOrBlank() && track.title?.equals(selection.title, ignoreCase = true) == true)
+                }
+            }
             val systemLang = java.util.Locale.getDefault().language
-            val match = audioTracks.find { it.language?.startsWith(systemLang, ignoreCase = true) == true }
+            val match = manualMatch ?: audioTracks.takeIf { manualAudio == null }
+                ?.find { it.language?.startsWith(systemLang, ignoreCase = true) == true }
             if (match != null && !match.isSelected) {
                 player.setAudioTrack(match.id)
-                Log.d("VideoPlayerActivity", "Auto-selected audio: ${match.displayName()}")
+                Log.d("VideoPlayerActivity", "Auto-selected audio: ${match.displayName()} manual=${manualMatch != null}")
             }
         }
     }
@@ -3525,7 +3830,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
 
     private sealed class ManualSubtitleSelection {
         data object Off : ManualSubtitleSelection()
-        data class Track(val language: String?, val title: String?) : ManualSubtitleSelection()
+        data class Track(val language: String?, val title: String?, val id: String? = null) : ManualSubtitleSelection()
     }
 
     fun applySuperResolutionFromSettings() {
@@ -3658,6 +3963,18 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     private fun handlePlaybackFallback(trigger: String, detail: String?): Boolean {
         if (currentVideoSource !is CloudstreamSource) return false
         if (cloudstreamFallbackJob?.isActive == true) return true
+        // A failed external subtitle is also reported as a Media3 source error.
+        // Retry the same stream alone before discarding a working mirror.
+        if (trigger == "media3_playback_error" && activePlaybackSubtitles.isNotEmpty()) {
+            val url = currentMediaUrl ?: return false
+            pendingExternalSubtitles = subtitleSessionController.state.value.tracks.filter { it.uri != null }
+            startPlayback(
+                url, currentVideoSource, currentMediaHeaders, videoPlayer?.positionMs ?: currentMediaStartMs,
+                forceHls = currentMediaForceHls,
+                attachExternalSubtitles = false,
+            )
+            return true
+        }
         if (
             shouldProbeCloudstreamAsHls(
                 trigger = trigger,
@@ -3674,16 +3991,19 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 originalHeaders = headers.orEmpty(),
                 isCloudstream = true,
             ).headers
-            cloudstreamFallbackJob = lifecycleScope.launch {
+            val probeClient = contentHttpClient.withPlaybackInterceptor(
+                cloudstreamPlaybackLinks[url]?.takeIf { it.page.source == source }?.videoInterceptor,
+            )
+            cloudstreamFallbackJob = startup.launchResolution(lifecycleScope) {
                 val isHls = runCatching {
                     withTimeoutOrNull(CLOUDSTREAM_HLS_PROBE_TIMEOUT_MS) {
-                        HlsManifestProbe(contentHttpClient).isHls(url, safeHeaders)
+                        HlsManifestProbe(probeClient).isHls(url, safeHeaders)
                     } == true
                 }.getOrElse { error ->
                     Log.d("VideoPlayer", "Cloudstream HLS probe failed url=$url", error)
                     false
                 }
-                if (currentMediaUrl != url || currentVideoSource !== source) return@launch
+                if (currentMediaUrl != url || currentVideoSource !== source) return@launchResolution
                 if (isHls) {
                     Log.d(
                         "VideoPlayer",
@@ -3710,12 +4030,13 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     }
 
     private fun launchNextCloudstreamMirror(trigger: String, detail: String?): Boolean {
-        if (!hasNextCloudstreamMirror()) {
+        currentMediaUrl?.let(failedCloudstreamMirrors::add)
+        if (nextCloudstreamMirror() == null) {
             logMissingCloudstreamMirror(trigger, detail)
             showPlayerMessage(org.skepsun.kototoro.R.string.error_occurred, SnackbarDuration.Long)
             return false
         }
-        cloudstreamFallbackJob = lifecycleScope.launch {
+        cloudstreamFallbackJob = startup.launchResolution(lifecycleScope) {
             tryNextCloudstreamMirror(trigger, detail)
         }.also { job ->
             job.invokeOnCompletion {
@@ -3725,27 +4046,17 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         return true
     }
 
-    private fun hasNextCloudstreamMirror(): Boolean {
-        val activeVideoIndex = availableVideos
-            .indexOfFirst { it.videoUrl == currentMediaUrl }
-            .takeIf { it >= 0 }
-            ?: currentVideoIndex
-        return availableVideos.getOrNull(activeVideoIndex + 1) != null
-    }
+    private fun nextCloudstreamMirror(): Video? = availableVideos.nextCloudstreamMirror(currentMediaUrl, failedCloudstreamMirrors)
 
     private fun tryNextCloudstreamMirror(trigger: String, detail: String?) {
-        val activeVideoIndex = availableVideos
-            .indexOfFirst { it.videoUrl == currentMediaUrl }
-            .takeIf { it >= 0 }
-            ?: currentVideoIndex
-        currentVideoIndex = activeVideoIndex
-        val firstCandidate = availableVideos.getOrNull(activeVideoIndex + 1) ?: run {
-            logMissingCloudstreamMirror(trigger, detail, activeVideoIndex)
+        currentMediaUrl?.let(failedCloudstreamMirrors::add)
+        val activeVideoIndex = currentVideoIndex
+        val firstCandidate = nextCloudstreamMirror() ?: run {
+            logMissingCloudstreamMirror(trigger, detail)
             showPlayerMessage(org.skepsun.kototoro.R.string.error_occurred, SnackbarDuration.Long)
             return
         }
-        val candidateIndex = availableVideos.indexOfFirst { it.videoUrl == firstCandidate.videoUrl }
-        if (candidateIndex < 0) return
+        val candidateIndex = availableVideos.indexOf(firstCandidate)
         Log.d(
             "VideoPlayer",
             "Cloudstream playback failed, trying next mirror trigger=$trigger " +
@@ -3850,7 +4161,11 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         val state = subtitleSessionController.state.value
         val tracks = state.tracks
         val trackOptions = arrayOf(getString(org.skepsun.kototoro.R.string.video_subtitle_off)) +
-            tracks.map(::subtitleDisplayName).toTypedArray()
+            buildSubtitleDisplayNames(
+                tracks = tracks,
+                embeddedOriginLabel = getString(R.string.video_subtitle_embedded),
+                externalOriginLabel = getString(R.string.video_subtitle_external),
+            ).toTypedArray()
         return VideoSubtitleSettingsDialogState(
             fontSizeSp = appSettings.videoSubtitleFontSize,
             bold = appSettings.videoSubtitleBold,
@@ -3866,6 +4181,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             backgroundPaddingVerticalDp = appSettings.videoSubtitleBackgroundPaddingVertical,
             alignX = appSettings.videoSubtitleAlignX,
             position = appSettings.videoSubtitlePosition,
+            edgeStyle = SubtitleEdgeStyle.fromPrefValue(appSettings.videoSubtitleEdgeStyle),
+            hasCustomFont = SubtitleFontStore.file(this, appSettings.videoSubtitleCustomFont) != null,
             subtitleTrackOptions = if (tracks.isEmpty()) emptyList() else trackOptions.toList(),
             subtitleTrackSelectedIndex = subtitlePanelSelectedIndex,
             anchorBounds = lastSettingsAnchorBounds,
@@ -3894,19 +4211,15 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             userManualSubtitleSelection = ManualSubtitleSelection.Track(
                 language = track.languageTag,
                 title = track.label,
+                id = track.id,
             )
-            lifecycleScope.launch { subtitleSessionController.select(track.id) }
+            lifecycleScope.launch {
+                subtitleSessionController.select(track.id)
+                if (subtitleSessionController.state.value.error != null) {
+                    showPlayerMessage(R.string.video_subtitle_load_failed)
+                }
+            }
         }
-    }
-
-    private fun subtitleDisplayName(track: PlaybackSubtitle): String {
-        val origin = if (track.origin == SubtitleOrigin.EMBEDDED) {
-            getString(R.string.video_subtitle_embedded)
-        } else {
-            getString(R.string.video_subtitle_external)
-        }
-        // The label already carries the language/title; the raw language tag would only repeat it.
-        return listOfNotNull(track.label.takeIf(String::isNotBlank), origin).joinToString(" · ")
     }
 
     private fun showAudioTrackDialog() {
@@ -3919,7 +4232,9 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         val labels = tracks.map { it.displayName() }.toTypedArray()
         val checked = tracks.indexOfFirst { it.isSelected }.coerceAtLeast(0)
         showSelectionDialog(R.string.video_audio_track, labels.asList(), checked) { which ->
-            player.setAudioTrack(tracks[which].id)
+            val track = tracks[which]
+            userManualAudioSelection = ManualSubtitleSelection.Track(language = track.language, title = track.title)
+            player.setAudioTrack(track.id)
         }
     }
 
@@ -3935,6 +4250,9 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         val selected = currentVideoIndex.coerceIn(0, titles.lastIndex)
         showSelectionDialog(R.string.video_quality, titles.asList(), selected) { which ->
             val selectedVideo = videoSnapshot.getOrNull(which) ?: return@showSelectionDialog
+            currentMangaContent()?.id?.takeIf { it != 0L }?.let { mangaId ->
+                appSettings.setRememberedVideoStream(mangaId, RememberedVideoStream.of(selectedVideo).encode())
+            }
             switchVideoQuality(selectedVideo)
         }
         probeVideoSizes(videoSnapshot)
@@ -4092,11 +4410,17 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         )
     }
 
+    /** The stream to start with: the one picked by hand for this title earlier, else the source's preferred, else first. */
+    private fun initialVideoIndex(videos: List<Video>, mangaId: Long): Int =
+        videos.indexOfRemembered(RememberedVideoStream.decode(appSettings.getRememberedVideoStream(mangaId)))
+            ?: videos.indexOfFirst { it.preferred }.takeIf { it >= 0 }
+            ?: 0
+
     private fun switchVideoQuality(
         selection: Video,
         resumeMs: Long = videoPlayer?.positionMs ?: 0L,
     ) {
-        val resolved = availableVideos.resolveCloudstreamVideo(selection)
+        val resolved = videoCatalog.resolveSelection(selection)
         if (resolved == null) {
             Log.d("VideoPlayer", "Ignoring stale video selection url=${selection.videoUrl}")
             return
@@ -4241,12 +4565,12 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     override fun onResume() {
         super.onResume()
         if (::enhancementView.isInitialized) enhancementView.resumeVideoSurface()
+        refreshPipParams()
     }
 
     override fun onPause() {
         hideSeekFeedback()
         tvKeyDispatcher.reset()
-        if (::enhancementView.isInitialized) enhancementView.pauseVideoSurface()
         super.onPause()
     }
 
@@ -4263,6 +4587,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         finishReadingSession()
         videoLocalCacheProxy.logSessionStats("onStop")
         videoPlayer?.pause()
+        if (::enhancementView.isInitialized) enhancementView.pauseVideoSurface()
         torrentStreamService.pause(currentMediaUrl)
         setPlaybackKeepScreenOn(false)
         danmakuController.pause()
@@ -4315,6 +4640,10 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
     }
 
     override fun onDestroy() {
+        if (pipReceiverRegistered) {
+            unregisterReceiver(pipActionReceiver)
+            pipReceiverRegistered = false
+        }
         hideSeekFeedback()
         clearCloudstreamLinkResolution()
         setPlaybackKeepScreenOn(false)
@@ -4387,6 +4716,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         if (::videoZoomController.isInitialized) {
             videoZoomController.reset()
         }
+        assVideoGeometry = assVideoGeometry.copy(aspectMode = appSettings.videoAspectRatio)
         videoPlayer?.setAspectRatio(appSettings.videoAspectRatio)
     }
 
@@ -4446,6 +4776,9 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 ?: videoPlayer?.getPropertyString("video-params/fps")
                 ?: videoPlayer?.getPropertyString("container-fps")
             ).orDash()
+        val videoProfile = videoPlayer?.getPropertyString("video-profile").orDash()
+        val droppedFrames = videoPlayer?.getPropertyString("dropped-frames").orDash()
+        val playbackState = videoPlayer?.getPropertyString("playback-state").orDash()
         val sourceName = currentVideoSource?.name.orDash()
         val proxyStats = videoLocalCacheProxy.getSessionStatsSnapshot()
         val diagnostics = playbackDiagnostics.snapshot()
@@ -4474,6 +4807,9 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             appendLine(getString(org.skepsun.kototoro.R.string.video_info_audio_codec, audioCodec))
             appendLine(getString(org.skepsun.kototoro.R.string.video_info_resolution, resolution))
             appendLine(getString(org.skepsun.kototoro.R.string.video_info_fps, fps))
+            appendLine(getString(org.skepsun.kototoro.R.string.video_info_video_profile, videoProfile))
+            appendLine(getString(org.skepsun.kototoro.R.string.video_info_dropped_frames, droppedFrames))
+            appendLine(getString(org.skepsun.kototoro.R.string.video_info_playback_state, playbackState))
             appendLine()
             appendLine(getString(org.skepsun.kototoro.R.string.video_info_proxy_stats))
             appendLine(getString(org.skepsun.kototoro.R.string.video_info_hits, proxyStats.hit))
@@ -4502,24 +4838,112 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         }
     }
 
-    private fun enterPictureInPicture() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val pm = packageManager
-        if (!pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            showPlayerMessage(org.skepsun.kototoro.R.string.operation_not_supported)
-            return
+    private fun leaveVideoPlayer() {
+        if (!shouldAutoEnterPip() || !enterPictureInPicture()) {
+            finishAfterTransition()
         }
-        setUiIsVisible(false)
-        val paramsBuilder = PictureInPictureParams.Builder()
-        val pipWidth = videoPlayer?.getPropertyString("video-params/w")?.toIntOrNull()
-        val pipHeight = videoPlayer?.getPropertyString("video-params/h")?.toIntOrNull()
-        if (pipWidth != null && pipHeight != null && pipWidth > 0 && pipHeight > 0) {
-            paramsBuilder.setAspectRatio(Rational(pipWidth, pipHeight))
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && shouldAutoEnterPip()) {
+            enterPictureInPicture()
         }
+    }
+
+    private fun shouldAutoEnterPip(): Boolean = shouldAutoEnterVideoPip(
+        enabled = appSettings.videoAutoPictureInPicture,
+        supported = supportsVideoPip,
+        playing = videoPlayer?.isPlaying == true,
+        alreadyInPip = isInPictureInPictureMode,
+        finishing = isFinishing,
+    )
+
+    private fun ensurePipReceiver() {
+        if (pipReceiverRegistered) return
+        ContextCompat.registerReceiver(
+            this, pipActionReceiver, IntentFilter(pipBroadcastAction), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        pipReceiverRegistered = true
+    }
+
+    private fun enterPictureInPicture(showUnsupported: Boolean = false): Boolean {
+        if (!supportsVideoPip) {
+            if (showUnsupported) showPlayerMessage(R.string.operation_not_supported)
+            return false
+        }
+        ensurePipReceiver()
+        val state = currentPipActionState()
+        val entered = try {
+            enterPictureInPictureMode(buildPipParams(state))
+        } catch (e: IllegalStateException) {
+            Log.w("VideoPlayerActivity", "Picture-in-picture entry was rejected", e)
+            false
+        }
+        if (!entered && showUnsupported) showPlayerMessage(R.string.operation_not_supported)
+        return entered
+    }
+
+    private fun currentPipActionState(chapters: List<ContentChapter> = navigationChapters()): VideoPipActionState {
+        val currentId = readerState?.chapterId ?: chapters.firstOrNull()?.id
+        return VideoPipActionState(
+            playing = videoPlayer?.isPlaying == true,
+            canControlPlayback = videoPlayer != null && hasCurrentMediaLoaded,
+            autoEnter = shouldAutoEnterPip(),
+            episodeIndex = if (chapterSelectionJob?.isActive == true) {
+                -1
+            } else {
+                chapters.indexOfFirst { it.id == currentId }
+            },
+            episodeCount = chapters.size,
+        )
+    }
+
+    private fun refreshPipParams(chapters: List<ContentChapter>? = null) {
+        if (!supportsVideoPip || isFinishing || isDestroyed) return
+        if (!inVideoPip && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        // API 31+ needs parameters before the Home gesture, including when the setting is disabled again.
+        if (!inVideoPip && lastPipParams == null && !shouldAutoEnterPip()) return
+        val state = currentPipActionState(chapters ?: navigationChapters())
+        val paramsKey = state to assVideoGeometry.aspect
+        if (paramsKey == lastPipParams) return
+        ensurePipReceiver()
+        setPictureInPictureParams(buildPipParams(state))
+        lastPipParams = paramsKey
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(state: VideoPipActionState): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+        val aspect = assVideoGeometry.aspect
+        if (aspect > 0f && aspect.isFinite()) {
+            // Android only accepts PiP ratios between 1:2.39 and 2.39:1.
+            builder.setAspectRatio(Rational((aspect.coerceIn(0.419f, 2.386f) * 1_000).toInt(), 1_000))
+        }
+        activeVideoSurface()?.let { surface ->
+            val bounds = android.graphics.Rect()
+            if (surface.getGlobalVisibleRect(bounds)) builder.setSourceRectHint(bounds)
+        }
+        val controls = state.commands()
+        builder.setActions(controls.map { command ->
+            val (icon, title) = when (command) {
+                VideoPipCommand.PREVIOUS -> android.R.drawable.ic_media_previous to R.string.prev_chapter
+                VideoPipCommand.PLAY -> android.R.drawable.ic_media_play to R.string.video_play
+                VideoPipCommand.PAUSE -> android.R.drawable.ic_media_pause to R.string.video_pause
+                VideoPipCommand.NEXT -> android.R.drawable.ic_media_next to R.string.next_chapter
+            }
+            val label = getString(title)
+            val intent = Intent(pipBroadcastAction).setPackage(packageName).putExtra("command", command.ordinal)
+            val pendingIntent = PendingIntent.getBroadcast(this, command.ordinal, intent, PendingIntent.FLAG_IMMUTABLE)
+            RemoteAction(Icon.createWithResource(this, icon), label, label, pendingIntent).apply {
+                isEnabled = state.isEnabled(command)
+            }
+        })
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            paramsBuilder.setSeamlessResizeEnabled(false)
+            builder.setAutoEnterEnabled(state.autoEnter)
+            builder.setSeamlessResizeEnabled(false)
         }
-        enterPictureInPictureMode(paramsBuilder.build())
+        return builder.build()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -4527,15 +4951,38 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inVideoPip = isInPictureInPictureMode
+        if (inVideoPip) collapsePortraitEpisodes()
+        danmakuController.setPipMode(inVideoPip)
+        lastPipParams = null
+        applySubtitleOverlayStyle()
         if (isInPictureInPictureMode) {
             setUiIsVisible(false)
             if (::videoZoomController.isInitialized) {
                 videoZoomController.reset()
             }
         }
+        refreshPipParams()
     }
 
     private fun captureCurrentFrame(callback: (Bitmap?) -> Unit) {
+        // With glass controls the video is on a texture, which PixelCopy cannot read; it hands its frame over directly.
+        val enhancementShowing = ::enhancementView.isInitialized &&
+            enhancementView.visibility == View.VISIBLE && enhancementView.alpha > 0f
+        val textureView = if (!enhancementShowing && ::playerView.isInitialized) {
+            playerView.videoSurfaceView as? android.view.TextureView
+        } else {
+            null
+        }
+        if (textureView != null) {
+            val frame = if (textureView.isAvailable && textureView.width > 0 && textureView.height > 0) {
+                runCatching { textureView.getBitmap(textureView.width, textureView.height) }.getOrNull()
+            } else {
+                null
+            }
+            callback(frame)
+            return
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             callback(null)
             return
@@ -4854,6 +5301,12 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             android.util.Log.d("VideoPlayer", "Invalid history percent: $overall")
             return
         }
+        // The saved playback position; `percent` already counts a nearly finished episode as whole.
+        val savedFraction = (history.scroll / 10000f).takeIf { it > 0f && it <= 1f }
+        if (savedFraction != null) {
+            pendingInitialSeekPercent = savedFraction
+            return
+        }
         if (overall >= 0.98f) {
             android.util.Log.d("VideoPlayer", "Skip history seek: overall=$overall")
             return
@@ -4922,12 +5375,21 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         val mangaSeed = currentMangaContent() ?: return null
         val dur = exo.durationMs
         val pos = exo.positionMs
+        val canCaptureEpisodeTiming = hasCurrentMediaLoaded &&
+            !intent.getBooleanExtra(ReaderIntent.EXTRA_INCOGNITO, false) &&
+            !appSettings.isIncognitoModeEnabled(mangaSeed.isNsfw())
         // 当时长未知（直播或刚开始播放）时，也保存一个有效百分比以建立历史记?
-        val episodePercent = if (completed) {
-            1f
-        } else if (dur > 0) {
-            (pos.toFloat() / dur).coerceIn(0f, 1f)
-        } else 0f
+        // Where playback actually is: history keeps it in `scroll` so that resuming is unaffected by the snap below.
+        val playedFraction = when {
+            completed -> 1f
+            dur > 0 -> (pos.toFloat() / dur).coerceIn(0f, 1f)
+            else -> 0f
+        }
+        // What counts as watched. A suspiciously short Cloudstream stream is likely an ad, so it is not snapped.
+        val isLikelyAd = currentVideoSource is CloudstreamSource && isSuspiciousCloudstreamPlaybackDuration(dur)
+        val episodePercent = if (completed || isLikelyAd) playedFraction else {
+            videoEpisodeProgress(pos, dur, appSettings.videoWatchedThreshold)
+        }
 
         android.util.Log.d("VideoPlayer", "Save progress: pos=$pos, dur=$dur, episodePercent=$episodePercent")
 
@@ -5000,8 +5462,15 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                 android.util.Log.d("VideoPlayer", "Saving history with ReaderState: chapterId=${state.chapterId}, overall=$overall")
                 val timedState = state.copy(
                     page = (if (completed && dur > 0L) dur else pos).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-                    scroll = episodePercentToScroll(episodePercent),
+                    scroll = episodePercentToScroll(playedFraction),
                 )
+                if (chapterExists && canCaptureEpisodeTiming && pos in 0L..Int.MAX_VALUE.toLong()) {
+                    // A URL-level media checkpoint can be an ad or another episode. Store timing
+                    // alongside the exact episode/position written as history, never by stream URL.
+                    VideoEpisodeTimingStore.save(
+                        this@VideoPlayerActivity, manga, timedState, if (isLikelyAd) 0L else dur,
+                    )
+                }
                 ensureReadingSession(timedState, overall)
                 if (requireHistory) {
                     historyUpdateUseCase(manga, timedState, overall)
@@ -5020,7 +5489,7 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                     val overall = computeSeriesPercent(manga, fallbackState, episodePercent)
                     val timedState = fallbackState.copy(
                         page = (if (completed && dur > 0L) dur else pos).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-                        scroll = episodePercentToScroll(episodePercent),
+                        scroll = episodePercentToScroll(playedFraction),
                     )
                     ensureReadingSession(timedState, overall)
                     if (requireHistory) {
@@ -5169,7 +5638,8 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         saveHistoryProgressAsync()
 
         // Find the new chapter's video URL asynchronously
-        lifecycleScope.launch {
+        chapterSelectionJob?.cancel()
+        chapterSelectionJob = startup.launchResolution(lifecycleScope) {
             try {
                 val repo = mangaRepositoryFactory.create(manga.source)
                 var resolved = false
@@ -5206,11 +5676,10 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
                     }.getOrNull()
 
                     if (!videos.isNullOrEmpty()) {
-                        availableVideos = videos
+                        videoCatalog = PlaybackVideoCatalog.fromAniyomi(videos)
                         updateQualityButtonVisibility()
                         currentVideoSource = manga.source
-                        currentVideoIndex = videos.indexOfFirst { it.preferred }
-                            .takeIf { it >= 0 } ?: 0
+                        currentVideoIndex = initialVideoIndex(videos, manga.id)
                         val selected = videos[currentVideoIndex]
                         val mergedHeaders = mergeHeaders(repo.getRequestHeaders(), headersToMap(selected.headers))
                         updateExternalSubtitleCatalog(
@@ -5298,6 +5767,12 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
             }
         }
 
+        chapterSelectionJob?.invokeOnCompletion {
+            // Refresh after the job finishes so the PiP actions are available again on success or failure.
+            playerRoot.post { refreshPipParams() }
+        }
+        refreshPipParams()
+
         return true // Indicate we handled the selection
     }
 
@@ -5305,10 +5780,11 @@ class VideoPlayerActivity : BaseComposeFullscreenActivity(), ReaderNavigationCal
         syncComposeControlState()
     }
 
+    private fun navigationChapters(): List<ContentChapter> =
+        chaptersViewModel.chapters.value.map { it.chapter }.ifEmpty { currentMangaContent()?.chapters.orEmpty() }
+
     private fun navigateChapter(offset: Int) {
-        val chapters = chaptersViewModel.chapters.value.map { it.chapter }.ifEmpty {
-            currentMangaContent()?.chapters.orEmpty()
-        }
+        val chapters = navigationChapters()
         if (chapters.isEmpty()) return
         val currentId = readerState?.chapterId ?: chapters.first().id
         val currentIndex = chapters.indexOfFirst { it.id == currentId }

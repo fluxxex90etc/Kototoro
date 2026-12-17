@@ -37,9 +37,13 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.contentSpaces")
                 NavigationLink { DetailsSettingsPage() } label: {
-                    SettingsEntry("详情页", symbol: "photo.on.rectangle", color: .pink)
+                    SettingsEntry("详情页", symbol: "photo.on.rectangle", color: .pink) { DetailsPanoramaValue() }
                 }
                 .accessibilityIdentifier("settings.details")
+                NavigationLink { TabBarSettingsPage() } label: {
+                    SettingsEntry("导航栏", symbol: "dock.rectangle", color: .blue) { TabBarValue() }
+                }
+                .accessibilityIdentifier("settings.tabBar")
             }
             Section("数据") {
                 // The queue and its settings are one page: speed and retries sit under the queue there.
@@ -57,6 +61,18 @@ struct SettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("settings.backup")
+                #if LAN_SYNC_EXPERIMENTAL_UI && !LAN_SYNC_AVAILABLE && canImport(KototoroLanPakeNative)
+                NavigationLink { IosLanPairingSettings() } label: {
+                    SettingsEntry("局域网配对（实验）", symbol: "dot.radiowaves.left.and.right", color: .teal)
+                }
+                .accessibilityIdentifier("settings.lanPairing")
+                #endif
+                #if LAN_SYNC_EXPERIMENTAL_UI && !LAN_SYNC_AVAILABLE
+                NavigationLink { IosLanSyncSettings(model: library) } label: {
+                    SettingsEntry("已配对设备（实验）", symbol: "arrow.left.arrow.right", color: .cyan)
+                }
+                .accessibilityIdentifier("settings.lanSync")
+                #endif
                 NavigationLink { TrackingSitesView() } label: { SettingsEntry("追踪网站", symbol: "link", color: .red) }
                     .accessibilityIdentifier("settings.tracking")
                 if communityEnabled, library.library != nil {
@@ -69,7 +85,7 @@ struct SettingsView: View {
             }
             Section {
                 NavigationLink { PrivacySettingsPage() } label: {
-                    SettingsEntry("隐私与安全", symbol: "hand.raised.fill", color: .blue)
+                    SettingsEntry("隐私与安全", symbol: "hand.raised.fill", color: .blue) { PrivacyStatusValue() }
                 }
                 .accessibilityIdentifier("settings.privacy")
                 NavigationLink { GeneralSettingsPage(library: library) } label: {
@@ -77,12 +93,16 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings.general")
                 NavigationLink { AboutSettingsPage(library: library) } label: {
-                    SettingsEntry("关于", symbol: "info", color: .gray)
+                    SettingsEntry("关于", symbol: "info", color: .gray) {
+                        Text(AppBuildInfo.current.version.description)
+                    }
                 }
                 .accessibilityIdentifier("settings.about")
             }
         }
         .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.large)
+        .incognitoNavigationSubtitle()
         .sheet(isPresented: $showingCommunityIdentity) {
             if let community = library.library?.community {
                 CommunityIdentitySettings(community: community)
@@ -140,6 +160,30 @@ private struct ContentSpaceValue: View {
     }
 }
 
+/// Summary of the details page panorama setting.
+private struct DetailsPanoramaValue: View {
+    @AppStorage(PanoramaKeys.enabled) private var enabled = true
+    @AppStorage(PanoramaKeys.preset) private var preset = PanoramaPreset.balanced
+    var body: some View {
+        Text(enabled ? preset.title : String(localized: "已关闭"))
+    }
+}
+
+/// Active privacy protections (global incognito and app lock) surfaced on the Settings root.
+private struct PrivacyStatusValue: View {
+    @AppStorage(ReadingIncognito.globalKey) private var incognito = false
+    @AppStorage(AppLock.key) private var appLock = false
+    var body: some View {
+        let parts = [
+            incognito ? String(localized: "无痕中") : nil,
+            appLock ? String(localized: "已锁定") : nil,
+        ].compactMap { $0 }
+        if !parts.isEmpty {
+            Text(parts.joined(separator: " · "))
+        }
+    }
+}
+
 /// Downloads waiting or running. Its own view, so the queue's per-page progress redraws only this text.
 private struct DownloadsValue: View {
     @EnvironmentObject private var queue: ReaderDownloadQueue
@@ -181,6 +225,36 @@ struct DetailsSettingsPage: View {
     var body: some View {
         Form { PanoramaSettingsSection() }
             .navigationTitle("详情页")
+    }
+}
+
+/// The keys of the main tab bar's behaviour.
+enum TabBarSettings {
+    /// Whether scrolling down folds the tab bar into a compact control; on by default.
+    static let minimizeKey = "tabBar.minimizeOnScroll"
+}
+
+/// Summary of the tab bar setting.
+private struct TabBarValue: View {
+    @AppStorage(TabBarSettings.minimizeKey) private var minimizes = true
+    var body: some View {
+        Text(minimizes ? String(localized: "滚动时收起") : String(localized: "始终显示"))
+    }
+}
+
+/// How the main tab bar behaves while a page scrolls.
+struct TabBarSettingsPage: View {
+    @AppStorage(TabBarSettings.minimizeKey) private var minimizes = true
+    var body: some View {
+        Form {
+            Section {
+                Toggle("向下滚动时收起", isOn: $minimizes)
+                    .accessibilityIdentifier("settings.tabBar.minimize")
+            } footer: {
+                Text("向下滚动时导航栏收成一个紧凑的控件，继续阅读按钮移到它旁边；向上滚动时恢复。")
+            }
+        }
+        .navigationTitle("导航栏")
     }
 }
 
@@ -261,6 +335,10 @@ struct AboutSettingsPage: View {
                 } else {
                     Text("正在打开数据库…")
                 }
+                LabeledContent("扩展运行时", value: NativeSourceTransport.isAvailable
+                    ? (SourcesModel.shared.previewLabel ?? String(localized: "已启用"))
+                    : String(localized: "未包含"))
+                    .accessibilityIdentifier("settings.extensionRuntime")
                 LabeledContent("滚动卡顿") {
                     if hitchRatio >= 0 {
                         Text(verbatim: hitchRatio.formatted(.number.precision(.fractionLength(1))) + " ms/s")

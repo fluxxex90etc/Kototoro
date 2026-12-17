@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -132,6 +133,7 @@ fun ComposeDoublePageReader(
     var spreadFlingJob by remember { mutableStateOf<Job?>(null) }
     val spreadGestureScope = rememberCoroutineScope()
     val context = LocalContext.current
+    val reverseDoubleTapDrag = LocalReverseReaderDoubleTapDrag.current
     val doubleTapSlop = remember(context) {
         ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat()
     }
@@ -501,7 +503,7 @@ fun ComposeDoublePageReader(
     }
 
     fun Modifier.doublePageSpreadGestures(spreadIndex: Int): Modifier =
-        pointerInput(isAnimationEnabled, spreadIndex) {
+        pointerInput(isAnimationEnabled, spreadIndex, reverseDoubleTapDrag) {
             var lastTapUpAt = 0L
             var lastTapPosition: Offset? = null
             awaitEachGesture {
@@ -518,8 +520,27 @@ fun ComposeDoublePageReader(
                     timeoutMillis = viewConfiguration.doubleTapTimeoutMillis,
                     doubleTapSlop = doubleTapSlop,
                 )
-                if (isDoubleTapCandidate) down.consume()
                 spreadFlingJob?.cancel()
+                if (isDoubleTapCandidate) {
+                    lastTapPosition = null
+                    spreadZoomJob?.cancel()
+                    val startScale = spreadTransform(spreadIndex).scale
+                    val tapped = awaitReaderDoubleTapDrag(
+                        down = down,
+                        viewportHeight = size.height.toFloat(),
+                        startingScale = startScale,
+                        scaleRange = 1f..READER_MAX_ZOOM_SCALE,
+                        reverseDirection = reverseDoubleTapDrag,
+                        onScale = { applySpreadTransform(spreadIndex, it, Offset.Zero, down.position) },
+                    )
+                    if (tapped) {
+                        spreadZoomJob = spreadGestureScope.launch {
+                            val scale = if (startScale > 1f) 1f else READER_DOUBLE_TAP_ZOOM_SCALE
+                            animateSpreadScaleTo(spreadIndex, scale, down.position)
+                        }
+                    }
+                    return@awaitEachGesture
+                }
                 val velocityTracker = VelocityTracker()
                 var transformed = false
                 var singlePointerTransformed = false
@@ -578,20 +599,8 @@ fun ComposeDoublePageReader(
                     }
                     lastTapPosition = null
                 } else if (!moved && eventTime - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
-                    if (isDoubleTapCandidate) {
-                        lastTapPosition = null
-                        spreadZoomJob?.cancel()
-                        spreadZoomJob = spreadGestureScope.launch {
-                            animateSpreadScaleTo(
-                                spreadIndex,
-                                if (spreadTransform(spreadIndex).scale > 1f) 1f else 2f,
-                                down.position,
-                            )
-                        }
-                    } else {
-                        lastTapPosition = down.position
-                        lastTapUpAt = eventTime
-                    }
+                    lastTapPosition = down.position
+                    lastTapUpAt = eventTime
                 } else {
                     lastTapPosition = null
                 }
@@ -613,53 +622,24 @@ fun ComposeDoublePageReader(
             },
         ) { spreadIndex ->
         val spread = spreads[spreadIndex]
-        val effectiveAdvancedAnchorSpread = if (
-            !pagerState.isScrollInProgress &&
-            abs(pagerState.currentPageOffsetFraction) < ADVANCED_PAGE_EPSILON
-        ) {
-            pagerState.currentPage
-        } else {
-            advancedAnchorSpread
-        }
-        val advancedNavigationProgress = if (pageAnimation == ReaderAnimation.ADVANCED) {
-            resolveAdvancedNavigationProgress(
-                anchorPage = effectiveAdvancedAnchorSpread,
-                currentPage = pagerState.currentPage,
-                currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
-            )
-        } else {
-            0f
-        }
-        val advancedIncomingSpread = when {
-            advancedNavigationProgress > ADVANCED_PAGE_EPSILON -> effectiveAdvancedAnchorSpread + 1
-            advancedNavigationProgress < -ADVANCED_PAGE_EPSILON -> effectiveAdvancedAnchorSpread - 1
-            else -> null
-        }
-        val transform = if (pageAnimation == ReaderAnimation.DEFAULT) {
+        val transform = if (pageAnimation == ReaderAnimation.DEFAULT || pageAnimation == ReaderAnimation.ADVANCED) {
             ComposeReaderPageTransform()
         } else {
-            val pageOffset = if (pageAnimation == ReaderAnimation.ADVANCED) {
-                (effectiveAdvancedAnchorSpread - spreadIndex) + advancedNavigationProgress
-            } else {
-                val logicalOffset = (spreadIndex - pagerState.currentPage) - pagerState.currentPageOffsetFraction
-                if (reverseLayout) -logicalOffset else logicalOffset
-            }
+            val logicalOffset = (spreadIndex - pagerState.currentPage) - pagerState.currentPageOffsetFraction
             resolveComposeReaderPageTransform(
                 animation = pageAnimation,
-                pageOffset = pageOffset,
+                pageOffset = if (reverseLayout) -logicalOffset else logicalOffset,
                 isVertical = false,
                 isReversed = reverseLayout,
-                navigationProgress = advancedNavigationProgress,
-                isSettledPage = pageAnimation == ReaderAnimation.ADVANCED &&
-                    effectiveAdvancedAnchorSpread == spreadIndex,
-                isIncomingPage = pageAnimation == ReaderAnimation.ADVANCED &&
-                    advancedIncomingSpread == spreadIndex,
                 isCurlUnfolding = isSimulationCurlUnfolding,
             )
             }
             val spreadBackground = resolveSpreadBackground(spreadIndex)
             val orderedPositions = spread.orderedPositions(reverseLayout)
             val currentTransform = spreadTransform(spreadIndex)
+            val spreadScaleReader = remember(spreadTransforms, spreadIndex) {
+                { spreadTransform(spreadIndex).scale }
+            }
             val simulationTargetSpreadIndex = if (
                 pageAnimation == ReaderAnimation.SIMULATION && pagerState.isScrollInProgress
             ) {
@@ -688,11 +668,23 @@ fun ComposeDoublePageReader(
                 modifier = Modifier
                     .fillMaxSize()
                     .doublePageSpreadGestures(spreadIndex)
-                    .zIndex(transform.zIndex)
+                    .zIndex(if (pageAnimation == ReaderAnimation.ADVANCED) advancedPagerZIndex(spreadIndex) else transform.zIndex)
                     .graphicsLayer {
+                        val translation = if (pageAnimation == ReaderAnimation.ADVANCED) {
+                            advancedPagerPinOffset(
+                                page = spreadIndex,
+                                anchorPage = advancedAnchorSpread,
+                                currentPage = pagerState.currentPage,
+                                currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                                isScrollInProgress = pagerState.isScrollInProgress,
+                                isReversed = reverseLayout,
+                            )
+                        } else {
+                            transform.translationFactor
+                        }
                         scaleX = currentTransform.scale
                         scaleY = currentTransform.scale
-                        translationX = currentTransform.offsetX + transform.translationFactor * size.width
+                        translationX = currentTransform.offsetX + translation * size.width
                         translationY = currentTransform.offsetY
                     },
             ) {
@@ -726,35 +718,46 @@ fun ComposeDoublePageReader(
                         if (page == null) {
                             Box(modifier = Modifier.weight(1f).fillMaxSize())
                         } else {
-                            ComposeReaderPage(
-                                pageAlignment = spreadFoldAlignment(spread, index, reverseLayout),
-                                page = page,
-                                imageLoader = imageLoader,
-                                imagePipeline = imagePipeline,
-                                zoomCommand = null,
-                                isZoomEnabled = false,
-                                onShowErrorDetails = onShowErrorDetails,
-                                onRetryError = onRetryError,
-                                resolveErrorStringId = resolveErrorStringId,
-                                isAnimationEnabled = isAnimationEnabled,
-                                readerBackground = readerBackground,
-                                readerBackgroundColor = readerBackgroundColor,
-                                bookBackgroundTint = bookBackgroundTint,
-                                imageColorFilter = imageColorFilter,
-                                bitmapConfig = bitmapConfig,
-                                isReaderOptimizationEnabled = isReaderOptimizationEnabled,
-                                zoomMode = zoomMode,
-                                isCropEnabled = isCropEnabled,
-                                isPageVisible = pagerState.settledPage == spreadIndex,
-                                applyPageBackground = false,
-                                pageBackgroundColorOverride = spreadBackground,
-                                onAutoBackgroundResolved = { color ->
-                                    autoBackgroundColors[page.readerKey] = color
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxSize(),
-                            )
+                            // orderedPositions is already in visual (left-to-right) order, RTL included.
+                            val pageSlot = if (orderedPositions.size > 1) {
+                                if (index == 0) ReaderPageSlot.LEFT else ReaderPageSlot.RIGHT
+                            } else {
+                                null
+                            }
+                            CompositionLocalProvider(
+                                LocalReaderExternalScale provides spreadScaleReader,
+                                LocalReaderPageSlot provides pageSlot,
+                            ) {
+                                ComposeReaderPage(
+                                    pageAlignment = spreadFoldAlignment(spread, index, reverseLayout),
+                                    page = page,
+                                    imageLoader = imageLoader,
+                                    imagePipeline = imagePipeline,
+                                    zoomCommand = null,
+                                    isZoomEnabled = false,
+                                    onShowErrorDetails = onShowErrorDetails,
+                                    onRetryError = onRetryError,
+                                    resolveErrorStringId = resolveErrorStringId,
+                                    isAnimationEnabled = isAnimationEnabled,
+                                    readerBackground = readerBackground,
+                                    readerBackgroundColor = readerBackgroundColor,
+                                    bookBackgroundTint = bookBackgroundTint,
+                                    imageColorFilter = imageColorFilter,
+                                    bitmapConfig = bitmapConfig,
+                                    isReaderOptimizationEnabled = isReaderOptimizationEnabled,
+                                    zoomMode = zoomMode,
+                                    isCropEnabled = isCropEnabled,
+                                    isPageVisible = pagerState.settledPage == spreadIndex,
+                                    applyPageBackground = false,
+                                    pageBackgroundColorOverride = spreadBackground,
+                                    onAutoBackgroundResolved = { color ->
+                                        autoBackgroundColors[page.readerKey] = color
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxSize(),
+                                )
+                            }
                         }
                     }
                     if (spread.lowerPosition == spread.upperPosition &&

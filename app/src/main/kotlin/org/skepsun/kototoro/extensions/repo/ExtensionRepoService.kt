@@ -4,23 +4,47 @@ import android.util.Log
 import androidx.annotation.Keep
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Response
 import org.skepsun.kototoro.core.github.GitHubMirrorCatalogRepository
 import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.network.ContentHttpClient
 import org.skepsun.kototoro.core.prefs.GitHubMirrorCatalog
 import org.skepsun.kototoro.mihon.MihonExtensionLoader
 import org.skepsun.kototoro.aniyomi.AniyomiExtensionLoader
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.cancellation.CancellationException
+
+/**
+ * Decides whether a failed fetch is worth retrying against the next mirror candidate.
+ *
+ * Client errors (404) and timeouts mean the next candidate would not help, so they are
+ * surfaced immediately instead of doubling the wait inside the surrounding withTimeout.
+ */
+internal fun shouldTryNextCandidate(error: Throwable): Boolean {
+    if (error is HttpException) {
+        return error.code == 403 || error.code >= 500
+    }
+    val chain = generateSequence(error) { it.cause }.take(16).toList()
+    if (chain.any { it is SocketTimeoutException || it is InterruptedIOException }) {
+        return false
+    }
+    return chain.any { it is IOException }
+}
 
 private fun String.isUniversalLanguageLabel(): Boolean = when (trim().lowercase()) {
     "",
@@ -49,6 +73,47 @@ class ExtensionRepoService @Inject constructor(
     private fun applyMirror(url: String): String {
         val entry = mirrorRepository.entry(settings.gitHubMirrorId) ?: GitHubMirrorCatalog.NATIVE
         return applyGitHubMirror(url, entry)
+    }
+
+    /**
+     * Fetches [url] through the selected mirror, retrying the direct URL when the mirror
+     * fails. A dead proxy otherwise turns every repository row into "HTTP error 403".
+     */
+    private suspend fun <T> fetchWithMirrorFallback(url: String, read: (Response) -> T): T {
+        val entry = mirrorRepository.entry(settings.gitHubMirrorId) ?: GitHubMirrorCatalog.NATIVE
+        var lastError: Throwable? = null
+        for (candidate in gitHubFetchCandidates(url, entry)) {
+            try {
+                return httpClient.newCall(GET(candidate)).awaitSuccess().use(read)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                if (!shouldTryNextCandidate(error)) throw error
+                lastError = error
+                Log.w(TAG, "fetchWithMirrorFallback:failed url=$candidate message=${error.message}")
+            }
+        }
+        throw lastError ?: IllegalStateException("Cannot fetch $url")
+    }
+
+    /**
+     * When every index route of [baseUrl] failed, checks whether the address itself is a web page and, if so, returns
+     * an exception saying that. Logs the URL, status and content type so a report can be read at a glance.
+     */
+    private suspend fun describeNotAnIndex(baseUrl: String): ExtensionRepoNotAnIndexException? {
+        return try {
+            httpClient.newCall(GET(applyMirror(baseUrl))).await().use { response ->
+                val contentType = response.header("Content-Type")
+                Log.w(TAG, "describeNotAnIndex: url=$baseUrl status=${response.code} contentType=$contentType")
+                val isHtml = contentType?.contains("html", ignoreCase = true) == true
+                if (response.isSuccessful && isHtml) ExtensionRepoNotAnIndexException(baseUrl, contentType) else null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "describeNotAnIndex: probe failed url=$baseUrl message=${e.message}")
+            null
+        }
     }
 
     private fun deriveRepoName(baseUrl: String, defaultName: String): String {
@@ -179,14 +244,12 @@ class ExtensionRepoService @Inject constructor(
             )
         }
 
-        val repoJsonUrl = applyMirror("$baseUrl/repo.json")
+        val repoJsonUrl = "$baseUrl/repo.json"
         val startedAt = System.currentTimeMillis()
         Log.d(TAG, "fetchRepoDetails:start type=$type url=$repoJsonUrl")
         return withTimeout(REPO_DETAILS_TIMEOUT_MS) {
             val body = runCatching {
-                httpClient.newCall(GET(repoJsonUrl)).awaitSuccess().use { response ->
-                    response.body.string()
-                }
+                fetchWithMirrorFallback(repoJsonUrl) { response -> response.body.string() }
             }.getOrElse { error ->
                 if (
                     type == ExternalExtensionType.MIHON ||
@@ -195,7 +258,13 @@ class ExtensionRepoService @Inject constructor(
                 ) {
                     // Tsundoku repos canonicalize to the protobuf index (index.pb); the
                     // repo.json / index.min.json routes are legacy or bait-only.
-                    return@withTimeout fetchRepoDetails("$baseUrl/index.pb", type)
+                    return@withTimeout try {
+                        fetchRepoDetails("$baseUrl/index.pb", type)
+                    } catch (fallback: CancellationException) {
+                        throw fallback
+                    } catch (fallback: Throwable) {
+                        throw describeNotAnIndex(baseUrl) ?: fallback
+                    }
                 }
                 throw error
             }
@@ -253,15 +322,13 @@ class ExtensionRepoService @Inject constructor(
         } else {
             listOf("${repo.baseUrl}/index.min.json")
         }
-        val requestUrls = indexUrls.map(::applyMirror)
+        val requestUrls = indexUrls
         val startedAt = System.currentTimeMillis()
         Log.d(TAG, "fetchAvailableExtensions:start type=${repo.type} urls=$requestUrls")
         return try {
             val extensions = withTimeout(CATALOG_TIMEOUT_MS) {
                 requestUrls.flatMap { requestUrl ->
-                    val body = httpClient.newCall(GET(requestUrl)).awaitSuccess().use { response ->
-                        response.body.string()
-                    }
+                    val body = fetchWithMirrorFallback(requestUrl) { response -> response.body.string() }
                     when (repo.type) {
                         ExternalExtensionType.IREADER -> {
                             val dto = json.decodeFromString<List<IReaderExtensionIndexDto>>(body)
@@ -414,6 +481,10 @@ class ExtensionRepoService @Inject constructor(
             sourceNamesById = sources.orEmpty().mapNotNull { source ->
                 source.id?.toLongOrNull()?.let { id -> id to source.name }
             }.toMap(),
+            sourceHomepages = sources.orEmpty().mapNotNull { source ->
+                (source.baseUrl as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }
+                    ?.let { RepoSourceHomepage(source.name, it.content) }
+            },
             archiveName = apk,
             archiveUrl = null,
             iconUrl = applyMirror(if (repo.type == ExternalExtensionType.IREADER) "${repo.baseUrl}/icon/${apk.replace(".apk", ".png")}" else "${repo.baseUrl}/icon/$pkg.png"),
@@ -463,16 +534,12 @@ class ExtensionRepoService @Inject constructor(
      * The shared decoder handles both Mihon/NovelSourcery and Aniyomi field layouts.
      */
     private suspend fun fetchExtensionStoreIndex(indexUrl: String): ExtensionStoreIndex {
-        val bytes = httpClient.newCall(GET(applyMirror(indexUrl))).awaitSuccess().use { response ->
-            response.body.bytes()
-        }
+        val bytes = fetchWithMirrorFallback(indexUrl) { response -> response.body.bytes() }
         return decodeExtensionStoreIndex(bytes, protobuf = true)
     }
 
     private suspend fun fetchExtensionList(listUrl: String): ExtensionStoreIndex.ExtensionList {
-        val bytes = httpClient.newCall(GET(applyMirror(listUrl))).awaitSuccess().use { response ->
-            response.body.bytes()
-        }
+        val bytes = fetchWithMirrorFallback(listUrl) { response -> response.body.bytes() }
         return decodeExtensionStoreList(bytes, protobuf = true)
     }
 
@@ -505,6 +572,9 @@ class ExtensionRepoService @Inject constructor(
             isLanguageMetadataKnown = sources.isNotEmpty(),
             isNsfw = contentWarning >= ExtensionStoreIndex.ContentWarning.MIXED,
             sourceNames = sources.map { it.name },
+            sourceHomepages = sources.mapNotNull { source ->
+                source.homeUrl.takeIf(String::isNotBlank)?.let { RepoSourceHomepage(source.name, it) }
+            },
             sourceIds = sources.map { it.id },
             sourceNamesById = sources.associate { it.id to it.name },
             archiveName = archiveUrl.substringAfterLast('/').substringBefore('?').ifBlank { "$packageName.apk" },
@@ -853,6 +923,8 @@ class ExtensionRepoService @Inject constructor(
         val name: String,
         val id: String? = null,
         val lang: String? = null,
+        // Malformed optional metadata must not break a previously readable index.
+        val baseUrl: JsonElement? = null,
     )
 
     @Keep

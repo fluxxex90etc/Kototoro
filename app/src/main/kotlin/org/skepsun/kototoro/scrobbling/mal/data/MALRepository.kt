@@ -4,10 +4,14 @@ import android.content.Context
 import android.util.Base64
 import androidx.room.withTransaction
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONException
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -28,8 +32,8 @@ import org.skepsun.kototoro.scrobbling.common.data.ScrobblerUserProfileRepositor
 import org.skepsun.kototoro.scrobbling.common.data.ScrobblingEntity
 import org.skepsun.kototoro.scrobbling.common.data.deleteScrobblingByManga
 import org.skepsun.kototoro.scrobbling.common.data.preferredScrobblingByTargetAndMediaType
-import org.skepsun.kototoro.scrobbling.common.data.preferredScrobblingByTargetId
 import org.skepsun.kototoro.scrobbling.common.data.upsertScrobbling
+import org.skepsun.kototoro.scrobbling.common.domain.ScrobblerAuthRequiredException
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerContent
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerContentInfo
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerService
@@ -37,6 +41,7 @@ import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerType
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerUser
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerUserProfile
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerUserStats
+import java.io.IOException
 import java.security.SecureRandom
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -60,6 +65,7 @@ class MALRepository @Inject constructor(
     private val codeVerifier: String by lazy(::generateCodeVerifier)
     private val contentTypeHints = java.util.concurrent.ConcurrentHashMap<RemoteListKey, String>()
     private val contentPreviewCache = java.util.concurrent.ConcurrentHashMap<RemoteListKey, ScrobblerContentInfo>()
+    private val bindingMutex = Mutex()
 
     override val oauthUrl: String
         get() = "$BASE_WEB_URL/v1/oauth2/authorize?" +
@@ -137,9 +143,31 @@ class MALRepository @Inject constructor(
         return db.deleteScrobblingByManga(ScrobblerService.MAL.id, mangaId)
     }
 
-    override suspend fun findContent(query: String, offset: Int, isAnime: Boolean): List<ScrobblerContent> {
+    override suspend fun findContent(query: String, offset: Int, isAnime: Boolean): List<ScrobblerContent> =
+        searchCatalog(query = query, offset = offset, isAnime = isAnime)
+
+    suspend fun searchManga(
+        query: String,
+        offset: Int,
+        limit: Int? = null,
+        nsfw: Boolean = true,
+    ): List<ScrobblerContent> = searchCatalog(
+        query = query,
+        offset = offset,
+        isAnime = false,
+        limit = limit,
+        nsfw = nsfw,
+    )
+
+    private suspend fun searchCatalog(
+        query: String,
+        offset: Int,
+        isAnime: Boolean,
+        limit: Int? = null,
+        nsfw: Boolean = true,
+    ): List<ScrobblerContent> {
         val mediaType = if (isAnime) MALMediaType.ANIME else MALMediaType.MANGA
-        val response = JSONObject(discoveryApi.search(query, offset, mediaType))
+        val response = JSONObject(discoveryApi.search(query, offset, mediaType, limit = limit, nsfw = nsfw))
         check(response.has("data")) { "Invalid response: \"$response\"" }
         return response.getJSONArray("data").mapJSONNotNull { jsonToContent(it, query, mediaType.endpoint) }
     }
@@ -152,9 +180,14 @@ class MALRepository @Inject constructor(
      * @param limit max items per page
      * @param offset pagination offset
      */
-    suspend fun getAnimeRanking(rankingType: String = "all", limit: Int = 20, offset: Int = 0): List<ScrobblerContent> =
+    suspend fun getAnimeRanking(
+        rankingType: String = "all",
+        limit: Int = 20,
+        offset: Int = 0,
+        nsfw: Boolean = true,
+    ): List<ScrobblerContent> =
         parseRankingList(
-            JSONObject(discoveryApi.ranking(MALMediaType.ANIME, rankingType, limit, offset)),
+            JSONObject(discoveryApi.ranking(MALMediaType.ANIME, rankingType, limit, offset, nsfw = nsfw)),
             ANIME_ENDPOINT,
         )
 
@@ -170,21 +203,32 @@ class MALRepository @Inject constructor(
         sort: String = "anime_num_list_users",
         limit: Int = 20,
         offset: Int = 0,
+        nsfw: Boolean = true,
     ): List<ScrobblerContent> = parseRankingList(
-        JSONObject(discoveryApi.seasonalAnime(year, season, sort, limit, offset)),
+        JSONObject(discoveryApi.seasonalAnime(year, season, sort, limit, offset, nsfw = nsfw)),
         ANIME_ENDPOINT,
     )
 
     /** Get manga ranking from MAL. */
-    suspend fun getMangaRanking(rankingType: String = "all", limit: Int = 20, offset: Int = 0): List<ScrobblerContent> =
+    suspend fun getMangaRanking(
+        rankingType: String = "all",
+        limit: Int = 20,
+        offset: Int = 0,
+        nsfw: Boolean = true,
+    ): List<ScrobblerContent> =
         parseRankingList(
-            JSONObject(discoveryApi.ranking(MALMediaType.MANGA, rankingType, limit, offset)),
+            JSONObject(discoveryApi.ranking(MALMediaType.MANGA, rankingType, limit, offset, nsfw = nsfw)),
             MANGA_ENDPOINT,
         )
 
     /** Search anime by text query. */
-    suspend fun searchAnime(query: String, offset: Int): List<ScrobblerContent> {
-        val response = JSONObject(discoveryApi.search(query, offset, MALMediaType.ANIME))
+    suspend fun searchAnime(
+        query: String,
+        offset: Int,
+        limit: Int? = null,
+        nsfw: Boolean = true,
+    ): List<ScrobblerContent> {
+        val response = JSONObject(discoveryApi.search(query, offset, MALMediaType.ANIME, limit = limit, nsfw = nsfw))
         check(response.has("data")) { "Invalid response: \"$response\"" }
         return response.getJSONArray("data").mapJSONNotNull { jo ->
             createDiscoveryContent(jo.getJSONObject("node"), ANIME_ENDPOINT)
@@ -359,40 +403,50 @@ class MALRepository @Inject constructor(
     }
 
     override suspend fun createRate(mangaId: Long, content: ScrobblerContent) {
-        val scrobblerContentId = content.id
-        content.mediaType?.let { rememberEndpoint(scrobblerContentId, it) }
-        val endpoint = content.mediaType ?: resolvedEndpoint(scrobblerContentId, mangaId, "")
-        val body = FormBody.Builder()
-            .add("status", defaultStatus(endpoint == ANIME_ENDPOINT))
-            .add("score", "0")
-        val url = BASE_API_URL.toHttpUrl().newBuilder()
-            .addPathSegment(endpoint)
-            .addPathSegment(scrobblerContentId.toString())
-            .addPathSegment("my_list_status")
-            .addQueryParameter("fields", "synopsis")
-            .build()
+        bindRate(mangaId, content)
+    }
+
+    internal suspend fun bindRate(mangaId: Long, content: ScrobblerContent): Boolean = bindingMutex.withLock {
+        if (!isAuthorized) throw ScrobblerAuthRequiredException(ScrobblerService.MAL)
+        val targetId = content.id
+        require(targetId in 1..Int.MAX_VALUE.toLong())
+        val endpoint = content.mediaType?.takeIf { it.isNotBlank() }
+            ?: content.url.toHttpUrlOrNull()
+                ?.takeIf { it.host == "myanimelist.net" && it.pathSegments.getOrNull(1) == targetId.toString() }
+                ?.pathSegments?.firstOrNull()
+                ?.takeIf { it == ANIME_ENDPOINT || it == MANGA_ENDPOINT }
+            ?: mediaEndpoint(isAnime(mangaId))
+        require(endpoint == ANIME_ENDPOINT || endpoint == MANGA_ENDPOINT)
         val request = Request.Builder()
-            .url(url)
-            .put(body.build())
+            .url(contentUrl(endpoint, targetId).addQueryParameter("fields", "my_list_status").build())
             .build()
-        val response = okHttp.newCall(request).await().parseJson()
-        saveRate(response, mangaId, scrobblerContentId, endpoint)
+        val details = requestRateJson(request)
+        val title = details.opt("title") as? String
+        if (details.has("error") || (details.opt("id") as? Number)?.toDouble() != targetId.toDouble() ||
+            title.isNullOrBlank()) {
+            throw IOException("Invalid MAL content response for $endpoint/$targetId")
+        }
+        val existingStatus = if (details.isNull("my_list_status")) null else details.getJSONObject("my_list_status")
+        val status = existingStatus ?: putRate(
+            endpoint,
+            targetId,
+            FormBody.Builder().add("status", defaultStatus(endpoint == ANIME_ENDPOINT)).build(),
+        )
+        val linked = rateEntity(status, mangaId, targetId, endpoint, validate = true).copy(
+            remoteTitle = title,
+            remoteCoverUrl = content.cover,
+            remoteUrl = "$BASE_WEB_URL/$endpoint/$targetId",
+        )
+        saveBinding(linked)
+        rememberEndpoint(targetId, endpoint)
+        existingStatus == null
     }
 
     override suspend fun updateRate(rateId: Int, mangaId: Long, chapter: Int) {
         val endpoint = resolvedEndpoint(rateId.toLong(), mangaId, "")
         val body = FormBody.Builder()
             .add(progressField(endpoint), chapter.toString())
-        val url = BASE_API_URL.toHttpUrl().newBuilder()
-            .addPathSegment(endpoint)
-            .addPathSegment(rateId.toString())
-            .addPathSegment("my_list_status")
-            .build()
-        val request = Request.Builder()
-            .url(url)
-            .put(body.build())
-            .build()
-        val response = okHttp.newCall(request).await().parseJson()
+        val response = putRate(endpoint, rateId.toLong(), body.build())
         saveRate(response, mangaId, rateId.toLong(), endpoint)
     }
 
@@ -400,20 +454,41 @@ class MALRepository @Inject constructor(
         val endpoint = resolvedEndpoint(rateId.toLong(), mangaId, "")
         val mappedStatus = mapStatusForEndpoint(status, endpoint)
         val body = FormBody.Builder()
-            .add("status", mappedStatus.toString())
             .add("score", rating.toInt().toString())
             .add("comments", comment.orEmpty())
-        val url = BASE_API_URL.toHttpUrl().newBuilder()
-            .addPathSegment(endpoint)
-            .addPathSegment(rateId.toString())
-            .addPathSegment("my_list_status")
-            .build()
-        val request = Request.Builder()
-            .url(url)
-            .put(body.build())
-            .build()
-        val response = okHttp.newCall(request).await().parseJson()
+        mappedStatus?.let { body.add("status", it) }
+        val response = putRate(endpoint, rateId.toLong(), body.build())
         saveRate(response, mangaId, rateId.toLong(), endpoint)
+    }
+
+    private suspend fun putRate(endpoint: String, targetId: Long, body: FormBody): JSONObject {
+        val request = Request.Builder()
+            .url(contentUrl(endpoint, targetId).addPathSegment("my_list_status").build())
+            .put(body)
+            .build()
+        return requestRateJson(request)
+    }
+
+    private suspend fun requestRateJson(request: Request): JSONObject = okHttp.newCall(request).await().use { response ->
+        if (!response.isSuccessful) throw IOException("MAL list request failed: HTTP ${response.code}")
+        response.parseJson()
+    }
+
+    private suspend fun saveBinding(linked: ScrobblingEntity) = db.withTransaction {
+        val dao = db.getScrobblingDao()
+        for (previous in dao.findByLocalMangaIds(linked.scrobbler, listOf(linked.mangaId))) {
+            val sameTarget = previous.targetId == linked.targetId
+            val sameMediaType = previous.mediaType == linked.mediaType
+            if (sameTarget && sameMediaType && previous.id == linked.id) continue
+            if (!sameTarget || (!sameMediaType && previous.mediaType.isNotBlank())) {
+                dao.upsert(previous.copy(mangaId = 0L))
+            }
+            dao.delete(previous)
+        }
+        dao.findAllByTargetId(linked.scrobbler, linked.targetId)
+            .filter { it.mangaId == 0L && it.mediaType == linked.mediaType }
+            .forEach { dao.delete(it) }
+        db.upsertScrobbling(linked)
     }
 
     /**
@@ -422,7 +497,7 @@ class MALRepository @Inject constructor(
      * GET /v2/users/@me/animelist?fields=list_status&limit=1000
      * GET /v2/users/@me/mangalist?fields=list_status&limit=1000
      */
-    suspend fun syncLibraryFromRemote(): Int {
+    suspend fun syncLibraryFromRemote(): Int = bindingMutex.withLock {
         android.util.Log.d("MALRepo", "syncLibrary: start")
         val oldMappings = buildOldMappings()
         val synced = ArrayList<ScrobblingEntity>()
@@ -439,33 +514,52 @@ class MALRepository @Inject constructor(
             "MALRepo",
             "syncLibrary: completed oldMappings=${oldMappings.size}, synced=${synced.size}",
         )
-        return synced.size
+        synced.size
     }
 
     private suspend fun saveRate(json: JSONObject, mangaId: Long, scrobblerContentId: Long, endpoint: String) {
-        val statusJson = json.optJSONObject("my_list_status") ?: json
         rememberEndpoint(scrobblerContentId, endpoint)
-        val entity = ScrobblingEntity(
+        db.upsertScrobbling(rateEntity(json.optJSONObject("my_list_status") ?: json, mangaId, scrobblerContentId, endpoint))
+    }
+
+    private fun rateEntity(
+        statusJson: JSONObject,
+        mangaId: Long,
+        targetId: Long,
+        endpoint: String,
+        validate: Boolean = false,
+    ): ScrobblingEntity {
+        val status = statusJson.optString("status")
+        val progress = statusJson.optInt(readProgressField(endpoint), statusJson.optInt(progressField(endpoint), -1))
+        val score = statusJson.optDouble("score")
+        val validStatus = when (status) {
+            "completed", "on_hold", "dropped" -> true
+            "watching", "plan_to_watch" -> endpoint == ANIME_ENDPOINT
+            "reading", "plan_to_read" -> endpoint == MANGA_ENDPOINT
+            else -> false
+        }
+        if (validate && (!validStatus || progress < 0 || score !in 0.0..10.0 ||
+                !statusJson.isNull("comments") && statusJson.opt("comments") !is String)
+        ) {
+            throw JSONException("Invalid MAL list status for $endpoint/$targetId")
+        }
+        return ScrobblingEntity(
             scrobbler = ScrobblerService.MAL.id,
-            id = scrobblerContentId.toInt(),
+            id = targetId.toInt(),
             mangaId = mangaId,
-            targetId = scrobblerContentId,
-            status = normalizeRemoteStatus(
-                statusJson.optString("status", defaultStatus(endpoint == ANIME_ENDPOINT)),
-                endpoint,
-            ),
-            chapter = statusJson.optInt(progressField(endpoint), 0),
+            targetId = targetId,
+            status = normalizeRemoteStatus(status.ifBlank { defaultStatus(endpoint == ANIME_ENDPOINT) }, endpoint),
+            chapter = progress.coerceAtLeast(0),
             comment = statusJson.optString("comments", ""),
-            rating = (statusJson.optDouble("score", 0.0).toFloat() / 10f).coerceIn(0f, 1f),
+            rating = ((score.takeIf { it.isFinite() } ?: 0.0).toFloat() / 10f).coerceIn(0f, 1f),
             mediaType = endpoint,
         )
-        db.upsertScrobbling(entity)
     }
 
     private suspend fun buildOldMappings(): Map<RemoteListKey, Long> {
         val existing = db.getScrobblingDao()
             .findAllByScrobbler(ScrobblerService.MAL.id)
-            .preferredScrobblingByTargetId()
+            .preferredScrobblingByTargetAndMediaType()
             .values
         val mappings = LinkedHashMap<RemoteListKey, Long>(existing.size)
         for (entity in existing) {
@@ -492,7 +586,7 @@ class MALRepository @Inject constructor(
             .addPathSegment("users")
             .addPathSegment("@me")
             .addPathSegment("${endpoint}list")
-            .addQueryParameter("fields", "main_picture,list_status{status,score,${progressField(endpoint)},comments}")
+            .addQueryParameter("fields", "main_picture,list_status{status,score,${readProgressField(endpoint)},comments}")
             .addQueryParameter("limit", "1000")
             .addQueryParameter("nsfw", "true")
             .build()
@@ -501,27 +595,23 @@ class MALRepository @Inject constructor(
         while (nextUrl != null) {
             page += 1
             val request = Request.Builder().url(nextUrl).get().build()
-            val callResponse = okHttp.newCall(request).await()
-            if (!callResponse.isSuccessful) {
-                android.util.Log.w("MALRepo", "syncLibrary($endpoint): HTTP ${callResponse.code} at $nextUrl")
-                break
+            // Both media lists replace the local library together. Never commit a partial fetch.
+            val response = okHttp.newCall(request).await().use { result ->
+                if (!result.isSuccessful) throw IOException("MAL $endpoint list: HTTP ${result.code}")
+                result.parseJson()
             }
-            val response = callResponse.parseJson()
-            val data = response.optJSONArray("data") ?: run {
-                android.util.Log.w("MALRepo", "syncLibrary($endpoint): missing data key at $nextUrl")
-                break
-            }
+            val data = response.getJSONArray("data")
             android.util.Log.d(
                 "MALRepo",
                 "syncLibrary($endpoint): page=$page, items=${data.length()}, accumulated=${synced.size}",
             )
 
             for (i in 0 until data.length()) {
-                val entry = data.optJSONObject(i) ?: continue
-                val node = entry.optJSONObject("node") ?: continue
-                val listStatus = entry.optJSONObject("list_status") ?: continue
-                val targetId = node.optLong("id", 0L)
-                if (targetId == 0L) continue
+                val entry = data.getJSONObject(i)
+                val node = entry.getJSONObject("node")
+                val listStatus = entry.getJSONObject("list_status")
+                val targetId = node.getLong("id")
+                if (targetId <= 0L) throw IOException("Invalid MAL $endpoint list entry")
                 val rawStatus = listStatus.optString("status", "")
                 val normalizedStatus = normalizeRemoteStatus(rawStatus, endpoint)
                 synced.add(
@@ -531,7 +621,7 @@ class MALRepository @Inject constructor(
                         mangaId = oldMappings[RemoteListKey(endpoint, targetId)] ?: 0L,
                         targetId = targetId,
                         status = normalizedStatus,
-                        chapter = listStatus.optInt(progressField(endpoint), 0),
+                        chapter = listStatus.optInt(readProgressField(endpoint), listStatus.optInt(progressField(endpoint), 0)),
                         comment = listStatus.optString("comments", ""),
                         rating = (listStatus.optDouble("score", 0.0).toFloat() / 10f).coerceIn(0f, 1f),
                         mediaType = endpoint,
@@ -548,7 +638,7 @@ class MALRepository @Inject constructor(
                 )
             }
 
-            nextUrl = response.optJSONObject("paging")?.getStringOrNull("next")
+            nextUrl = nextLibraryPage(response)
             android.util.Log.d(
                 "MALRepo",
                 "syncLibrary($endpoint): page=$page done, next=${!nextUrl.isNullOrBlank()}, accumulated=${synced.size}",
@@ -556,6 +646,20 @@ class MALRepository @Inject constructor(
         }
 
         return synced
+    }
+
+    private fun nextLibraryPage(response: JSONObject): String? {
+        // Terminal pages can omit paging or next. A malformed page must not truncate the library.
+        if (response.isNull("paging")) return null
+        val paging = response.getJSONObject("paging")
+        if (paging.isNull("next")) return null
+        val next = (paging.get("next") as? String)?.toHttpUrlOrNull()
+            ?: throw IOException("Invalid MAL library page URL")
+        val base = BASE_API_URL.toHttpUrl()
+        if (next.scheme != base.scheme || next.host != base.host || next.port != base.port) {
+            throw IOException("Unexpected MAL library page origin")
+        }
+        return next.toString()
     }
 
     private fun mediaEndpoint(isAnime: Boolean): String {
@@ -566,9 +670,13 @@ class MALRepository @Inject constructor(
         if (mediaType.isNotBlank()) {
             return mediaType
         }
+        val bindings = db.getScrobblingDao().findAllByTargetId(ScrobblerService.MAL.id, targetId)
+        val localMediaTypes = bindings.filter { it.mangaId == mangaId }
+            .mapNotNull { it.mediaType.takeIf(String::isNotBlank) }
+            .distinct()
+        if (mangaId != 0L && localMediaTypes.size == 1) return localMediaTypes.first()
         cachedEndpoint(targetId)?.let { return it }
-        val storedMediaTypes = db.getScrobblingDao()
-            .findAllByTargetId(ScrobblerService.MAL.id, targetId)
+        val storedMediaTypes = bindings
             .mapNotNull { it.mediaType.takeIf(String::isNotBlank) }
             .distinct()
         if (storedMediaTypes.size == 1) {
@@ -596,14 +704,16 @@ class MALRepository @Inject constructor(
     }
 
     private suspend fun requestContentInfo(id: Long, endpoint: String): JSONObject {
-        val url = BASE_API_URL.toHttpUrl().newBuilder()
-            .addPathSegment(endpoint)
-            .addPathSegment(id.toString())
+        val url = contentUrl(endpoint, id)
             .addQueryParameter("fields", detailFields(endpoint))
             .build()
         val request = Request.Builder().url(url)
         return okHttp.newCall(request.build()).await().parseJson()
     }
+
+    private fun contentUrl(endpoint: String, id: Long) = BASE_API_URL.toHttpUrl().newBuilder()
+        .addPathSegment(endpoint)
+        .addPathSegment(id.toString())
 
     private fun alternateEndpoint(endpoint: String): String {
         return if (endpoint == ANIME_ENDPOINT) MANGA_ENDPOINT else ANIME_ENDPOINT
@@ -634,6 +744,10 @@ class MALRepository @Inject constructor(
     private fun progressField(endpoint: String): String {
         return if (endpoint == ANIME_ENDPOINT) "num_watched_episodes" else "num_chapters_read"
     }
+
+    private fun readProgressField(endpoint: String): String =
+        // MAL uses a different name for the anime progress field in responses.
+        if (endpoint == ANIME_ENDPOINT) "num_episodes_watched" else progressField(endpoint)
 
     private fun detailFields(endpoint: String): String {
         return if (endpoint == ANIME_ENDPOINT) {
@@ -1190,7 +1304,8 @@ class MALRepository @Inject constructor(
             altName = originalTitle,
             cover = node.optJSONObject("main_picture")?.getStringOrNull("large"),
             url = "$BASE_WEB_URL/$mediaType/$id",
-            mediaType = mediaType,
+            mediaType = node.getStringOrNull("media_type")?.takeIf { it.contains("novel", ignoreCase = true) }
+                ?: mediaType,
             primaryTitle = originalTitle ?: title,
             secondaryTitle = secondaryTitle,
             subtitle = subtitle,

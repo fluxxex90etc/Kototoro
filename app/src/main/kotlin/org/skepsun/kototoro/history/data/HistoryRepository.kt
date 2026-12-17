@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import org.skepsun.kototoro.core.db.MangaDatabase
+import org.skepsun.kototoro.core.db.TABLE_CHAPTERS
 import org.skepsun.kototoro.core.db.TABLE_HISTORY
 import org.skepsun.kototoro.core.db.TABLE_MANGA
 import org.skepsun.kototoro.core.db.TABLE_MANGA_TAGS
@@ -28,6 +29,7 @@ import org.skepsun.kototoro.core.ui.util.ReversibleHandle
 import org.skepsun.kototoro.core.model.toContentSources
 import org.skepsun.kototoro.history.domain.ChapterOrder
 import org.skepsun.kototoro.history.domain.furthestReadChapterId
+import org.skepsun.kototoro.history.domain.readingStatusAfterCompletion
 import org.skepsun.kototoro.history.domain.model.ContentWithHistory
 import org.skepsun.kototoro.history.domain.recoverHistoryChapterId
 import org.skepsun.kototoro.list.domain.ListSortOrder
@@ -38,6 +40,7 @@ import org.skepsun.kototoro.parsers.model.ContentTag
 import org.skepsun.kototoro.parsers.model.ContentType
 import org.skepsun.kototoro.parsers.util.findById
 import org.skepsun.kototoro.scrobbling.common.domain.Scrobbler
+import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblingStatus
 import org.skepsun.kototoro.scrobbling.common.domain.tryScrobble
 import org.skepsun.kototoro.search.domain.SearchKind
 import org.skepsun.kototoro.search.domain.AdvancedSearchParams
@@ -56,6 +59,14 @@ private const val NSFW_FILTER_BATCH_SIZE = 32
 data class HistoryPopularFilterOptions(
     val tags: List<ContentTag> = emptyList(),
     val sources: List<ContentSource> = emptyList(),
+)
+
+data class ResumeHistoryMetadata(
+    val contentId: Long,
+    val chapterTitle: String?,
+    val chapterNumber: Float,
+    val chapterVolume: Int,
+    val progressPercent: Float?,
 )
 
 @Reusable
@@ -207,6 +218,23 @@ class HistoryRepository @Inject constructor(
         }.distinctUntilChanged()
     }
 
+    fun observeResumeMetadata(id: Long): Flow<ResumeHistoryMetadata?> {
+        return db.invalidationTracker.createFlow(
+            tables = arrayOf(TABLE_HISTORY, TABLE_CHAPTERS),
+            emitInitialState = true,
+        ).mapLatest {
+            val history = db.getHistoryDao().find(id)?.takeIf { it.deletedAt == 0L } ?: return@mapLatest null
+            val chapter = db.getChaptersDao().findReadingByMangaIds(listOf(id)).firstOrNull()
+            ResumeHistoryMetadata(
+                contentId = id,
+                chapterTitle = chapter?.title,
+                chapterNumber = chapter?.number ?: 0f,
+                chapterVolume = chapter?.volume ?: 0,
+                progressPercent = history.percent.takeIf(ReadingProgress::isValid),
+            )
+        }.distinctUntilChanged()
+    }
+
     suspend fun addOrUpdate(
         manga: Content,
         chapterId: Long,
@@ -224,7 +252,7 @@ class HistoryRepository @Inject constructor(
             return
         }
         assert(manga.chapters != null)
-        db.withTransaction {
+        val storedId = db.withTransaction {
             val storedManga = mangaRepository.storeContentAndReturn(manga, replaceExisting = true)
             val branch = manga.chapters?.findById(chapterId)?.branch
             val now = System.currentTimeMillis()
@@ -252,9 +280,26 @@ class HistoryRepository @Inject constructor(
                     },
                 ),
             )
-            newChaptersUseCaseProvider.get()(manga, chapterId, percent, finishedChapterIds)
+            // The history row and tracked updates must use the same persisted work identity.
+            newChaptersUseCaseProvider.get()(storedManga, chapterId, percent, finishedChapterIds)
             scrobblers.forEach { it.tryScrobble(manga, chapterId) }
+            storedManga.id
         }
+        applyAutoCompletedStatus(storedId, percent)
+    }
+
+    /**
+     * Finishing a title (or tapping "mark as read") promotes an untouched reading status to [ScrobblingStatus.COMPLETED].
+     * Statuses the user chose explicitly are left alone; [ReadingStatusCompletionRules] owns that decision.
+     */
+    internal suspend fun applyAutoCompletedStatus(mangaId: Long, percent: Float) {
+        val current = mangaRepository.getReadingStatus(mangaId)
+        val target = readingStatusAfterCompletion(
+            current = current,
+            percent = percent,
+            enabled = settings.isAutoMarkCompletedEnabled,
+        ) ?: return
+        mangaRepository.setReadingStatus(mangaId, target)
     }
 
     suspend fun getOne(manga: Content): ContentHistory? {
@@ -303,6 +348,7 @@ class HistoryRepository @Inject constructor(
             ),
         )
         emitRead(mangaId, percent)
+        applyAutoCompletedStatus(mangaId, percent)
         return true
     }
 

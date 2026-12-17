@@ -58,6 +58,8 @@ struct ContentItem: Identifiable {
     var subtitle: String?
     /// Filled by [ContentCollection] from the library and downloads.
     var marks = ContentMarks()
+    /// An extra line under a grid card's title, such as the library's "2 话更新"; nil keeps the card as it was.
+    var updateNote: String?
     var id: String { content.id }
 
     init(
@@ -151,24 +153,14 @@ private struct ContentDisplayOptions<Extra: View>: View {
                 Spacer()
                 Button("完成", action: done).fontWeight(.semibold).accessibilityIdentifier("list.options.done")
             }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                ForEach(modes) { option in
-                    let selected = option == mode
-                    Button { withAnimation(.snappy) { mode = option } } label: {
-                        Label(option.title, systemImage: option.icon)
-                            .font(.subheadline.weight(selected ? .semibold : .regular))
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12).padding(.vertical, 10)
-                            .foregroundStyle(selected ? Color.white : Color.primary)
-                            .background(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.quaternary),
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            GlassEffectContainer(spacing: 8) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    ForEach(modes) { option in
+                        modeOptionButton(option)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityIdentifier("list.options.mode.\(option.rawValue)")
                 }
             }
+            .sensoryFeedback(.selection, trigger: mode)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("网格尺寸")
@@ -193,6 +185,37 @@ private struct ContentDisplayOptions<Extra: View>: View {
         .padding(18)
         .frame(width: 330)
     }
+
+    @ViewBuilder
+    private func modeOptionButton(_ option: ContentListMode) -> some View {
+        let selected = option == mode
+        let button = Button { withAnimation(.snappy) { mode = option } } label: {
+            Label(option.title, systemImage: option.icon)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 4)
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("list.options.mode.\(option.rawValue)")
+        if selected {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.glass)
+        }
+    }
+}
+
+/// The cards [ContentCollection] finally draws: the tag blacklist, the list's adult target and the custom Space's
+/// sources. Callers that report a count (the library's "N results") use the same rule so the number matches the cards.
+enum ContentVisibility {
+    @MainActor
+    static func shown(_ items: [ContentItem], hideAdult: Bool, tagFilter: TagFilterStore, custom: IosCustomSpace?,
+                      sources: SourcesModel) -> [ContentItem] {
+        if tagFilter.blacklist.isEmpty && !hideAdult && custom == nil { return items }
+        return items.filter { !tagFilter.hides($0.content) && !(hideAdult && $0.content.isNsfw)
+            && ContentSpace.admits($0.content, in: custom, sources: sources) }
+    }
 }
 
 /// The shared work list: lazy grid or rows inside the caller's scroll view, one style per [ContentListMode].
@@ -209,6 +232,9 @@ struct ContentCollection<Destination: View, Actions: View>: View {
     /// A non-nil set replaces navigation with selection, using the same source/id keys as library marks.
     var selectedKeys: Set<String>? = nil
     var onSelect: ((ContentItem) -> Void)? = nil
+    /// Grid edge inset and column gap; nil keeps the shared 16/14 (8/8 for title overlays) every list uses.
+    var gridInset: CGFloat? = nil
+    var gridSpacing: CGFloat? = nil
     @ViewBuilder let destination: (ContentItem) -> Destination
     @ViewBuilder let actions: (ContentItem) -> Actions
 
@@ -232,7 +258,7 @@ struct ContentCollection<Destination: View, Actions: View>: View {
 
     private var gridColumns: [GridItem] {
         let compact = mode.hasTitleOverlay
-        let spacing: CGFloat = compact ? 8 : 14
+        let spacing: CGFloat = gridSpacing ?? (compact ? 8 : 14)
         return [GridItem(.adaptive(minimum: mode.targetWidth(scale: gridSize / 100)), spacing: spacing, alignment: .top)]
     }
 
@@ -260,12 +286,10 @@ struct ContentCollection<Destination: View, Actions: View>: View {
     }
 
     var body: some View {
-        let adult = adultHidden
         // A custom Space also narrows works by their sources' language and kind.
         let custom = ContentSpace.isCustom(space) ? ContentSpace.activeCustom() : nil
-        let shown = tagFilter.blacklist.isEmpty && !adult && custom == nil ? items
-            : items.filter { !tagFilter.hides($0.content) && !(adult && $0.content.isNsfw)
-                && ContentSpace.admits($0.content, in: custom, sources: sourcesModel) }
+        let shown = ContentVisibility.shown(items, hideAdult: adultHidden, tagFilter: tagFilter, custom: custom,
+                                            sources: sourcesModel)
         VStack(spacing: 12) {
             collection(shown)
             if shown.count < items.count {
@@ -293,7 +317,7 @@ struct ContentCollection<Destination: View, Actions: View>: View {
                     }
                 }
             }
-            .padding(.horizontal, compact ? 12 : 16)
+            .padding(.horizontal, gridInset ?? (compact ? 12 : 16))
         } else {
             let lastIdentity = items.last?.identity
             LazyVStack(spacing: 0) {
@@ -324,15 +348,18 @@ struct ContentCollection<Destination: View, Actions: View>: View {
                     label()
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 3)
+                                .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 2.5)
                         }
                         .overlay(alignment: .topTrailing) {
                             Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                                 .font(.title2)
                                 .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                                 .background(.background, in: .circle)
+                                .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
                                 .padding(6)
                         }
+                        .scaleEffect(selected ? 0.96 : 1)
+                        .animation(.snappy(duration: 0.2), value: selected)
                         .contentShape(Rectangle())
                 }
                 .accessibilityAddTraits(selected ? .isSelected : [])
@@ -363,6 +390,13 @@ struct GridCard: View {
             Text(item.content.title)
                 .font(.footnote.weight(.semibold))
                 .lineLimit(2, reservesSpace: true)
+            if let note = item.updateNote {
+                Text(note)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("content.updateNote")
+            }
             if let line = item.subtitle ?? item.content.summary.map(ContentText.firstLine) {
                 Text(line).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -536,8 +570,8 @@ private struct MarkIcon: View {
             .font(.system(size: side / 2, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: side, height: side)
-            .background(tint.gradient, in: .circle)
-            .overlay { Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1) }
+            .background(tint.opacity(0.92), in: .circle)
+            .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
     }
 }
 
@@ -548,8 +582,8 @@ private struct BadgeView: View {
             .font(.caption2.weight(.bold).monospacedDigit())
             .foregroundStyle(.white)
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Color.red.gradient, in: .capsule)
-            .overlay { Capsule().strokeBorder(.white.opacity(0.7), lineWidth: 1) }
+            .background(Color.red.opacity(0.92), in: .capsule)
+            .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
     }
 }
 

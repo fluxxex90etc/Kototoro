@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,6 +44,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import org.skepsun.kototoro.favourites.domain.library.FavouriteFolderEntry
+import org.skepsun.kototoro.favourites.domain.library.groupFavouriteFolders
+import org.skepsun.kototoro.favourites.ui.compose.FavouriteFolderPickerDialog
 
 /** Category ids are database ids (positive); the "all" tab needs one that can never collide. */
 private const val AllCategoriesTab = Long.MIN_VALUE
@@ -54,6 +58,8 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
     val selection = if (history) state.historySelection else state.librarySelection
     var drawer by remember(history) { mutableStateOf(false) }
     var managingCategories by remember(history) { mutableStateOf(false) }
+    // The category dialog leaves composition on close; its new-name draft has to outlive that, so it sits here.
+    var categoryDraft by rememberSaveable(history) { mutableStateOf("") }
     var pickingTags by remember(history) { mutableStateOf(false) }
     // Android's batch selection: it lives with the shelf, so switching shelves or reloading the grid drops ids that
     // are no longer shown instead of acting on hidden works.
@@ -79,9 +85,37 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
             tagBlacklist = blacklist)
     }
     val pinned = remember(entries) { entries.associate { it.content.id to it.isPinned } }
-    val shownIds = remember(entries) { entries.mapTo(LinkedHashSet()) { it.content.id } }
-    val checkedIds = remember(selectedIds, shownIds) { selectedIds.intersect(shownIds) }
+    // Android's favourites folders live inside one category, and a search lists works one by one so it can find
+    // the works sitting in a folder. A folder takes the place of its first work.
+    val folderCategory = selection.categoryId?.takeIf { !history && selection.query.isBlank() }
+    val folderCells = remember(entries, folderCategory) {
+        if (folderCategory == null) emptyList()
+        else {
+            val folderOf = entries.associate { it.content.id to it.folders[folderCategory] }
+            groupFavouriteFolders(entries.map { it.content.id }) { folderOf[it] }
+        }
+    }
+    val foldersByCard = remember(folderCells) {
+        folderCells.filterIsInstance<FavouriteFolderEntry.Folder>().associateBy { it.ids.first() }
+    }
+    val byId = remember(entries) { entries.associateBy { it.content.id } }
+    val cards = remember(entries, folderCells) {
+        if (foldersByCard.isEmpty()) entries.map { it.content } else folderCells.mapNotNull { cell ->
+            when (cell) {
+                is FavouriteFolderEntry.Work -> byId[cell.id]?.content
+                is FavouriteFolderEntry.Folder -> byId[cell.ids.first()]?.content?.copy(title = cell.name)
+            }
+        }
+    }
+    val shownIds = remember(cards) { cards.mapTo(LinkedHashSet()) { it.id } }
+    // The grid selects cards; every action works on the works behind them (a folder card is all of its works).
+    val checkedCards = remember(selectedIds, shownIds) { selectedIds.intersect(shownIds) }
+    val checkedIds = remember(checkedCards, foldersByCard) {
+        checkedCards.flatMapTo(LinkedHashSet()) { id -> foldersByCard[id]?.ids ?: listOf(id) }
+    }
     val allPinned = remember(checkedIds, pinned) { checkedIds.isNotEmpty() && checkedIds.all { pinned[it] == true } }
+    var openFolder by remember(history, folderCategory) { mutableStateOf<String?>(null) }
+    var pickingFolder by remember(history) { mutableStateOf(false) }
     fun toggleSelection(content: SourceContent) {
         selectedIds = if (content.id in selectedIds) selectedIds - content.id else selectedIds + content.id
     }
@@ -107,7 +141,8 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
         // grid, which scrolls beneath them.
         val inset = LocalDesktopTopInset.current
         val display = if (history) state.historyDisplay else state.libraryDisplay
-        FloatingTopBarScaffold(modifier = Modifier.fillMaxSize(), backdropColor = Canvas, scrimColor = Canvas, topBar = {
+        FloatingTopBarScaffold(modifier = Modifier.fillMaxSize(), backdropColor = Canvas, scrimColor = Canvas,
+            topBarWidth = Modifier.desktopRailBleed().fillMaxWidth(), topBar = {
         Column(Modifier.fillMaxWidth().padding(top = inset, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (checkedIds.isNotEmpty()) DesktopLibrarySelectionBar(
                 count = checkedIds.size, history = history, allPinned = allPinned, enabled = enabled,
@@ -125,6 +160,7 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
                 onDownload = { downloading = true },
                 onRemove = { confirmingRemove = true },
                 onCancel = { selectedIds = emptySet() },
+                onMoveToFolder = if (history || selection.categoryId == null) null else ({ pickingFolder = true }),
             ) else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TopBarTitleBlock(if (history) desktopText("nav.history") else desktopText("nav.favourites"))
                 DesktopSearchField(selection.query, { update(selection.copy(query = it)) }, desktopText("library.search"), enabled = enabled,
@@ -152,6 +188,10 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
                                 { CompactDropdownMenuText(desktopText("library.categoriesTitle")) },
                                 { more = false; managingCategories = true }, enabled = enabled,
                                 modifier = Modifier.testTag("library-categories-manage"))
+                            if (!history) CompactDropdownMenuItem(
+                                { CompactDropdownMenuText(AndroidStrings["library_duplicates_title"]) },
+                                { more = false; controller.showDuplicates() }, enabled = enabled,
+                                modifier = Modifier.testTag("library-duplicates"))
                         }
                     }
                 }
@@ -177,8 +217,10 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
             Box(Modifier.fillMaxSize()) {
                 if (entries.isNotEmpty()) {
                     val progress = remember(entries) { entries.associate { it.content.id to it.progressPercent } }
-                    val newChapters = remember(entries, history) {
-                        entries.associate { it.content.id to newChaptersBadge(it, history) }
+                    val newChapters = remember(entries, history, foldersByCard) {
+                        entries.associate { it.content.id to newChaptersBadge(it, history) }.let { single ->
+                            single + foldersByCard.mapValues { (_, folder) -> folder.ids.sumOf { single[it] ?: 0 } }
+                        }
                     }
                     // Android's display options: the shelf renders the poster grid or one work per row, and the
                     // supporting line names the source instead of repeating its raw name.
@@ -190,20 +232,32 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
                         val groupOf = if (history) historyGroupOf(selection.order) else null
                         groupOf?.let { group -> entries.associate { it.content.id to group(it) } }
                     }
-                    ContentGrid(entries.map { it.content }, enabled, controller.session.covers, controller::details,
+                    val entriesById = remember(entries) { entries.associate { it.content.id to it.content } }
+                    val folderCoversByCard = remember(foldersByCard, entriesById) {
+                        foldersByCard.mapValues { (_, folder) -> folder.ids.take(4).mapNotNull { entriesById[it] } }
+                    }
+                    ContentGrid(cards, enabled, controller.session.covers,
+                        { content -> foldersByCard[content.id]?.let { openFolder = it.name } ?: controller.details(content) },
                         groupOf = groups?.let { labels -> { content: org.skepsun.kototoro.core.source.SourceContent -> labels[content.id] } },
-                        progressOf = { progress[it.id] }, newChaptersOf = { newChapters[it.id] ?: 0 },
-                        pinnedOf = { pinned[it.id] == true },
-                        selectedIds = checkedIds.takeIf { it.isNotEmpty() },
+                        // A folder has no single reading progress; its badge sums its works' new chapters.
+                        progressOf = { if (it.id in foldersByCard) null else progress[it.id] },
+                        newChaptersOf = { newChapters[it.id] ?: 0 },
+                        pinnedOf = { content ->
+                            foldersByCard[content.id]?.ids?.any { pinned[it] == true } ?: (pinned[content.id] == true)
+                        },
+                        folderSizeOf = { foldersByCard[it.id]?.ids?.size ?: 0 },
+                        folderCoversOf = { folderCoversByCard[it.id].orEmpty() },
+                        selectedIds = checkedCards.takeIf { it.isNotEmpty() },
                         onToggleSelection = ::toggleSelection,
                         listMode = display.listMode,
                         gridSize = display.gridSize,
                         collectionState = collectionState,
                         contentPadding = PaddingValues(top = inner.calculateTopPadding()),
                         metaOf = { content ->
-                            content.authors.joinToString().ifBlank {
-                                sourceTitles[content.source.name] ?: content.source.name
-                            }
+                            foldersByCard[content.id]?.let { folderWorksText(it.ids.size) }
+                                ?: content.authors.joinToString().ifBlank {
+                                    sourceTitles[content.source.name] ?: content.source.name
+                                }
                         })
                 }
                 else org.skepsun.kototoro.list.ui.compose.ContentCollectionEmpty(
@@ -311,7 +365,8 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
                 }
             }
         }
-        if (managingCategories) DesktopCategoryDialog(controller, state) { managingCategories = false }
+        if (managingCategories) DesktopCategoryDialog(controller, state, categoryDraft,
+            { categoryDraft = it }) { managingCategories = false }
         if (pickingCategories) DesktopCategoryPickerDialog(
             count = checkedIds.size, categories = state.library.categories,
             // Works may sit in different categories; the shared ones are what ticking a box means for all of them.
@@ -388,6 +443,50 @@ internal fun DesktopLibraryPanel(controller: DesktopController, state: DesktopAp
             )
         }
         state.shareLinks?.let { links -> DesktopShareLinksDialog(links, onDismiss = controller::dismissShareLinks) }
+        val categoryId = selection.categoryId
+        if (pickingFolder && categoryId != null) FavouriteFolderPickerDialog(
+            folders = remember(state.library, categoryId) {
+                state.library.entries.mapNotNull { it.folders[categoryId] }.distinct().sortedBy { it.lowercase() }
+            },
+            canRemove = remember(checkedIds, categoryId) { checkedIds.any { byId[it]?.folders?.get(categoryId) != null } },
+            onConfirm = { folder ->
+                pickingFolder = false
+                controller.setFavouriteFolder(categoryId, checkedIds, folder)
+                selectedIds = emptySet()
+            },
+            onDismiss = { pickingFolder = false },
+        )
+        val folder = openFolder?.let { name -> folderCells.filterIsInstance<FavouriteFolderEntry.Folder>().firstOrNull { it.name == name } }
+        if (openFolder != null && folder == null) LaunchedEffect(Unit) { openFolder = null }
+        if (folder != null && categoryId != null) {
+            val folderSortOrder = state.folderSortPrefs.orderOf(categoryId, folder.name)
+            val folderManualOrder = state.folderSortPrefs.manualOrderOf(categoryId, folder.name)
+            val sortedWorks = remember(folder, byId, folderSortOrder, folderManualOrder) {
+                val rawEntries = folder.ids.mapNotNull { byId[it] }
+                sortDesktopFolderEntries(rawEntries, folderSortOrder, folderManualOrder).map { it.content }
+            }
+            DesktopFolderWindow(
+                name = folder.name,
+                works = sortedWorks,
+                sortOrder = folderSortOrder,
+                covers = controller.session.covers,
+                enabled = enabled,
+                onOpen = { content -> openFolder = null; controller.details(content) },
+                onSortOrder = { order ->
+                    controller.setFavouriteFolderSortOrder(
+                        categoryId,
+                        folder.name,
+                        order,
+                        sortedWorks.map { it.id },
+                    )
+                },
+                onSaveManualOrder = { ids -> controller.saveFavouriteFolderManualOrder(categoryId, folder.name, ids) },
+                onRemoveFromFolder = { content -> controller.setFavouriteFolder(categoryId, listOf(content.id), null) },
+                onRename = { newName -> openFolder = null; controller.renameFavouriteFolder(categoryId, folder.name, newName) },
+                onUngroup = { openFolder = null; controller.renameFavouriteFolder(categoryId, folder.name, null) },
+                onDismiss = { openFolder = null },
+            )
+        }
     }
 }
 

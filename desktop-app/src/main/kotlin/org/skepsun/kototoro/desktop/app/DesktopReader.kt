@@ -36,7 +36,9 @@ internal fun DesktopReader(controller: DesktopController, state: DesktopAppState
     var panel by remember { mutableStateOf<DesktopReaderPanel?>(null) }
     val autoScroll = remember { DesktopReaderAutoScroll() }
     val enabled = !state.busy && !closing
-    fun back() {
+    // Lambdas, not local funs: a `::name` reference compares equal across recompositions whatever it captures,
+    // so a remembered caller could keep one holding a stale fullscreen flag.
+    val back: () -> Unit = {
         if (fullscreen) onToggleFullscreen?.invoke()
         controller.backToDetails()
     }
@@ -115,7 +117,7 @@ internal fun DesktopReader(controller: DesktopController, state: DesktopAppState
             else DesktopReaderCanvas(controller, displayState, focus, enabled, Modifier.fillMaxSize(), controlsVisible,
                 onToggleControls = onToggleControls, autoScroll, showMenu)
             DesktopReaderChrome(controller, state, controlsVisible, enabled, continuous, layout, autoScroll,
-                onBack = ::back, onChapters = { panel = DesktopReaderPanel.CHAPTERS },
+                onBack = back, onChapters = { panel = DesktopReaderPanel.CHAPTERS },
                 onOptions = { panel = DesktopReaderPanel.OPTIONS }, onBookmarks = { panel = DesktopReaderPanel.BOOKMARKS },
                 onInteraction = { focus.requestFocus() })
             when (val selected = panel) {
@@ -236,24 +238,20 @@ private fun ReaderTheme(content: @Composable () -> Unit) {
 internal fun ReaderImage(page: DesktopReaderImage?, pageIndex: Int, modifier: Modifier) {
     val path = page?.path
     var failure by remember(path) { mutableStateOf<String?>(null) }
-    val bitmap by produceState<ImageBitmap?>(null, path) {
-        value = null
-        var unpublished: Bitmap? = null
-        if (path != null) try {
-            val decoded = withContext(DesktopDispatchers.decode) {
-                DesktopImageDecoder.decode(path).also { unpublished = it }
-            }
-            // Compose adopts this bounded bitmap. Close only unpublished results on cancellation/failure.
-            value = decoded.asComposeImageBitmap()
-            unpublished = null
-        } catch (error: CancellationException) { throw error }
+    // A page decoded ahead of time is there on the very first frame, so a turn never flashes the placeholder.
+    var bitmap by remember(path) { mutableStateOf(path?.let(DesktopDecodedPages::peek)) }
+    LaunchedEffect(path) {
+        if (path == null || bitmap != null) return@LaunchedEffect
+        try { bitmap = DesktopDecodedPages.load(path) }
+        catch (error: CancellationException) { throw error }
         catch (_: Exception) { failure = desktopText("reader.decodeFailed") }
-        finally { unpublished?.close() }
     }
     val style = LocalDesktopReaderPageStyle.current
     Box(modifier, contentAlignment = Alignment.Center) {
         val image = bitmap
-        if (image == null) Text(failure ?: desktopText("reader.pagePreparing", pageIndex + 1), color = style.text)
+        var waited by remember(path) { mutableStateOf(false) }
+        LaunchedEffect(path) { kotlinx.coroutines.delay(300); waited = true }
+        if (image == null) { if (failure != null || waited) Text(failure ?: desktopText("reader.pagePreparing", pageIndex + 1), color = style.text) }
         else {
             // A cropped page shows only its content bounds; the decode may be downscaled, so scale them to it.
             val crop = page?.crop?.takeIf { page.width > 0 && page.height > 0 }

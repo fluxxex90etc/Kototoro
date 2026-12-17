@@ -19,8 +19,11 @@ import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsAction
 import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsChoice
 import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsContent
 import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsRowIcons
+import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsThreshold
+import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsToggle
 import org.skepsun.kototoro.core.ui.settings.PlaybackSettingsUiState
 import org.skepsun.kototoro.core.ui.settings.PreferenceChoice
+import org.skepsun.kototoro.list.domain.VIDEO_WATCHED_THRESHOLD_RANGE
 
 /** Android observes/persists preferences; the page and its choice editors are shared with desktop. */
 @Composable
@@ -33,7 +36,9 @@ fun PlaybackSettingsScreen(
     val decoderMode by settings.observeAsState(AppSettings.KEY_VIDEO_DECODER_MODE) { videoDecoderMode }
     val controlsAlpha by settings.observeAsState(AppSettings.KEY_VIDEO_CONTROLS_ALPHA) { videoControlsAlpha }
     val gradientAlpha by settings.observeAsState(AppSettings.KEY_VIDEO_GRADIENT_ALPHA) { videoGradientAlpha }
+    val glassControls by settings.observeAsState(AppSettings.KEY_VIDEO_GLASS_CONTROLS) { isVideoGlassControlsEnabled }
     val orientation by settings.observeAsState(AppSettings.KEY_VIDEO_ORIENTATION) { videoOrientation }
+    val watchedThreshold by settings.observeAsState(AppSettings.KEY_VIDEO_WATCHED_THRESHOLD) { videoWatchedThreshold }
 
     // The array order matches ReaderBackground/VideoDecoderMode/VideoOrientation; the values stay the persisted enum names.
     val backgroundOptions = stringArrayResource(R.array.video_backgrounds).mapIndexed { index, label ->
@@ -70,6 +75,14 @@ fun PlaybackSettingsScreen(
             gradientAlpha = painterResource(R.drawable.ic_bar_chart),
             aiSettings = painterResource(R.drawable.ic_auto_fix),
             orientation = painterResource(R.drawable.ic_screen_rotation),
+            watchedThreshold = painterResource(R.drawable.ic_eye_check),
+            glassControls = painterResource(R.drawable.ic_images),
+        ),
+        glassControls = PlaybackSettingsToggle(
+            title = stringResource(R.string.video_glass_controls),
+            summary = stringResource(R.string.video_glass_controls_summary),
+            checked = glassControls,
+            onChange = { settings.isVideoGlassControlsEnabled = it },
         ),
         aiSettings = PlaybackSettingsAction(
             title = stringResource(R.string.ai_settings),
@@ -81,6 +94,11 @@ fun PlaybackSettingsScreen(
             selected = orientation.name,
             options = orientationOptions,
             onSelect = { settings.videoOrientation = VideoOrientation.valueOf(it) },
+        ),
+        watchedThreshold = PlaybackSettingsThreshold(
+            value = watchedThreshold,
+            range = VIDEO_WATCHED_THRESHOLD_RANGE,
+            onChange = { settings.videoWatchedThreshold = it },
         ),
         renderDialog = { AndroidPreferenceDialog(it) },
     )

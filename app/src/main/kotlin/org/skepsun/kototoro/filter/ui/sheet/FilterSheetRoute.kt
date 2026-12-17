@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
@@ -79,6 +80,7 @@ import org.skepsun.kototoro.parsers.model.YEAR_MIN
 import org.skepsun.kototoro.parsers.model.YEAR_UNKNOWN
 import org.skepsun.kototoro.settings.sources.blacklist.GlobalTagBlacklistActivity
 import org.skepsun.kototoro.settings.sources.blacklist.GlobalTagBlacklistStatus
+import org.skepsun.kototoro.tracking.discovery.domain.bangumiBrowserCategory
 import java.util.Locale
 import java.util.TreeSet
 
@@ -88,6 +90,8 @@ fun FilterSheetRoute(
     isEmbedded: Boolean,
     onDismiss: () -> Unit,
     onOpenTagCatalog: (groupTitle: String?, excludeMode: Boolean) -> Unit,
+    applyAutoSavedFilters: Boolean = true,
+    showHideInLibrary: Boolean = false,
 ) {
     val snapshot by filter.observe().collectAsStateWithLifecycle(initialValue = filter.snapshot())
     val sortOrderProperty by filter.sortOrder.collectAsStateWithLifecycle()
@@ -104,6 +108,7 @@ fun FilterSheetRoute(
     val yearProperty by filter.year.collectAsStateWithLifecycle()
     val yearRangeProperty by filter.yearRange.collectAsStateWithLifecycle()
     val globalTagBlacklist by filter.globalTagBlacklist.collectAsStateWithLifecycle()
+    val hideInLibrary by filter.hideInLibrary.collectAsStateWithLifecycle()
     var pendingSaveName by remember { mutableStateOf<String?>(null) }
     var pendingRenameFilter by remember { mutableStateOf<PersistableFilter?>(null) }
     var pendingOverwriteName by remember { mutableStateOf<String?>(null) }
@@ -112,9 +117,11 @@ fun FilterSheetRoute(
     val resources = context.resources
 
     LaunchedEffect(Unit) {
-        savedFiltersProperty.availableItems
-            .filter { it.autoEnabled && it !in savedFiltersProperty.selectedItems }
-            .forEach { filter.toggleSavedFilter(it) }
+        if (applyAutoSavedFilters) {
+            savedFiltersProperty.availableItems
+                .filter { it.autoEnabled && it !in savedFiltersProperty.selectedItems }
+                .forEach { filter.toggleSavedFilter(it) }
+        }
     }
 
     FilterSheetContent(
@@ -133,6 +140,9 @@ fun FilterSheetRoute(
         yearProperty = yearProperty,
         yearRangeProperty = yearRangeProperty,
         blacklistedTagCount = globalTagBlacklist.size,
+        showHideInLibrary = showHideInLibrary,
+        hideInLibrary = hideInLibrary,
+        onHideInLibraryChange = filter::setHideInLibrary,
         isSaveEnabled = snapshot.listFilter.isNotEmpty() && savedFiltersProperty.selectedItems.isEmpty(),
         isEmbedded = isEmbedded,
         onDismiss = onDismiss,
@@ -392,6 +402,9 @@ private fun FilterSheetContent(
     yearProperty: FilterProperty<Int>,
     yearRangeProperty: FilterProperty<Int>,
     blacklistedTagCount: Int,
+    showHideInLibrary: Boolean,
+    hideInLibrary: Boolean,
+    onHideInLibraryChange: (Boolean) -> Unit,
     isSaveEnabled: Boolean,
     isEmbedded: Boolean,
     onDismiss: () -> Unit,
@@ -445,11 +458,28 @@ private fun FilterSheetContent(
                 .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            GlobalTagBlacklistStatus(
-                blacklistedTagCount = blacklistedTagCount,
-                onClick = onOpenGlobalTagBlacklist,
-            )
+        ) sections@{
+            val tagsOnly = bangumiBrowserCategory(sourceName) != null
+            if (!tagsOnly) {
+                GlobalTagBlacklistStatus(
+                    blacklistedTagCount = blacklistedTagCount,
+                    onClick = onOpenGlobalTagBlacklist,
+                )
+            }
+
+            if (showHideInLibrary && !tagsOnly) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = LocalContext.current.getString(R.string.hide_titles_in_library),
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(checked = hideInLibrary, onCheckedChange = onHideInLibraryChange)
+                }
+            }
 
             FilterSection(
                 title = LocalContext.current.getString(R.string.sort_order),
@@ -499,6 +529,10 @@ private fun FilterSheetContent(
                 onSetSavedFilterAutoEnabled = onSetSavedFilterAutoEnabled,
                 resolveErrorMessage = resolveErrorMessage,
             )
+
+            // Bangumi exposes only browser tags. A tag fetch failure must not appear
+            // under every unrelated field fed by the same filter-options request.
+            if (tagsOnly) return@sections
 
             LocaleSection(
                 title = LocalContext.current.getString(R.string.language),

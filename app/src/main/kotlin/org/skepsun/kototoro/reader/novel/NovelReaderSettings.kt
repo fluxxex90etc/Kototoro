@@ -30,12 +30,18 @@ data class NovelReaderSettings(
     val chapterTitleAtBottom: Boolean = false,
     val isReadingStatusTransparent: Boolean = true,
     val enableParagraphIndent: Boolean = true, // 段首缩进两个全角空格
-    /** Apply an EPUB's own headings, alignment and emphasis (its style sheets) to the text. */
+    /** Apply the book's own headings, alignment and emphasis (an EPUB's style sheets, an online chapter's HTML). */
     val useBookStyles: Boolean = true,
     /** Screen brightness override; null keeps the system brightness. */
     val screenBrightness: Float? = null,
     val isTranslationEnabled: Boolean = false,
     val translationDisplayMode: NovelTranslationDisplayMode = NovelTranslationDisplayMode.TRANSLATION_ONLY,
+    /** Tone of AI (chat model) translations; machine translation engines ignore it. */
+    val translationStyle: NovelTranslationStyle = NovelTranslationStyle.STANDARD,
+    /** The instructions used by [NovelTranslationStyle.CUSTOM]. */
+    val translationCustomPrompt: String = "",
+    /** Changes on each successful import so the reader reloads the single local font slot. */
+    val localFontRevision: String? = null,
 ) {
 
     val paragraphSpacingLines: Int
@@ -61,14 +67,14 @@ data class NovelReaderSettings(
             ),
             marginHorizontal = snapInt(
                 marginHorizontal,
-                MARGIN_RANGE.first,
-                MARGIN_RANGE.last,
+                HORIZONTAL_MARGIN_RANGE.first,
+                HORIZONTAL_MARGIN_RANGE.last,
                 MARGIN_STEP,
             ),
             marginVertical = snapInt(
                 marginVertical,
-                MARGIN_RANGE.first,
-                MARGIN_RANGE.last,
+                VERTICAL_MARGIN_RANGE.first,
+                VERTICAL_MARGIN_RANGE.last,
                 MARGIN_STEP,
             ),
             screenBrightness = screenBrightness?.coerceIn(SCREEN_BRIGHTNESS_RANGE),
@@ -80,6 +86,7 @@ data class NovelReaderSettings(
         getPrefs(context).edit {
             putFloat(KEY_FONT_SIZE, normalized.fontSizeSp)
             putString(KEY_FONT, normalized.font.name)
+            putString(KEY_LOCAL_FONT_REVISION, normalized.localFontRevision)
             putFloat(KEY_LINE_SPACING, normalized.lineSpacing)
             putInt(KEY_PARAGRAPH_SPACING_LINES, normalized.paragraphSpacing.roundToInt())
             remove(KEY_PARAGRAPH_SPACING)
@@ -104,6 +111,8 @@ data class NovelReaderSettings(
             }
             remove(KEY_TRANSLATION_ENABLED)
             putString(KEY_TRANSLATION_DISPLAY_MODE, normalized.translationDisplayMode.name)
+            putString(KEY_TRANSLATION_STYLE, normalized.translationStyle.name)
+            putString(KEY_TRANSLATION_CUSTOM_PROMPT, normalized.translationCustomPrompt)
         }
         PreferenceManager.getDefaultSharedPreferences(context).edit {
             putBoolean(AppSettings.KEY_READER_CHAPTER_TITLE_BOTTOM, normalized.chapterTitleAtBottom)
@@ -118,12 +127,14 @@ data class NovelReaderSettings(
         val FONT_SIZE_RANGE = NovelReaderLimits.FONT_SIZE_RANGE
         val LINE_SPACING_RANGE = NovelReaderLimits.LINE_SPACING_RANGE
         val PARAGRAPH_SPACING_RANGE = NovelReaderLimits.PARAGRAPH_SPACING_RANGE
-        val MARGIN_RANGE = NovelReaderLimits.MARGIN_RANGE
+        val HORIZONTAL_MARGIN_RANGE = NovelReaderLimits.HORIZONTAL_MARGIN_RANGE
+        val VERTICAL_MARGIN_RANGE = NovelReaderLimits.VERTICAL_MARGIN_RANGE
         val SCREEN_BRIGHTNESS_RANGE = 0.1f..1f
 
         private const val PREF_NAME = "novel_reader_settings"
         private const val KEY_FONT_SIZE = "font_size"
         private const val KEY_FONT = "font"
+        private const val KEY_LOCAL_FONT_REVISION = "local_font_revision"
         private const val KEY_LINE_SPACING = "line_spacing"
         private const val KEY_PARAGRAPH_SPACING = "paragraph_spacing"
         private const val KEY_PARAGRAPH_SPACING_LINES = "paragraph_spacing_lines"
@@ -146,6 +157,8 @@ data class NovelReaderSettings(
         private const val KEY_SCREEN_BRIGHTNESS = "screen_brightness"
         private const val KEY_TRANSLATION_ENABLED = "translation_enabled"
         private const val KEY_TRANSLATION_DISPLAY_MODE = "translation_display_mode"
+        private const val KEY_TRANSLATION_STYLE = "translation_style"
+        private const val KEY_TRANSLATION_CUSTOM_PROMPT = "translation_custom_prompt"
 
         fun load(context: Context): NovelReaderSettings {
             val prefs = getPrefs(context)
@@ -154,13 +167,18 @@ data class NovelReaderSettings(
                 .takeIf { it.contains(AppSettings.KEY_READER_CHAPTER_TITLE_BOTTOM) }
                 ?.getBoolean(AppSettings.KEY_READER_CHAPTER_TITLE_BOTTOM, false)
             val legacyChapterTitleAtBottom = prefs.getBoolean(KEY_CHAPTER_TITLE_AT_BOTTOM, false)
+            val localFontRevision = prefs.getString(KEY_LOCAL_FONT_REVISION, null)
+                ?.takeIf { LocalNovelFontStore.exists(context) }
             return NovelReaderSettings(
                 fontSizeSp = prefs.getSafeFloat(KEY_FONT_SIZE, 17f),
                 font = runCatching {
                     NovelReaderFont.valueOf(
                         prefs.getString(KEY_FONT, null) ?: NovelReaderFont.SYSTEM_SERIF.name
                     )
-                }.getOrDefault(NovelReaderFont.SYSTEM_SERIF),
+                }.getOrDefault(NovelReaderFont.SYSTEM_SERIF)
+                    .takeUnless { it == NovelReaderFont.LOCAL && localFontRevision == null }
+                    ?: NovelReaderFont.SYSTEM_SERIF,
+                localFontRevision = localFontRevision,
                 lineSpacing = prefs.getSafeFloat(KEY_LINE_SPACING, 1.6f),
                 paragraphSpacing = if (prefs.contains(KEY_PARAGRAPH_SPACING_LINES)) {
                     prefs.getInt(KEY_PARAGRAPH_SPACING_LINES, 0).toFloat()
@@ -204,6 +222,10 @@ data class NovelReaderSettings(
                             ?: NovelTranslationDisplayMode.TRANSLATION_ONLY.name
                     )
                 }.getOrDefault(NovelTranslationDisplayMode.TRANSLATION_ONLY),
+                translationStyle = prefs.getString(KEY_TRANSLATION_STYLE, null)
+                    ?.let { name -> NovelTranslationStyle.entries.firstOrNull { it.name == name } }
+                    ?: NovelTranslationStyle.STANDARD,
+                translationCustomPrompt = prefs.getString(KEY_TRANSLATION_CUSTOM_PROMPT, null).orEmpty(),
             ).normalized()
         }
 
@@ -248,6 +270,7 @@ enum class NovelReaderFont(@StringRes val displayNameRes: Int) {
     SYSTEM_SANS(R.string.novel_reader_font_system_sans),
     SYSTEM_CURSIVE(R.string.novel_reader_font_system_cursive),
     SYSTEM_MONOSPACE(R.string.novel_reader_font_system_monospace),
+    LOCAL(R.string.novel_reader_font_local),
 }
 
 data class NovelReaderPalette(

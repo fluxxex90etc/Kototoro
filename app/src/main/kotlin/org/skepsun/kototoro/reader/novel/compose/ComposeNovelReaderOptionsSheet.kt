@@ -17,7 +17,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,8 +41,10 @@ import org.skepsun.kototoro.reader.novel.NovelPageTurnAnimation
 import org.skepsun.kototoro.reader.novel.NovelReaderSettings
 import org.skepsun.kototoro.reader.novel.NovelReaderThemePreset
 import org.skepsun.kototoro.reader.novel.NovelTranslationDisplayMode
+import org.skepsun.kototoro.reader.novel.NovelTranslationStyle
 import org.skepsun.kototoro.reader.novel.ReadingMode
 import org.skepsun.kototoro.reader.novel.TextDirection
+import org.skepsun.kototoro.reader.novel.ambience.NovelAmbienceSession
 import org.skepsun.kototoro.reader.novel.novelReaderPalette
 import org.skepsun.kototoro.reader.ui.compose.ReaderAnimationIcon
 import org.skepsun.kototoro.reader.ui.compose.ReaderOptionsDetailTabs
@@ -56,7 +61,8 @@ import org.skepsun.kototoro.reader.ui.compose.design.ReaderSliderRow
 import org.skepsun.kototoro.reader.ui.compose.design.ReaderStepperRow
 import org.skepsun.kototoro.reader.ui.compose.design.currentReaderPanelColors
 import org.skepsun.kototoro.reader.ui.compose.design.forEInk
-import org.skepsun.kototoro.reader.ui.compose.panel.ReaderOptionsPanelHost
+import org.skepsun.kototoro.reader.ui.compose.panel.LocalReaderSheetActions
+import org.skepsun.kototoro.reader.ui.compose.panel.ReaderPanelHost
 import org.skepsun.kototoro.reader.ui.compose.panel.rememberReaderPanelSurfaceMode
 import kotlin.math.roundToInt
 
@@ -79,56 +85,97 @@ internal fun ComposeNovelReaderOptionsSheet(
     autoScrollActive: Boolean = false,
     onTts: () -> Unit,
     onClearTranslationCache: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onEditTranslation: (() -> Unit)? = null,
     onEditGlossary: (() -> Unit)? = null,
     eInkMode: Boolean = false,
+    onImportLocalFont: (() -> Unit)? = null,
+    ambience: NovelAmbienceSession? = null,
 ) {
-    fun update(transform: NovelReaderSettings.() -> NovelReaderSettings) {
+    // A lambda, not a local fun: `::update` references compare equal across recompositions whatever they
+    // capture, so Compose kept the first one and every control copied the settings the panel opened with,
+    // putting back whatever the previous control had changed (#808).
+    val update: NovelSettingsUpdate = { transform ->
         onSettingsChanged(settings.transform().normalized())
     }
     val colors = novelReaderPanelColors(novelReaderPalette(settings.themePreset, isSystemInDarkTheme()))
-    ReaderOptionsPanelHost(
-        colors = if (eInkMode) colors.forEInk() else colors,
-        surfaceMode = rememberReaderPanelSurfaceMode(eInkMode),
-        onDismissRequest = onDismiss,
-        quickLayer = {
-            NovelQuickLayer(
-                settings = settings,
-                autoScrollActive = autoScrollActive,
-                update = ::update,
-                onQuickAction = { id ->
-                    when (id) {
-                        NovelQuickActionId.TTS -> { onTts(); onDismiss() }
-                        NovelQuickActionId.BOOKMARK -> { onBookmark(); onDismiss() }
-                        NovelQuickActionId.MARKINGS -> { onShowMarkings(); onDismiss() }
-                        NovelQuickActionId.AUTO_SCROLL -> { onDismiss(); onAutoScroll() }
-                        NovelQuickActionId.TRANSLATE -> onToggleTranslation()
-                    }
-                },
-            )
-        },
-        details = { dragModifier ->
-            NovelDetailTabs(
-                settings = settings,
-                update = ::update,
-                dragModifier = dragModifier,
-                onToggleTranslation = onToggleTranslation,
-                onClearTranslationCache = onClearTranslationCache,
-                onEditTranslation = onEditTranslation?.let { edit -> { onDismiss(); edit() } },
-                onEditGlossary = onEditGlossary?.let { edit -> { onDismiss(); edit() } },
-                replaceRulesEnabled = replaceRulesEnabled,
-                onToggleReplaceRules = onToggleReplaceRules,
-                onShowReplaceRules = { onShowReplaceRules(); onDismiss() },
-                onReset = { onSettingsChanged(NovelReaderSettings()) },
-            )
-        },
-    )
+    var showAmbience by remember(ambience) { mutableStateOf(false) }
+    var quickRevision by remember { mutableIntStateOf(0) }
+    fun returnToQuickLayer(): Boolean {
+        showAmbience = false
+        // A user may have dragged the mixer to full height. Reopen at the quick layer, not the tabs.
+        quickRevision++
+        return true
+    }
+    key(quickRevision) {
+        ReaderPanelHost(
+            colors = if (eInkMode) colors.forEInk() else colors,
+            surfaceMode = rememberReaderPanelSurfaceMode(eInkMode),
+            onDismissRequest = onDismiss,
+            usePeekAnchor = !showAmbience,
+            onBackOverride = {
+                if (showAmbience) returnToQuickLayer()
+                else false
+            },
+            header = {
+                if (showAmbience) return@ReaderPanelHost
+                val sheetActions = LocalReaderSheetActions.current
+                NovelQuickLayer(
+                    settings = settings,
+                    autoScrollActive = autoScrollActive,
+                    ambienceAvailable = ambience != null,
+                    update = update,
+                    onQuickAction = { id ->
+                        when (id) {
+                            NovelQuickActionId.AMBIENCE -> {
+                                showAmbience = true
+                                sheetActions.expandToThreeQuarter()
+                            }
+                            NovelQuickActionId.TTS -> { onTts(); onDismiss() }
+                            NovelQuickActionId.BOOKMARK -> { onBookmark(); onDismiss() }
+                            NovelQuickActionId.MARKINGS -> { onShowMarkings(); onDismiss() }
+                            NovelQuickActionId.AUTO_SCROLL -> { onDismiss(); onAutoScroll() }
+                            NovelQuickActionId.TRANSLATE -> onToggleTranslation()
+                        }
+                    },
+                )
+            },
+            content = { dragModifier ->
+                if (showAmbience && ambience != null) {
+                    NovelAmbiencePanel(
+                        session = ambience,
+                        onBack = { returnToQuickLayer() },
+                        onClose = onDismiss,
+                        dragModifier = dragModifier,
+                        eInk = eInkMode,
+                    )
+                    return@ReaderPanelHost
+                }
+                NovelDetailTabs(
+                    settings = settings,
+                    update = update,
+                    dragModifier = dragModifier,
+                    onToggleTranslation = onToggleTranslation,
+                    onClearTranslationCache = onClearTranslationCache,
+                    onEditTranslation = onEditTranslation?.let { edit -> { onDismiss(); edit() } },
+                    onEditGlossary = onEditGlossary?.let { edit -> { onDismiss(); edit() } },
+                    replaceRulesEnabled = replaceRulesEnabled,
+                    onToggleReplaceRules = onToggleReplaceRules,
+                    onShowReplaceRules = { onShowReplaceRules(); onDismiss() },
+                    onReset = { onSettingsChanged(NovelReaderSettings(localFontRevision = settings.localFontRevision)) },
+                    importLocalFont = onImportLocalFont,
+                    onOpenSettings = { onDismiss(); onOpenSettings() },
+                )
+            },
+        )
+    }
 }
 
 @Composable
 private fun NovelQuickLayer(
     settings: NovelReaderSettings,
     autoScrollActive: Boolean,
+    ambienceAvailable: Boolean,
     update: NovelSettingsUpdate,
     onQuickAction: (NovelQuickActionId) -> Unit,
 ) {
@@ -168,6 +215,7 @@ private fun NovelQuickLayer(
             ReaderQuickActionGrid(
                 actions = novelQuickActions(
                     translationEnabled = settings.isTranslationEnabled,
+                    ambienceAvailable = ambienceAvailable,
                     autoScrollActive = autoScrollActive,
                 ),
                 onClick = { onQuickAction(NovelQuickActionId.valueOf(it.id)) },
@@ -206,6 +254,7 @@ private fun novelThemeSwatches(): List<NovelReaderThemeSwatch> {
 private fun NovelDetailTabs(
     settings: NovelReaderSettings,
     update: NovelSettingsUpdate,
+    importLocalFont: (() -> Unit)?,
     dragModifier: Modifier,
     onToggleTranslation: () -> Unit,
     onClearTranslationCache: () -> Unit,
@@ -215,11 +264,12 @@ private fun NovelDetailTabs(
     onToggleReplaceRules: () -> Unit,
     onShowReplaceRules: () -> Unit,
     onReset: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     ReaderOptionsDetailTabs(
         tabs = listOf(
             ReaderOptionsTab(stringResource(R.string.novel_reader_tab_typography)) {
-                NovelTypographyPage(settings, update)
+                NovelTypographyPage(settings, update, importLocalFont)
             },
             ReaderOptionsTab(stringResource(R.string.novel_reader_tab_reading)) {
                 NovelReadingPage(settings, update)
@@ -239,8 +289,8 @@ private fun NovelDetailTabs(
                 )
             },
         ),
-        settingsDescription = "",
-        onOpenSettings = null,
+        settingsDescription = stringResource(R.string.settings),
+        onOpenSettings = onOpenSettings,
         dragModifier = dragModifier,
     )
 }
@@ -249,6 +299,7 @@ private fun NovelDetailTabs(
 private fun NovelTypographyPage(
     settings: NovelReaderSettings,
     update: NovelSettingsUpdate,
+    importLocalFont: (() -> Unit)?,
 ) = NovelTypographyOptionsPage(
     fontSize = novelFontSizeOption(settings, update),
     lineSpacing = NovelReaderValueOption(
@@ -260,11 +311,18 @@ private fun NovelTypographyPage(
         onValueChange = { value -> update { copy(lineSpacing = value) } },
     ),
     fontOption = {
-        NovelReaderFontOptionRow(
-            selected = settings.font,
-            onSelected = { update { copy(font = it) } },
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-        )
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            NovelReaderFontOptionRow(
+                selected = settings.font,
+                onSelected = { update { copy(font = it) } },
+                hasLocalFont = settings.localFontRevision != null,
+            )
+            if (importLocalFont != null) {
+                TvTextButton(onClick = importLocalFont) {
+                    Text(stringResource(R.string.novel_reader_font_import))
+                }
+            }
+        }
     },
     additionalOptions = {
         ReaderOptionDivider()
@@ -280,12 +338,14 @@ private fun NovelTypographyPage(
         NovelMarginStepper(
             label = stringResource(R.string.novel_margin_horizontal),
             value = settings.marginHorizontal,
+            range = NovelReaderSettings.HORIZONTAL_MARGIN_RANGE,
             onValueChange = { value -> update { copy(marginHorizontal = value) } },
         )
         ReaderOptionDivider()
         NovelMarginStepper(
             label = stringResource(R.string.novel_margin_vertical),
             value = settings.marginVertical,
+            range = NovelReaderSettings.VERTICAL_MARGIN_RANGE,
             onValueChange = { value -> update { copy(marginVertical = value) } },
         )
         ReaderOptionDivider()
@@ -304,12 +364,12 @@ private fun NovelTypographyPage(
 )
 
 @Composable
-private fun NovelMarginStepper(label: String, value: Int, onValueChange: (Int) -> Unit) {
+private fun NovelMarginStepper(label: String, value: Int, range: IntRange, onValueChange: (Int) -> Unit) {
     ReaderStepperRow(
         label = label,
         valueLabel = "${value}dp",
         value = value.toFloat(),
-        valueRange = NovelReaderSettings.MARGIN_RANGE.first.toFloat()..NovelReaderSettings.MARGIN_RANGE.last.toFloat(),
+        valueRange = range.first.toFloat()..range.last.toFloat(),
         step = NovelReaderSettings.MARGIN_STEP.toFloat(),
         onValueChange = { onValueChange(it.roundToInt()) },
     )
@@ -409,6 +469,8 @@ private fun NovelTranslationToolsPage(
                     unselectedColor = currentReaderPanelColors().container,
                 )
             }
+            ReaderOptionDivider()
+            NovelTranslationStyleSection(settings, update)
         }
     }
     item {
@@ -462,6 +524,67 @@ private fun NovelTranslationToolsPage(
         }
     }
     item { NovelResetRow(onReset) }
+}
+
+/**
+ * The tone of AI translations: three presets and a custom prompt. Only chat-model (OpenAI-compatible) translation
+ * reads it, which the summary says, so choosing a style with a machine translation engine does not look broken.
+ */
+@Composable
+private fun NovelTranslationStyleSection(settings: NovelReaderSettings, update: NovelSettingsUpdate) {
+    val colors = currentReaderPanelColors()
+    var promptDraft by rememberSaveable { mutableStateOf<String?>(null) }
+    val styles = NovelTranslationStyle.entries
+    ReaderOptionSection(
+        title = stringResource(R.string.novel_translation_style),
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        ReaderChoiceChips(
+            options = styles.map { stringResource(it.titleRes) },
+            selectedIndex = styles.indexOf(settings.translationStyle),
+            onSelected = { index ->
+                val style = styles[index]
+                if (style == NovelTranslationStyle.CUSTOM && settings.translationCustomPrompt.isBlank()) {
+                    promptDraft = ""
+                }
+                update { copy(translationStyle = style) }
+            },
+            height = 44.dp,
+            unselectedColor = colors.container,
+        )
+        Text(
+            text = stringResource(settings.translationStyle.summaryRes) + "\n" +
+                stringResource(R.string.novel_translation_style_ai_only),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.contentSecondary,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+    if (settings.translationStyle == NovelTranslationStyle.CUSTOM) {
+        NovelToolActionRow(
+            icon = R.drawable.ic_edit,
+            title = stringResource(R.string.novel_translation_custom_prompt),
+            supporting = settings.translationCustomPrompt.trim().lineSequence().firstOrNull()
+                ?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.novel_translation_custom_prompt_empty),
+            onClick = { promptDraft = settings.translationCustomPrompt },
+        )
+    }
+    promptDraft?.let { draft ->
+        TranslationTextEditorDialog(
+            title = stringResource(R.string.novel_translation_custom_prompt),
+            value = draft,
+            onValueChange = { promptDraft = it },
+            saveLabel = stringResource(R.string.save),
+            dismissLabel = stringResource(android.R.string.cancel),
+            header = { Text(stringResource(R.string.novel_translation_custom_prompt_hint)) },
+            onSave = {
+                update { copy(translationCustomPrompt = draft.trim()) }
+                promptDraft = null
+            },
+            onDismiss = { promptDraft = null },
+        )
+    }
 }
 
 /** Reset asks first, in place: a destructive action should not fire on a single tap. */
@@ -613,6 +736,8 @@ private val NovelReaderThemePreset.label: Int get() = when (this) {
     NovelReaderThemePreset.SEPIA -> R.string.novel_theme_sepia
     NovelReaderThemePreset.MOSS -> R.string.novel_theme_moss
     NovelReaderThemePreset.SLATE -> R.string.novel_theme_slate
+    NovelReaderThemePreset.OLED -> R.string.novel_theme_oled
+    NovelReaderThemePreset.EINK -> R.string.novel_theme_eink
 }
 
 private val NovelPageTurnAnimation.label: Int get() = when (this) {

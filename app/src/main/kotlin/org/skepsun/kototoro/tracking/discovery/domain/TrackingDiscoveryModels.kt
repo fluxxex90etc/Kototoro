@@ -23,7 +23,21 @@ data class TrackingSiteCatalog(
     val listFilter: org.skepsun.kototoro.parsers.model.ContentListFilter? = null,
     val trackingSortKey: String? = null,
     val calendarDateMillis: Long? = null,
+    val metadataFilter: MetadataSearchFilter? = null,
 )
+
+internal fun trackingCategorySourceName(service: ScrobblerService, categoryId: String): String =
+    "TRACKING_${service.name}_$categoryId"
+
+// Only Bangumi rankings consume ContentListFilter. Other discovery endpoints have their
+// own sort keys / sibling categories; their metadata-search capabilities are not rankings filters.
+private val bangumiBrowserCategories = setOf("anime", "book", "music", "game", "real")
+
+internal fun bangumiBrowserCategory(sourceName: String): String? {
+    val prefix = "TRACKING_BANGUMI_"
+    if (!sourceName.startsWith(prefix)) return null
+    return sourceName.removePrefix(prefix).lowercase().takeIf { it in bangumiBrowserCategories }
+}
 
 private val trackingDateDrivenCategoryIds = setOf(
     "calendar",
@@ -79,6 +93,9 @@ data class TrackingSiteItem(
     val scoreMax: Float? = null,
     val url: String? = null,
     val totalEpisodes: Int? = null,
+    val mediaType: String? = null,
+    val status: String? = null,
+    val startYear: Int? = null,
 )
 
 enum class EntityType {

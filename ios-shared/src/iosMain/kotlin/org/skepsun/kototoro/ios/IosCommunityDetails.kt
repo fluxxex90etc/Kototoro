@@ -2,16 +2,20 @@ package org.skepsun.kototoro.ios
 
 import org.skepsun.kototoro.community.domain.CommunityChartEntry
 import org.skepsun.kototoro.community.domain.CommunityCommentFilter
+import org.skepsun.kototoro.community.domain.CommunityExternalRef
+import org.skepsun.kototoro.community.domain.CommunityExternalService
 import org.skepsun.kototoro.community.domain.CommunityHighlights
 import org.skepsun.kototoro.community.domain.CommunityMedium
 import org.skepsun.kototoro.community.domain.CommunitySnapshotReader
 import org.skepsun.kototoro.community.domain.CommunitySnapshotShards
 import org.skepsun.kototoro.community.domain.CommunityWorkIdentity
+import org.skepsun.kototoro.community.domain.CommunityWorkKeys
 import org.skepsun.kototoro.community.domain.CommunityWorkSummary
 import org.skepsun.kototoro.community.nostr.CommunityComment
 import org.skepsun.kototoro.community.nostr.CommunityEventSchema
 import org.skepsun.kototoro.community.nostr.CommunityProfiles
 import org.skepsun.kototoro.community.nostr.NostrBech32
+import org.skepsun.kototoro.community.nostr.NostrEvent
 import org.skepsun.kototoro.community.nostr.NostrKeyPair
 import org.skepsun.kototoro.community.nostr.NostrRelayClient
 import org.skepsun.kototoro.core.library.community.CommunityBlocklist
@@ -39,6 +43,9 @@ class IosCommunityChartEntry internal constructor(value: CommunityChartEntry) {
     val ratingCount: Int = value.count
 }
 
+/** A work readers comment on a lot, with the comments readers can see (those not hidden by moderation). */
+class IosCommunityHotEntry internal constructor(val id: String, val title: String, val comments: Int)
+
 /** The community chart of a window, or while no chart has entries yet ([isFallback]), every rated work. */
 class IosCommunityHighlights internal constructor(val entries: List<IosCommunityChartEntry>, val isFallback: Boolean)
 
@@ -49,6 +56,7 @@ class IosCommunityComment internal constructor(
     val isPending: Boolean,
 ) {
     val id: String = value.id
+    val parentId: String? = value.parentId
     val author: String = nickname ?: NostrBech32.encodePublicKey(value.pubkey).let { "${it.take(10)}…${it.takeLast(4)}" }
     val content: String = value.content
     val createdAt: Long = value.createdAt
@@ -81,6 +89,7 @@ class IosCommunityDetails internal constructor(
     private val relayClient: () -> NostrRelayClient = { IosHttp.communityRelays },
 ) {
     private val dao get() = library.database.getCommunityDao()
+    private val loadedEvents = mutableMapOf<String, NostrEvent>()
 
     /** The identity of the call in progress; Swift owns the Keychain item. */
     private val identities = object : CommunityIdentityStore {
@@ -143,12 +152,42 @@ class IosCommunityDetails internal constructor(
         text: String,
         spoiler: Boolean,
         identity: IosCommunityIdentity,
+    ): IosCommunityPublication = replyComment(content, text, parentId = null, spoiler, identity)
+
+    @Throws(Exception::class)
+    suspend fun replyComment(
+        content: IosSourceContent,
+        text: String,
+        parentId: String?,
+        spoiler: Boolean,
+        identity: IosCommunityIdentity,
     ): IosCommunityPublication {
         val work = requireIdentity(content)
         identities.current = identity.keys
-        val event = checkNotNull(service.postCommentEvent(work, text.trim(), parent = null, spoiler, language = null)) {
+        val parentEvent = parentId?.let { loadedEvents[it] }
+        val event = checkNotNull(service.postCommentEvent(work, text.trim(), parent = parentEvent, spoiler, language = null)) {
             localized("此作品暂不支持社区发布")
         }
+        loadedEvents[event.id] = event
+        return IosCommunityPublication(service.isPublished(event.id), service.pendingCount())
+    }
+
+    @Throws(Exception::class)
+    suspend fun postCommentForTracking(
+        item: IosTrackingItem,
+        text: String,
+        parentId: String?,
+        spoiler: Boolean,
+        identity: IosCommunityIdentity,
+    ): IosCommunityPublication {
+        val work = trackingWorkIdentity(item)
+        check(work.keys.isNotEmpty()) { localized("此作品暂不支持社区发布") }
+        identities.current = identity.keys
+        val parentEvent = parentId?.let { loadedEvents[it] }
+        val event = checkNotNull(service.postCommentEvent(work, text.trim(), parent = parentEvent, spoiler, language = null)) {
+            localized("此作品暂不支持社区发布")
+        }
+        loadedEvents[event.id] = event
         return IosCommunityPublication(service.isPublished(event.id), service.pendingCount())
     }
 
@@ -199,6 +238,22 @@ class IosCommunityDetails internal constructor(
         )
     }
 
+    /** The works with the most visible comments, adult works left out; empty while the index has none. */
+    @Throws(Exception::class)
+    suspend fun hotWorks(limit: Int): List<IosCommunityHotEntry> {
+        val snapshot = index.snapshot() ?: return emptyList()
+        val paths = CommunityHighlights.worksShardPaths(snapshot.manifest)
+        val works = snapshot.files(paths).values.flatMap { CommunitySnapshotReader.works(it).values }
+        return works.asSequence()
+            .filter { !it.nsfw && !it.title.isNullOrBlank() }
+            .map { it to (it.comments - it.hiddenComments.size) }
+            .filter { it.second > 0 }
+            .sortedByDescending { it.second }
+            .take(limit.coerceAtLeast(0))
+            .map { (work, visible) -> IosCommunityHotEntry(work.id, work.title.orEmpty(), visible) }
+            .toList()
+    }
+
     @Throws(Exception::class)
     suspend fun comments(content: IosSourceContent): List<IosCommunityComment> {
         val work = work(content) ?: return emptyList()
@@ -214,9 +269,68 @@ class IosCommunityDetails internal constructor(
         check(page.threads.isNotEmpty() || page.relaysAnswered > 0) { localized("社区中继暂不可用") }
         return page.threads.flatMap { thread ->
             if (thread.root.comment.nsfw) return@flatMap emptyList()
+            loadedEvents[thread.root.comment.id] = thread.root.event
+            thread.replies.forEach { loadedEvents[it.comment.id] = it.event }
             listOf(thread.root.toDisplayComment(false)) +
                 thread.replies.filterNot { it.comment.nsfw }.map { it.toDisplayComment(true) }
         }
+    }
+
+    @Throws(Exception::class)
+    suspend fun commentsForTracking(item: IosTrackingItem): List<IosCommunityComment> {
+        val identity = trackingWorkIdentity(item)
+        if (identity.keys.isEmpty()) return emptyList()
+        val snapshot = checkNotNull(index.snapshot()) { localized("社区索引暂不可用") }
+        val moderationPath = CommunitySnapshotShards.MODERATION_PATH
+        if (moderationPath in snapshot.manifest.files) {
+            val file = checkNotNull(snapshot.files(listOf(moderationPath))[moderationPath]) {
+                localized("暂时无法读取社区审核规则")
+            }
+            checkNotNull(CommunitySnapshotReader.moderationOrNull(file)) { localized("暂时无法读取社区审核规则") }
+        }
+        val group = snapshot.groups(mapOf(item.value.remoteId to identity.keys), requireListedFiles = true)[item.value.remoteId]
+        val summary = group?.let { snapshot.works(listOf(it))[it] }
+        if (summary?.nsfw == true) return emptyList()
+        val page = service.comments(identity, summary)
+        check(page.threads.isNotEmpty() || page.relaysAnswered > 0) { localized("社区中继暂不可用") }
+        return page.threads.flatMap { thread ->
+            if (thread.root.comment.nsfw) return@flatMap emptyList()
+            loadedEvents[thread.root.comment.id] = thread.root.event
+            thread.replies.forEach { loadedEvents[it.comment.id] = it.event }
+            listOf(thread.root.toDisplayComment(false)) +
+                thread.replies.filterNot { it.comment.nsfw }.map { it.toDisplayComment(true) }
+        }
+    }
+
+    private fun trackingWorkIdentity(item: IosTrackingItem): CommunityWorkIdentity {
+        val medium = when (item.mediaKind) {
+            "VIDEO" -> CommunityMedium.VIDEO
+            "NOVEL" -> CommunityMedium.NOVEL
+            else -> CommunityMedium.COMIC
+        }
+        val externalService = when (item.service) {
+            1 -> CommunityExternalService.SHIKIMORI
+            2 -> CommunityExternalService.ANILIST
+            3 -> CommunityExternalService.MAL
+            4 -> CommunityExternalService.KITSU
+            5 -> CommunityExternalService.BANGUMI
+            6 -> CommunityExternalService.MANGAUPDATES
+            else -> null
+        }
+        val ref = externalService?.let { CommunityExternalRef(it, item.value.remoteId) }
+        val keys = CommunityWorkKeys.keys(
+            medium = medium,
+            titles = listOf(item.title) + item.alternateTitles,
+            refs = listOfNotNull(ref),
+            fold = ::foldCommunityTitle,
+        ).take(MAX_KEYS)
+        return CommunityWorkIdentity(
+            medium = medium,
+            contentType = item.mediaKind,
+            title = item.title,
+            keys = keys,
+            nsfw = false,
+        )
     }
 
     private fun CommunityCommentItem.toDisplayComment(isReply: Boolean) =

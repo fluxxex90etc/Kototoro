@@ -25,6 +25,7 @@ import org.jetbrains.annotations.Blocking
 import java.util.zip.ZipInputStream
 import org.skepsun.kototoro.core.model.LocalMangaSource
 import org.skepsun.kototoro.core.model.LocalNovelSource
+import org.skepsun.kototoro.core.image.VideoFrameFetcher.Companion.toVideoFrameUrl
 import org.skepsun.kototoro.core.model.LocalVideoSource
 import org.skepsun.kototoro.core.model.isLocal
 import org.skepsun.kototoro.parsers.model.ContentType
@@ -38,7 +39,10 @@ import org.skepsun.kototoro.core.util.ext.isFileUri
 import org.skepsun.kototoro.core.util.ext.isImage
 import org.skepsun.kototoro.core.util.ext.isRegularFile
 import org.skepsun.kototoro.core.util.ext.isZipUri
+import org.skepsun.kototoro.core.util.zip.ZIP_ROOT_PATH
 import org.skepsun.kototoro.core.util.zip.ZipEntryNames
+import org.skepsun.kototoro.core.util.zip.toZipEntryPath
+import org.skepsun.kototoro.core.util.zip.zipEntryName
 import org.skepsun.kototoro.core.util.ext.printStackTraceDebug
 import org.skepsun.kototoro.core.util.ext.toFileNameSafe
 import org.skepsun.kototoro.core.util.ext.isNetworkUri
@@ -59,6 +63,7 @@ import org.skepsun.kototoro.local.domain.model.isLocalChapterUrl
 import org.skepsun.kototoro.parsers.model.Content
 import org.skepsun.kototoro.parsers.model.ContentChapter
 import org.skepsun.kototoro.parsers.model.ContentPage
+import org.skepsun.kototoro.parsers.model.ContentSource
 import org.skepsun.kototoro.parsers.util.longHashCode
 import org.skepsun.kototoro.parsers.util.runCatchingCancellable
 import org.skepsun.kototoro.parsers.util.toTitleCase
@@ -148,6 +153,23 @@ class LocalContentParser {
         this.archive = null
     }
 
+    internal fun getLinkedVideoDirectoryContent(
+        episodes: List<Pair<String, UniFile>>,
+        withDetails: Boolean,
+    ): LocalContent {
+        val root = checkNotNull(uniFile)
+        val content = createUniFileContentInfo(root, LocalVideoSource).copy(
+            chapters = if (withDetails) {
+                episodes.mapIndexed { index, (name, file) ->
+                    createUniFileChapter(file, name, index + 1, LocalVideoSource)
+                }
+            } else {
+                null
+            },
+        )
+        return LocalContent(content, rootFile, root.uri)
+    }
+
     suspend fun getContent(withDetails: Boolean, forceRefresh: Boolean = false): LocalContent {
         uniFile?.let { return getUniFileContent(it, withDetails, forceRefresh) }
         if (rootFile.isFile && displayName.endsWith(".txt", ignoreCase = true)) {
@@ -175,7 +197,7 @@ class LocalContentParser {
                 var extractedCoverUrl: String? = null
                 runCatching {
                     okio.FileSystem.SYSTEM.openZip(rootFile.absolutePath.toPath()).use { zipFs ->
-                        extractedCoverUrl = zipFs.findFirstImageUrl(okio.Path.Companion.DIRECTORY_SEPARATOR.toPath())
+                        extractedCoverUrl = zipFs.findFirstImageUrl(ZIP_ROOT_PATH)
                     }
                 }
                 val updatedContent = content.copy(
@@ -215,7 +237,7 @@ class LocalContentParser {
                         val tempParser = LocalContentParser(epubFile)
                         okio.FileSystem.SYSTEM.openZip(epubFile.absolutePath.toPath()).use { zipFs ->
                             extractedCoverUrl = with(tempParser) {
-                                zipFs.findFirstImageUrl(okio.Path.Companion.DIRECTORY_SEPARATOR.toPath())
+                                zipFs.findFirstImageUrl(ZIP_ROOT_PATH)
                             }
                         }
                     }
@@ -346,11 +368,12 @@ class LocalContentParser {
                             }
                         }.sortedWith(compareBy(org.skepsun.kototoro.core.util.AlphanumComparator()) { x -> x.toString() })
                     detectedChapters = chapters.mapIndexed { i, p ->
-                        val s = if (p.root == rootPath.root) {
-                            p.relativeTo(rootPath).toString()
+                        val relative = if (p.root == rootPath.root) p.relativeTo(rootPath) else p
+                        val s = if (fileSystem == FileSystem.SYSTEM) {
+                            relative.toString().removePrefix(Path.DIRECTORY_SEPARATOR)
                         } else {
-                            p
-                        }.toString().removePrefix(okio.Path.DIRECTORY_SEPARATOR)
+                            relative.zipEntryName()
+                        }
                         val chapter = ContentChapter(
                             id = "$i$s".longHashCode(),
                             title = entryNames.value.display(p.name)
@@ -359,7 +382,7 @@ class LocalContentParser {
                             volume = 0,
                             source = detectedSource,
                             uploadDate = 0L,
-                            url = buildChildUriString(p.relativeTo(rootPath), resolve = false),
+                            url = buildChildUriString(relative, resolve = false),
                             scanlator = null,
                             branch = null,
                         )
@@ -387,7 +410,21 @@ class LocalContentParser {
                     url = rootFile.toUri().toString(),
                     publicUrl = rootFile.toUri().toString(),
                     source = inferedSource,
-                        coverUrl = fileSystem.findFirstImageUrl(rootPath),
+                    coverUrl = fileSystem.findFirstImageUrl(rootPath)
+                        ?: if (inferedSource == org.skepsun.kototoro.core.model.LocalVideoSource &&
+                            fileSystem == okio.FileSystem.SYSTEM
+                        ) {
+                            // Listed paths go to buildChildUriString as they are, like findFirstImageUrl does; a cover
+                            // fallback must never fail the whole detail load.
+                            runCatching {
+                                flatFiles.filter { it.isVideoFile() }
+                                    .sortedWith(compareBy(org.skepsun.kototoro.core.util.AlphanumComparator()) { x -> x.toString() })
+                                    .firstOrNull()
+                                    ?.let { buildChildUriString(it, resolve = true).toVideoFrameUrl() }
+                            }.getOrNull()
+                        } else {
+                            null
+                        },
                     chapters = if (withDetails) detectedChapters?.map { it.first } else null,
                     altTitles = emptySet(),
                     rating = -1f,
@@ -413,7 +450,7 @@ class LocalContentParser {
                 }
 
                 content
-            }.let { org.skepsun.kototoro.local.domain.model.LocalContent(it, rootFile) }
+            }.let { org.skepsun.kototoro.local.domain.model.LocalContent(it, rootFile, rootFile.toUri()) }
             }
         }
     }
@@ -511,7 +548,7 @@ class LocalContentParser {
                 }
             }
             val fsAndPath = archive?.let {
-                FsAndPath(it.fileSystem, chapterUri.fragment.orEmpty().toRootedPath(), isCloseable = false)
+                FsAndPath(it.fileSystem, chapterUri.fragment.orEmpty().toZipEntryPath(), isCloseable = false)
             } ?: chapterUri.resolveFsAndPath()
             fsAndPath.use { (fileSystem, rootPath) ->
                 if (fileSystem.metadataOrNull(rootPath)?.isDirectory != true) {
@@ -568,10 +605,11 @@ class LocalContentParser {
                     ?.takeIf(String::isNotBlank)
                     ?.let { entry -> file.uri.toZipUri(entry).toString() }
                 val localManga = parsed.manga.copy(
-                    url = file.uri.toString(),
-                    publicUrl = file.uri.toString(),
+                    url = if (parsed.manga.isLocal) file.uri.toString() else parsed.manga.url,
+                    publicUrl = if (parsed.manga.isLocal) file.uri.toString() else parsed.manga.publicUrl,
                     coverUrl = stableCoverUrl ?: parsed.manga.coverUrl,
                     chapters = parsed.manga.chapters?.map { chapter ->
+                        if (!chapter.source.isLocal && !chapter.url.isLocalChapterUrl()) return@map chapter
                         val chapterUri = parseEpubChapterIndex(chapter.url)?.let { chapterIndex ->
                             buildEpubChapterUrl(file.uri.buildUpon().fragment(null).build().toString(), chapterIndex)
                         } ?: file.uri.withFragmentFrom(chapter.url.toUri()).toString()
@@ -644,8 +682,8 @@ class LocalContentParser {
             ?: info.coverUrl.takeIfLocalUrl()
             ?: runInterruptible(Dispatchers.IO) { file.findFirstPageUrl() }
         val manga = info.copy(
-            url = file.uri.toString(),
-            publicUrl = file.uri.toString(),
+            url = if (info.isLocal) file.uri.toString() else info.url,
+            publicUrl = if (info.isLocal) file.uri.toString() else info.publicUrl,
             coverUrl = coverUrl ?: info.coverUrl,
             largeCoverUrl = if (coverUrl != null) null else info.largeCoverUrl,
             chapters = chapters,
@@ -731,23 +769,15 @@ class LocalContentParser {
         }
 
         check(chapters.isNotEmpty()) { "No supported local content in ${root.uri}" }
-        val coverUrl = imageEntries.firstOrNull()?.second?.uri?.toString() ?: epubCoverUrl.orEmpty()
-        val content = Content(
-            id = root.uri.toString().longHashCode(),
-            title = root.name.orEmpty().fileNameToTitle(),
-            altTitles = emptySet(),
-            url = root.uri.toString(),
-            publicUrl = root.uri.toString(),
-            rating = -1f,
-            contentRating = null,
+        val coverUrl = imageEntries.firstOrNull()?.second?.uri?.toString()
+            ?: epubCoverUrl
+            // No cover image anywhere: a local video series borrows a frame of its first episode.
+            ?: videoEntries.firstOrNull()?.second?.uri?.toString()?.toVideoFrameUrl()
+            ?: ""
+        val content = createUniFileContentInfo(root, source).copy(
             coverUrl = coverUrl,
-            tags = emptySet(),
-            state = null,
             authors = authors,
-            largeCoverUrl = null,
             description = description,
-            chapters = null,
-            source = source,
         )
         val comicInfo = if (source == LocalMangaSource) root.readComicInfo() else null
         val index = ContentIndex(null)
@@ -760,6 +790,25 @@ class LocalContentParser {
             indexFile.openOutputStream().bufferedWriter().use { it.write(index.toString()) }
         }.onFailure { it.printStackTraceDebug() }
         return index
+    }
+
+    private fun createUniFileContentInfo(root: UniFile, source: ContentSource): Content {
+        val url = root.uri.toString()
+        return Content(
+            id = url.longHashCode(),
+            title = root.name.orEmpty().fileNameToTitle(),
+            altTitles = emptySet(),
+            url = url,
+            publicUrl = url,
+            rating = -1f,
+            contentRating = null,
+            coverUrl = "",
+            tags = emptySet(),
+            state = null,
+            authors = emptySet(),
+            source = source,
+            chapters = null,
+        )
     }
 
     private fun createUniFileChapter(
@@ -814,7 +863,7 @@ class LocalContentParser {
         atRoot(rootPath) ?: list(rootPath)
             .filter { isRegularFile(it) && hasZipExtension(it.name) && this == FileSystem.SYSTEM }
             .minWithOrNull(compareBy(AlphanumComparator()) { it.name })
-            ?.let { archive -> openZip(archive).use { zip -> zip.atRoot(Path.DIRECTORY_SEPARATOR.toPath()) } }
+            ?.let { archive -> openZip(archive).use { zip -> zip.atRoot(ZIP_ROOT_PATH) } }
     }.onFailure { it.printStackTraceDebug() }.getOrNull()
 
     /** The same lookup for SAF folders; a chapter archive is streamed only up to its ComicInfo.xml. */
@@ -836,7 +885,7 @@ class LocalContentParser {
     private fun UniFile.readRootComicInfo(): String? {
         ContentZipArchive.open(App.getInstance().contentResolver, uri)?.use { archive ->
             val fileSystem = archive.fileSystem
-            return fileSystem.list(Path.DIRECTORY_SEPARATOR.toPath())
+            return fileSystem.list(ZIP_ROOT_PATH)
                 .firstOrNull { it.name.equals(ComicInfo.FILE_NAME, ignoreCase = true) && fileSystem.isRegularFile(it) }
                 ?.let { fileSystem.read(it) { readUtf8() } }
         }
@@ -890,6 +939,8 @@ class LocalContentParser {
 
     private fun String.isImageName(): Boolean =
         MimeTypes.getMimeTypeFromExtension(this)?.isImage == true
+
+    private fun Path.isVideoFile(): Boolean = name.isVideoName()
 
     private fun String.isVideoName(): Boolean = endsWith(".mp4", true) ||
         endsWith(".mkv", true) ||
@@ -999,7 +1050,7 @@ class LocalContentParser {
     }
 
     private fun resolveFsAndPath(): FsAndPath {
-        archive?.let { return FsAndPath(it.fileSystem, "".toRootedPath(), isCloseable = false) }
+        archive?.let { return FsAndPath(it.fileSystem, ZIP_ROOT_PATH, isCloseable = false) }
         return uri?.resolveFsAndPath() ?: rootFile.resolveFsAndPath()
     }
 
@@ -1009,8 +1060,10 @@ class LocalContentParser {
         if (isZip) {
             builder.scheme(URI_SCHEME_ZIP)
         }
-        if (isZip || !resolve) {
-            builder.fragment(path.toString().removePrefix(Path.DIRECTORY_SEPARATOR))
+        if (isZip) {
+            builder.fragment(path.zipEntryName())
+        } else if (!resolve) {
+            builder.fragment(path.entryNameUnder(file.toOkioPath()).ifEmpty { null })
         } else {
             builder.appendEncodedPath(path.relativeTo(file.toOkioPath()).toString())
         }
@@ -1031,13 +1084,13 @@ class LocalContentParser {
                 if (recursive && file.isZip() && this == FileSystem.SYSTEM) {
                     // Address the page inside the chapter archive, which is what CbzFetcher decodes.
                     val entry = openZip(file).use { zipFs ->
-                        zipFs.listRecursively(Path.DIRECTORY_SEPARATOR.toPath())
+                        zipFs.listRecursively(ZIP_ROOT_PATH)
                             .filter { zipFs.isRegularFile(it) && it.isImage() }
                             .minWithOrNull(compareBy(AlphanumComparator()) { it.toString() })
                     }
                     if (entry != null) {
                         return@runCatchingCancellable buildChildUriString(file, resolve = true).toUri()
-                            .toZipUri(entry.toString().removePrefix(Path.DIRECTORY_SEPARATOR))
+                            .toZipUri(entry.zipEntryName())
                             .toString()
                     }
                 }
@@ -1227,15 +1280,7 @@ class LocalContentParser {
         private fun String?.takeIfLocalUrl(): String? = this?.takeIf { it.isNotBlank() && !it.toUri().isNetworkUri() }
 
         private fun File.buildChildUriString(path: Path, resolve: Boolean, isZip: Boolean = isZipArchive): String {
-            // Directory listings yield absolute paths; archive file systems are rooted at "/".
-            val ownPath = if (isZip) null else toOkioPath()
-            val relative = if (ownPath != null && path.isAbsolute && path.segments.take(ownPath.segments.size) == ownPath.segments &&
-                path.root == ownPath.root
-            ) {
-                path.relativeTo(ownPath).toString()
-            } else {
-                path.toString().removePrefix(Path.DIRECTORY_SEPARATOR)
-            }
+            val relative = path.entryNameUnder(if (isZip) null else toOkioPath())
             return if (isZip) {
                 toZipUri(relative).toString()
             } else if (!resolve) {
@@ -1249,11 +1294,23 @@ class LocalContentParser {
             }
         }
 
+        /**
+         * Names [this] inside [directory]. Directory listings yield absolute paths, which would be resolved
+         * under the directory a second time if kept whole; archive file systems (null) are rooted at "/".
+         * The directory itself has an empty name.
+         */
+        private fun Path.entryNameUnder(directory: Path?): String = when {
+            directory == null -> zipEntryName()
+            isAbsolute && root == directory.root && segments.take(directory.segments.size) == directory.segments ->
+                segments.drop(directory.segments.size).joinToString(Path.DIRECTORY_SEPARATOR)
+            else -> toString().removePrefix(Path.DIRECTORY_SEPARATOR)
+        }
+
         @Blocking
         private fun File.resolveFsAndPath(): FsAndPath = if (isZipArchive) {
             FsAndPath(
                 FileSystem.SYSTEM.openZip(absolutePath.toPath()),
-                "".toRootedPath(),
+                ZIP_ROOT_PATH,
                 isCloseable = true,
             )
         } else {
@@ -1266,7 +1323,7 @@ class LocalContentParser {
             return when {
                 resolved.isZipUri() -> FsAndPath(
                     FileSystem.SYSTEM.openZip((resolved.path ?: resolved.schemeSpecificPart).toPath()),
-                    resolved.fragment.orEmpty().toRootedPath(),
+                    resolved.fragment.orEmpty().toZipEntryPath(),
                     isCloseable = true,
                 )
 
@@ -1275,7 +1332,7 @@ class LocalContentParser {
                     if (file.isZipArchive) {
                         FsAndPath(
                             FileSystem.SYSTEM.openZip(file.toOkioPath()),
-                            fragment.orEmpty().toRootedPath(),
+                            fragment.orEmpty().toZipEntryPath(),
                             isCloseable = true,
                         )
                     } else {
@@ -1286,12 +1343,6 @@ class LocalContentParser {
                 else -> throw IllegalArgumentException("Unsupported uri $resolved")
             }
         }
-
-        private fun String.toRootedPath(): Path = if (startsWith(Path.DIRECTORY_SEPARATOR)) {
-            this
-        } else {
-            Path.DIRECTORY_SEPARATOR + this
-        }.toPath()
 
         private fun String.fileNameToTitle() = substringBeforeLast('.')
             .replace('_', ' ')

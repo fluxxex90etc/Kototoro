@@ -42,6 +42,7 @@ import org.skepsun.kototoro.core.image.AvifImageDecoder
 import org.skepsun.kototoro.core.image.JxlImageDecoder
 import org.skepsun.kototoro.core.image.CbzFetcher
 import org.skepsun.kototoro.core.image.PdfPageFetcher
+import org.skepsun.kototoro.core.image.VideoFrameFetcher
 import org.skepsun.kototoro.core.image.ContentSourceHeaderInterceptor
 import org.skepsun.kototoro.core.image.TVBoxSearchCoverFetcher
 import org.skepsun.kototoro.core.image.ImageFailureSuppressingInterceptor
@@ -192,6 +193,7 @@ interface AppModule {
             captchaHandler: CaptchaHandler,
             cloudflareHostCooldown: org.skepsun.kototoro.core.network.CloudflareHostCooldown,
             settings: AppSettings,
+            @ChapterThumbnailCache videoFrameCache: LocalStorageCache,
         ): ImageLoader {
             val diskCacheFactory = {
                 val rootDir = context.externalCacheDir ?: context.cacheDir
@@ -251,6 +253,7 @@ interface AppModule {
                         add(GifDecoder.Factory())
                     }
                     add(SvgDecoder.Factory())
+                    add(VideoFrameFetcher.Factory(videoFrameCache))
                     add(CbzFetcher.Factory())
                     add(PdfPageFetcher.Factory())
                     add(AvifImageDecoder.Factory(avifAnimationPool) { settings.avifAnimationPolicy })

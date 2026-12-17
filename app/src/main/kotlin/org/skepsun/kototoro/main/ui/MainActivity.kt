@@ -31,9 +31,9 @@ import kotlinx.coroutines.withContext
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.backups.domain.BackupStartupCoordinator
 import org.skepsun.kototoro.browser.AdListUpdateWorker
+import org.skepsun.kototoro.core.exceptions.resolve.SnackbarErrorObserver
 import org.skepsun.kototoro.core.nav.router
 import org.skepsun.kototoro.core.nav.SystemInstallLauncherHost
-import org.skepsun.kototoro.core.os.VoiceInputContract
 import org.skepsun.kototoro.core.parser.ContentDataRepository
 import org.skepsun.kototoro.core.parser.ContentLinkResolver
 import org.skepsun.kototoro.core.prefs.AppSettings
@@ -41,6 +41,7 @@ import org.skepsun.kototoro.core.prefs.observeAsFlow
 import org.skepsun.kototoro.core.ui.BaseComposeActivity
 import org.skepsun.kototoro.core.ui.widgets.BottomNavState
 import org.skepsun.kototoro.core.util.FoldableUtils
+import org.skepsun.kototoro.core.util.ShareHelper
 import org.skepsun.kototoro.core.util.ext.animatorDurationScale
 import org.skepsun.kototoro.core.util.ext.observe
 import org.skepsun.kototoro.core.util.ext.observeEvent
@@ -56,6 +57,7 @@ import org.skepsun.kototoro.main.ui.compose.ComposeAppNavBarDelegator
 import org.skepsun.kototoro.main.ui.compose.KototoroApp
 import org.skepsun.kototoro.main.ui.compose.MainAppState
 import org.skepsun.kototoro.parsers.model.Content
+import org.skepsun.kototoro.reader.ui.ReaderState
 import org.skepsun.kototoro.parsers.model.ContentType
 import org.skepsun.kototoro.search.domain.ALL_SEARCH_CONTENT_KINDS
 import org.skepsun.kototoro.search.domain.AdvancedSearchParams
@@ -157,12 +159,6 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
     private val viewModel by viewModels<MainViewModel>()
     private val searchSuggestionViewModel by viewModels<SearchSuggestionViewModel>()
     private lateinit var pageSaveHelper: org.skepsun.kototoro.reader.ui.PageSaveHelper
-    private val voiceInputLauncher = registerForActivityResult(VoiceInputContract()) { result ->
-        val query = result?.trim().orEmpty()
-        if (query.isNotEmpty()) {
-            topBarController.updateSearchQuery(query)
-        }
-    }
 
     private var isFoldUnfolded = false
     private var spaceResumeObserverInstalled = false
@@ -207,10 +203,16 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
             }
         }
 
+        // The unified frosted search overlay delegates live & paginated metadata search to
+        // MetadataSearchViewModel so SearchSuggestionViewModel only provides instant local history.
+        searchSuggestionViewModel.setRemoteMetadataSuggestionsEnabled(false)
+
         setComposeContent {
             val suggestionState by searchSuggestionViewModel.suggestionState.collectAsStateWithLifecycle(
                 initialValue = SearchSuggestionState(),
             )
+            val activeMetadataService by searchSuggestionViewModel.activeMetadataService.collectAsStateWithLifecycle()
+            val activeSpaceContentType by searchSuggestionViewModel.activeSpaceContentType.collectAsStateWithLifecycle()
             val appUpdate by viewModel.appUpdate.collectAsStateWithLifecycle(initialValue = null)
             val isIncognitoModeEnabled by viewModel.isIncognitoModeEnabled.collectAsStateWithLifecycle()
             val isResumeEnabled by viewModel.isResumeEnabled.collectAsStateWithLifecycle()
@@ -254,15 +256,65 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
                     onRetrySearchSuggestions = searchSuggestionViewModel::retrySuggestions,
                     onSearchSourceToggle = searchSuggestionViewModel::onSourceToggle,
                     librarySearchQueries = librarySearchQueries,
-                    onSearchLibraryScopeChange = searchSuggestionViewModel::setLibraryScope,
+                    activeMetadataService = activeMetadataService,
+                    activeSpaceContentType = activeSpaceContentType,
+                    onSearchOverlayScopeChange = searchSuggestionViewModel::setOverlayScope,
                     onApplyLibrarySearch = { scope, query ->
                         librarySearchQueries.set(scope, query)
                         if (query.isNotBlank()) {
                             searchSuggestionViewModel.saveQuery(query.trim())
                         }
                     },
+                    onClearSearchHistory = searchSuggestionViewModel::clearSearchHistory,
+                    onSaveSearchQuery = searchSuggestionViewModel::saveQuery,
+                    onOpenDirectSearchLink = { rawQuery ->
+                        val trimmed = rawQuery.trim()
+                        if (ContentLinkResolver.isValidLink(trimmed)) {
+                            topBarController.clearSearchQuery()
+                            router.openDetails(trimmed.toUri())
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onOpenTrackingWork = { item ->
+                        router.openTrackingSiteDetails(
+                            service = item.service,
+                            remoteId = item.remoteId,
+                            url = item.url,
+                        )
+                    },
+                    onOpenTrackingEntity = { entity ->
+                        router.openTrackingEntityDetails(
+                            service = entity.service,
+                            entityType = entity.entityType,
+                            remoteId = entity.remoteId,
+                            name = entity.name,
+                            altName = entity.altName,
+                            coverUrl = entity.coverUrl,
+                            url = entity.url,
+                        )
+                    },
+                    onOpenSearchSourceResults = { section, searchQuery ->
+                        if (section.listFilter == null) {
+                            router.openSearch(section.source, searchQuery)
+                        } else {
+                            router.openList(section.source, section.listFilter, section.sortOrder)
+                        }
+                    },
+                    onOpenFavouriteSearchCategory = { match, searchQuery ->
+                        router.openFavorites(match.category, match.mangaIds, searchQuery)
+                    },
+                    onShareSearchSelection = { items ->
+                        ShareHelper(this@MainActivity).shareContentLinks(items)
+                    },
+                    onSaveSearchSelection = { items ->
+                        router.showDownloadDialog(items)
+                    },
+                    onFavouriteSearchSelection = { items ->
+                        router.showFavoriteDialog(items)
+                    },
                     onQueryChanged = topBarController::updateSearchQuery,
-                    onSearch = { query -> submitSearch(query) },
                     initialSearchKind = SearchKind.SIMPLE,
                     initialSearchSourceTypes = searchSuggestionViewModel.getSourceTypes(),
                     initialSearchContentKinds = searchSuggestionViewModel.getContentKinds(),
@@ -340,24 +392,10 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
                             )
                         }
                     },
-                    onTagSuggestionClick = { tag ->
-                        submitSearch(tag.title, SearchKind.TAG)
-                    },
                     onSourceSuggestionClick = { source ->
                         this.router.openList(source, null, null)
                     },
-                    onAuthorSuggestionClick = { author ->
-                        submitSearch(author, SearchKind.AUTHOR)
-                    },
                     onDeleteQuery = searchSuggestionViewModel::deleteQuery,
-                    onVoiceInput = {
-                        try {
-                            voiceInputLauncher.launch(null)
-                        } catch (e: Exception) {
-                            android.widget.Toast.makeText(this@MainActivity, R.string.voice_search, android.widget.Toast.LENGTH_SHORT).show()
-                            e.printStackTrace()
-                        }
-                    },
                     onOpenListOptions = {
                         this.router.showListConfigSheet(org.skepsun.kototoro.list.ui.config.ListConfigSection.General)
                     },
@@ -454,11 +492,9 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
 
         installSpaceResumeObserverIfEnabled()
         viewModel.onOpenReader.observeEvent(this) { request ->
-            router.openReader(
-                manga = request.content,
-                state = request.state,
-            )
+            openResumeDestination(request.content, request.state, request.localVideoUrl)
         }
+        viewModel.onError.observeEvent(this, SnackbarErrorObserver(window.decorView, exceptionResolver, null))
         viewModel.onFirstStart.observeEvent(this) { this.router.showWelcomeSheet() }
         viewModel.isBottomNavPinned.observe(this, ::setNavbarPinned)
 
@@ -602,12 +638,24 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
     private fun installSpaceResumeObserverIfEnabled() {
         if (spaceResumeObserverInstalled || !settings.isEntitySpaceEnabled) return
         spaceResumeObserverInstalled = true
+        spaceResumeViewModel.onError.observeEvent(this, SnackbarErrorObserver(window.decorView, exceptionResolver, null))
         spaceResumeViewModel.onOpenReader.observeEvent(this) { request ->
-            router.openReader(
-                manga = request.content,
-                contentTypeOverride = request.contentType,
-                state = request.state,
-            )
+            openResumeDestination(request.content, request.state, request.localVideoUrl, request.contentType)
+        }
+    }
+
+    private fun openResumeDestination(
+        content: Content,
+        state: ReaderState?,
+        localVideoUrl: String?,
+        contentType: ContentType? = null,
+    ) {
+        if (localVideoUrl != null) {
+            // History cards don't carry episode lists. Open the indexed file directly,
+            // without requiring a remote details request before starting the player.
+            router.openVideo(localVideoUrl, manga = content, state = state)
+        } else {
+            router.openReader(manga = content, state = state, contentTypeOverride = contentType)
         }
     }
 
@@ -621,27 +669,6 @@ class MainActivity : BaseComposeActivity(), SystemInstallLauncherHost {
         )
         if (shouldRestore) {
             immersiveSpaceSessionRegistry.restore(activeSpaceId, this)
-        }
-    }
-
-    private fun submitSearch(query: String, kind: SearchKind = SearchKind.SIMPLE) {
-        val trimmedQuery = query.trim()
-        if (trimmedQuery.isEmpty()) {
-            return
-        }
-        if (kind == SearchKind.SIMPLE && ContentLinkResolver.isValidLink(trimmedQuery)) {
-            topBarController.clearSearchQuery()
-            this.router.openDetails(trimmedQuery.toUri())
-            return
-        }
-        openSearchInMain(
-            query = trimmedQuery,
-            kind = kind,
-            sourceTypes = searchSuggestionViewModel.getSourceTypes(),
-            contentKinds = searchSuggestionViewModel.getContentKinds(),
-        )
-        if (kind != SearchKind.TAG) {
-            searchSuggestionViewModel.saveQuery(trimmedQuery)
         }
     }
 

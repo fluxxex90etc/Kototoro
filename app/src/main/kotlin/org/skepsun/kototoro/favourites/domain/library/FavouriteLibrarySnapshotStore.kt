@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import org.skepsun.kototoro.core.util.retryTransientReadFailures
 import org.skepsun.kototoro.core.db.MangaDatabase
 import org.skepsun.kototoro.core.jsonsource.ContentGroup
 import org.skepsun.kototoro.core.jsonsource.OriginGroup
@@ -60,7 +61,7 @@ class FavouriteLibrarySnapshotStore @Inject constructor(
                 downloadedRows = values[4] as List<org.skepsun.kototoro.favourites.data.FavouriteDownloadedRow>,
                 legacyOverrides = values[5] as List<org.skepsun.kototoro.favourites.data.FavouriteLegacyOverrideRow>,
             )
-        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+        }.distinctUntilChanged().retryTransientReadFailures().flowOn(Dispatchers.Default)
     }
 
     internal fun buildSnapshot(
@@ -147,6 +148,7 @@ class FavouriteLibrarySnapshotStore @Inject constructor(
                 lastChapterDate = base.trackingLastChapterDate ?: 0L,
                 progressPercent = base.historyPercent,
                 progressTotalChapters = base.historyChapters,
+                cachedUnreadChapterCount = base.unreadChapterCount,
                 lastReadAt = base.historyUpdatedAt,
                 tagIds = tagIdsByEntity[base.entityId].orEmpty(),
                 displayTags = displayTagsByEntity[base.entityId].orEmpty()
@@ -178,6 +180,7 @@ class FavouriteLibrarySnapshotStore @Inject constructor(
                     sortKey = membership.sortKey,
                     createdAt = membership.createdAt,
                     updatedAt = membership.updatedAt,
+                    folder = membership.folder?.takeIf { it.isNotBlank() },
                 ),
             )
         }

@@ -42,6 +42,16 @@ data class PlaybackSettingsRowIcons(
     val gradientAlpha: Painter? = null,
     val aiSettings: Painter? = null,
     val orientation: Painter? = null,
+    val watchedThreshold: Painter? = null,
+    val glassControls: Painter? = null,
+)
+
+/** A host-owned on/off row, like Android's glass controls; hosts whose player lacks the feature leave it out. */
+data class PlaybackSettingsToggle(
+    val title: String,
+    val summary: String?,
+    val checked: Boolean,
+    val onChange: (Boolean) -> Unit,
 )
 
 /** Android's extra door to the AI settings page; hosts without that screen leave it out. */
@@ -60,6 +70,16 @@ data class PlaybackSettingsChoice(
     val selected: String,
     val options: List<PreferenceChoice<String>>,
     val onSelect: (String) -> Unit,
+)
+
+/**
+ * Android's slider for how far into an episode it counts as watched; hosts whose player does not apply the rule leave
+ * it out.
+ */
+data class PlaybackSettingsThreshold(
+    val value: Int,
+    val range: IntRange,
+    val onChange: (Int) -> Unit,
 )
 
 /**
@@ -89,6 +109,8 @@ fun PlaybackSettingsContent(
     icons: PlaybackSettingsRowIcons = PlaybackSettingsRowIcons(),
     aiSettings: PlaybackSettingsAction? = null,
     orientation: PlaybackSettingsChoice? = null,
+    watchedThreshold: PlaybackSettingsThreshold? = null,
+    glassControls: PlaybackSettingsToggle? = null,
     renderDialog: @Composable (PreferenceDialogContent) -> Unit = { PreferenceDialog(it) },
 ) {
     var dialog by remember { mutableStateOf<PlaybackDialog?>(null) }
@@ -108,6 +130,17 @@ fun PlaybackSettingsContent(
                     orientation.options.firstOrNull { it.value == orientation.selected }?.label, enabled,
                     { dialog = PlaybackDialog.ORIENTATION }, testTag = "playback-setting-orientation",
                     leadingIcon = icons.orientation)
+            }
+            if (watchedThreshold != null) {
+                SettingsRowDivider()
+                SettingsSliderRow(uiString("video_watched_threshold"), uiString("video_watched_threshold_summary"),
+                    watchedThreshold.value, watchedThreshold.range, { "$it%" }, enabled, watchedThreshold.onChange,
+                    step = 5, testTag = "playback-watched-threshold", leadingIcon = icons.watchedThreshold)
+            }
+            if (glassControls != null) {
+                SettingsRowDivider()
+                SettingsSwitchRow(glassControls.title, glassControls.summary, glassControls.checked, enabled,
+                    glassControls.onChange, testTag = "playback-glass-controls", leadingIcon = icons.glassControls)
             }
             if (aiSettings != null) {
                 SettingsRowDivider()

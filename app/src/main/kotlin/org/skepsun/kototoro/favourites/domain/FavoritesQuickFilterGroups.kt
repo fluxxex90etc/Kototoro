@@ -2,9 +2,14 @@ package org.skepsun.kototoro.favourites.domain
 
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.ui.widgets.ChipModel
+import org.skepsun.kototoro.explore.ui.model.BrowseGroupTab
+import org.skepsun.kototoro.favourites.domain.library.FavouriteCardRow
+import org.skepsun.kototoro.favourites.domain.library.FavouriteLibraryAllCategoryId
+import org.skepsun.kototoro.favourites.domain.library.FavouriteMembership
 import org.skepsun.kototoro.list.domain.ListFilterOption
 import org.skepsun.kototoro.list.ui.model.QuickFilter
 import org.skepsun.kototoro.list.ui.model.QuickFilterGroup
+import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblingStatus
 
 internal fun buildFavoritesQuickFilter(chips: List<ChipModel>): QuickFilter {
     val groupedChips = LinkedHashMap<FavoritesMetaFilterGroup, MutableList<ChipModel>>()
@@ -28,6 +33,63 @@ internal fun buildFavoritesQuickFilter(chips: List<ChipModel>): QuickFilter {
                     iconResId = group.iconResId,
                     items = items,
                 )
+            }
+        },
+    )
+}
+
+/**
+ * Whether every work of this category is a video, so the page reads "watching" even outside the
+ * anime space and the video group tab (#868). Counts the unfiltered memberships, like the chips do.
+ */
+internal fun isVideoOnlyCategory(
+    categoryId: Long,
+    membershipsByCategory: Map<Long, List<FavouriteMembership>>,
+    allEntityIds: List<Long>,
+    rows: Map<Long, FavouriteCardRow>,
+): Boolean {
+    val entityIds = if (categoryId == FavouriteLibraryAllCategoryId) {
+        allEntityIds
+    } else {
+        membershipsByCategory[categoryId]?.map(FavouriteMembership::entityId).orEmpty()
+    }
+    return entityIds.isNotEmpty() && entityIds.all { id ->
+        rows[id]?.contentType?.let(BrowseGroupTab.Video::matchesContentType) == true
+    }
+}
+
+/** Apply chapter wording only in the explicit manga and novel tabs. */
+internal fun QuickFilter.forReadingContent(tab: BrowseGroupTab): QuickFilter {
+    if (tab != BrowseGroupTab.Content && tab != BrowseGroupTab.Novel) return this
+    return copy(items = items.map { chip ->
+        if (chip.data == ListFilterOption.Macro.NEW_CHAPTERS) {
+            chip.copy(titleResId = R.string.favourites_new_reading_chapters)
+        } else chip
+    })
+}
+
+/** Only relabel chips, preserving the option identity and checked state shared between tabs. */
+internal fun QuickFilter.forVideoContent(isVideo: Boolean): QuickFilter {
+    if (!isVideo) return this
+    return copy(
+        items = items.map { chip ->
+            if (chip.data == ListFilterOption.Macro.NEW_CHAPTERS) chip.copy(titleResId = R.string.favourites_new_episodes)
+            else chip
+        },
+        groups = groups.map { group ->
+            if (group.key == FavoritesMetaFilterGroup.READING_STATUS.name) {
+                group.copy(
+                    titleResId = R.string.filter_group_watching_status,
+                    items = group.items.map { chip ->
+                        when ((chip.data as? ListFilterOption.ReadingStatus)?.status) {
+                            ScrobblingStatus.READING -> chip.copy(titleResId = R.string.favourites_watching)
+                            ScrobblingStatus.RE_READING -> chip.copy(titleResId = R.string.favourites_rewatching)
+                            else -> chip
+                        }
+                    },
+                )
+            } else {
+                group
             }
         },
     )

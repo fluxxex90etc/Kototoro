@@ -29,6 +29,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,10 +92,15 @@ import org.skepsun.kototoro.core.ui.compose.CompactPosterCardStyle
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
 import org.skepsun.kototoro.core.ui.adaptive.tvFocusable
 import org.skepsun.kototoro.core.model.isNsfw
+import org.skepsun.kototoro.core.ui.compose.rememberResolvedSourceTitle
 import org.skepsun.kototoro.core.ui.compose.rememberResolvedContentSource
 import org.skepsun.kototoro.core.ui.compose.rememberSafePainter
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import org.skepsun.kototoro.core.ui.compose.LocalSharedTransitionScope
+import org.skepsun.kototoro.core.ui.compose.LocalGlassDetailsMotion
+import org.skepsun.kototoro.core.ui.compose.listCoverElement
+import org.skepsun.kototoro.core.ui.compose.listCoverOverlayAlpha
+import org.skepsun.kototoro.core.ui.compose.returningCover
 import org.skepsun.kototoro.core.ui.compose.LocalNavAnimatedVisibilityScope
 import org.skepsun.kototoro.core.ui.compose.contentCoverCacheKey
 import org.skepsun.kototoro.core.ui.compose.HeroCoverSnapshotStore
@@ -132,43 +140,38 @@ private fun rememberContentCardSourceMetadata(
     }
 }
 
+/**
+ * Card display settings. [badges] only says which badges a card shows; where each one sits is
+ * fixed by its kind in core-ui (ContentCardStartGroupBadges), shared with the desktop cards.
+ */
 @Immutable
 data class ContentCardUiPrefs(
-    val badgesTopLeft: Set<String>,
-    val badgesTopRight: Set<String>,
-    val badgesBottomLeft: Set<String>,
-    val badgesBottomRight: Set<String>,
+    val badges: Set<String>,
     val showExtraInfo: Boolean = false,
     val cardProgressStyle: CardProgressStyle = CardProgressStyle.BOTTOM_BAR,
 ) {
-    fun requiresSourceMetadata(): Boolean =
-        "source" in badgesTopLeft || "language" in badgesTopLeft ||
-        "source" in badgesTopRight || "language" in badgesTopRight ||
-        "source" in badgesBottomLeft || "language" in badgesBottomLeft ||
-        "source" in badgesBottomRight || "language" in badgesBottomRight
+    fun requiresSourceMetadata(): Boolean = "source" in badges || "language" in badges
 }
+
+/** Reads the current [ContentCardUiPrefs] from [AppSettings]. */
+fun AppSettings.contentCardUiPrefs(): ContentCardUiPrefs = ContentCardUiPrefs(
+    badges = cardBadges,
+    showExtraInfo = showExtraInfoOnCards,
+    cardProgressStyle = cardProgressStyle,
+)
+
+/** The preference keys a [ContentCardUiPrefs] is read from. */
+val ContentCardUiPrefKeys = arrayOf(
+    AppSettings.KEY_CARD_BADGES,
+    AppSettings.KEY_SHOW_EXTRA_INFO_ON_CARDS,
+    AppSettings.KEY_CARD_PROGRESS_STYLE,
+)
 
 @Composable
 fun rememberContentCardUiPrefs(
     settings: AppSettings,
 ): ContentCardUiPrefs {
-    val prefs by settings.observeAsState(
-        AppSettings.KEY_BADGES_TOP_LEFT,
-        AppSettings.KEY_BADGES_TOP_RIGHT,
-        AppSettings.KEY_BADGES_BOTTOM_LEFT,
-        AppSettings.KEY_BADGES_BOTTOM_RIGHT,
-        AppSettings.KEY_SHOW_EXTRA_INFO_ON_CARDS,
-        AppSettings.KEY_CARD_PROGRESS_STYLE,
-    ) {
-        ContentCardUiPrefs(
-            badgesTopLeft = badgesTopLeft,
-            badgesTopRight = badgesTopRight,
-            badgesBottomLeft = badgesBottomLeft,
-            badgesBottomRight = badgesBottomRight,
-            showExtraInfo = showExtraInfoOnCards,
-            cardProgressStyle = cardProgressStyle,
-        )
-    }
+    val prefs by settings.observeAsState(*ContentCardUiPrefKeys) { contentCardUiPrefs() }
     return prefs
 }
 
@@ -260,7 +263,6 @@ fun KototoroContentCardGrid(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val density = androidx.compose.ui.platform.LocalDensity.current
     val resolvedUiPrefs = uiPrefs ?: run {
         val settings = remember(context.applicationContext) { AppSettings(context.applicationContext) }
         rememberContentCardUiPrefs(settings)
@@ -284,16 +286,15 @@ fun KototoroContentCardGrid(
     val badgeMetrics = remember(posterStyle.itemWidth, posterStyle.posterHeight) {
         contentCardBadgeMetricsFor(posterStyle.itemWidth, posterStyle.posterHeight)
     }
-    val compactTitleTextClearance = remember(gridScale, density) {
-        val titleLineHeight = (resolveCompactGridTitleFontSize(gridScale).value + 3.5f).sp
-        with(density) { titleLineHeight.toDp() * 2 } + 6.dp
-    }
-    val bottomBadgeLift = if (compactOverlay) compactTitleTextClearance else 0.dp
     val sharedTransitionScope = LocalSharedTransitionScope.current
     val animatedVisibilityScope = LocalNavAnimatedVisibilityScope.current
+    val glassMotion = LocalGlassDetailsMotion.current
     val sharedKey = remember(item.id, sharedElementInstanceKey) {
         contentListSharedElementKey(item, sharedElementInstanceKey)
     }
+    val sharedState = if (sharedTransitionEnabled && sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) { rememberSharedContentState(sharedKey) }
+    } else null
 
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
     val cardShape = RoundedCornerShape(posterStyle.cornerRadius)
@@ -303,18 +304,16 @@ fun KototoroContentCardGrid(
 
     val metadataText = if (!compactOverlay && resolvedUiPrefs.showExtraInfo) {
         val infoText = remember(item.manga.state, item.manga.chapters?.size, item.manga.tags,
-            renderModel.scoreText, context) { item.buildInfoText(context) }
+            item.source, item.useEpisodeCount, renderModel.scoreText, context) { item.buildInfoText(context) }
         remember(infoText, renderModel.subtitle) {
             listOfNotNull(infoText?.takeIf { it.isNotBlank() }, renderModel.subtitle?.takeIf { it.isNotBlank() })
                 .joinToString(separator = " · ")
         }
     } else null
-    val showBottomRightBadge = remember(resolvedUiPrefs.badgesBottomRight, renderModel.isNsfw) {
-        "nsfw" in resolvedUiPrefs.badgesBottomRight && renderModel.isNsfw
-    }
     val hasProgressBar = resolvedUiPrefs.cardProgressStyle == CardProgressStyle.BOTTOM_BAR &&
         (renderModel.progress?.let { it.isValid() && it.percent > 0f } == true)
-    val bottomBadgeOffset = if (!compactOverlay && hasProgressBar) 3.dp else 0.dp
+    // On the cover title the bar would touch the last line; lift the title by the bar's height.
+    val titleBottomInset = if (compactOverlay && hasProgressBar) ContentCardBottomProgressBarHeight else 0.dp
 
     ContentPosterCard(
         model = ContentCardPresentation(renderModel.id, renderModel.title, supportingText = metadataText),
@@ -329,113 +328,41 @@ fun KototoroContentCardGrid(
         style = posterStyle,
         rimBorderBrush = rimBorderBrush,
         compactOverlay = compactOverlay,
-        gridScale = gridScale,
-        coverModifier = Modifier
-            .then(
-                if (sharedTransitionEnabled) {
-                    Modifier.onGloballyPositioned { coordinates ->
-                        coverBounds.updateCoordinates(coordinates)
-                    }
-                } else Modifier,
-            )
-            .then(
-                if (sharedTransitionEnabled && sharedTransitionScope != null && animatedVisibilityScope != null) {
-                    with(sharedTransitionScope) {
-                        Modifier.sharedElement(
-                            rememberSharedContentState(
-                                key = sharedKey,
-                            ),
-                            animatedVisibilityScope = animatedVisibilityScope,
-                        )
-                    }
-                } else Modifier,
-            ),
+        titleBottomInset = titleBottomInset,
+        isFolder = renderModel.folderSize > 0,
+        coverModifier = if (sharedTransitionEnabled) {
+            Modifier.onGloballyPositioned { coordinates ->
+                coverBounds.updateCoordinates(coordinates)
+            }
+        } else Modifier,
+        coverElementModifier = if (sharedState != null && sharedTransitionScope != null && animatedVisibilityScope != null) {
+            with(sharedTransitionScope) {
+                listCoverElement(sharedKey, animatedVisibilityScope, cardRadius, state = sharedState)
+            }
+        } else Modifier,
+        overlayModifier = Modifier.listCoverOverlayAlpha(sharedState, sharedKey, glassMotion),
         cover = {
-            ContentCardCoverImage(
+            ContentCardCoverOrFolderCollage(
+                context = context,
+                renderModel = renderModel,
                 coverRequest = coverRequest,
-                contentDescription = renderModel.title,
                 sharedKey = sharedKey,
-                retainSnapshot = shouldRetainContentCoverSnapshot(sharedTransitionEnabled),
+                sharedTransitionEnabled = sharedTransitionEnabled,
             )
-
         },
         overlays = {
-            val badgeCornerPadding = 5.dp
-            // Top Left Badges
-            ContentCardCornerBadges(
-                badges = resolvedUiPrefs.badgesTopLeft,
+            val ringOnTop = compactOverlay && resolvedUiPrefs.cardProgressStyle == CardProgressStyle.CIRCULAR_BADGE
+            ContentCardCoverBadges(
+                prefs = resolvedUiPrefs,
                 item = renderModel,
                 sourceMetadata = sourceMetadata,
-                corner = Alignment.TopStart,
-                cardRadius = cardRadius,
                 metrics = badgeMetrics,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = badgeCornerPadding, top = badgeCornerPadding),
+                edgePadding = 5.dp,
+                // The bottom-end corner belongs to the title on the cover; the ring joins the end group.
+                endFooter = renderModel.progress?.takeIf { ringOnTop }?.let { progress ->
+                    { ContentCardReadingProgressIndicator(progress, Modifier.size(badgeMetrics.progressSize)) }
+                },
             )
-
-            // Top Right Badges (includes counter if not handled by badges)
-            val effectiveTopRightBadges = remember(
-                resolvedUiPrefs.badgesTopRight,
-                renderModel.counter,
-                renderModel.scoreText,
-            ) {
-                buildSet {
-                    addAll(resolvedUiPrefs.badgesTopRight)
-                    if (renderModel.counter > 0) {
-                        add("counter")
-                    }
-                    if (!renderModel.scoreText.isNullOrBlank()) {
-                        add("score")
-                    }
-                }
-            }
-            ContentCardCornerBadges(
-                badges = effectiveTopRightBadges,
-                item = renderModel,
-                sourceMetadata = sourceMetadata,
-                corner = Alignment.TopEnd,
-                cardRadius = cardRadius,
-                metrics = badgeMetrics,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(end = badgeCornerPadding, top = badgeCornerPadding),
-            )
-
-            // Bottom Left Badges
-            ContentCardCornerBadges(
-                badges = resolvedUiPrefs.badgesBottomLeft,
-                item = renderModel,
-                sourceMetadata = sourceMetadata,
-                corner = Alignment.BottomStart,
-                cardRadius = cardRadius,
-                metrics = badgeMetrics,
-                attachedToTitleEdge = compactOverlay,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(
-                        start = badgeCornerPadding,
-                        bottom = bottomBadgeLift + badgeCornerPadding + bottomBadgeOffset,
-                    ),
-            )
-
-            if (showBottomRightBadge) {
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesBottomRight,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.BottomEnd,
-                    cardRadius = cardRadius,
-                    metrics = badgeMetrics,
-                    attachedToTitleEdge = compactOverlay,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(
-                            end = badgeCornerPadding,
-                            bottom = bottomBadgeLift + badgeCornerPadding + bottomBadgeOffset,
-                        ),
-                )
-            }
         },
         progress = {
             when (resolvedUiPrefs.cardProgressStyle) {
@@ -448,14 +375,14 @@ fun KototoroContentCardGrid(
                     }
                 }
                 CardProgressStyle.CIRCULAR_BADGE -> {
-                    ContentCardCoverProgressIndicator(
-                        progress = renderModel.progress,
-                        hasBottomRightBadge = showBottomRightBadge,
-                        metrics = badgeMetrics,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .then(if (bottomBadgeLift > 0.dp) Modifier.padding(bottom = bottomBadgeLift) else Modifier),
-                    )
+                    if (!compactOverlay) {
+                        ContentCardCoverProgressIndicator(
+                            progress = renderModel.progress,
+                            hasBottomRightBadge = false,
+                            metrics = badgeMetrics,
+                            modifier = Modifier.align(Alignment.BottomEnd),
+                        )
+                    }
                 }
             }
         },
@@ -469,7 +396,7 @@ fun ContentCardBottomProgressBar(
     modifier: Modifier = Modifier,
 ) {
     if (!progress.isValid()) return
-    ContentCardBottomProgressBar(progress.percent, progress.isCompleted(), modifier)
+    ContentCardBottomProgressBar(progress.percent, modifier, completed = progress.isCompleted())
 }
 
 @Composable
@@ -509,7 +436,8 @@ fun KototoroContentCardList(
     onFocused: (() -> Unit)? = null,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showSourceInSubtitle: Boolean = false,
 ) {
     val context = LocalContext.current
     val resolvedUiPrefs = uiPrefs ?: run {
@@ -524,6 +452,11 @@ fun KototoroContentCardList(
         allowCrossfade = !sharedTransitionEnabled,
     )
     val renderModel = remember(item) { item.toContentCardRenderModel() }
+    val subtitle = if (showSourceInSubtitle) {
+        contentCardSubtitleWithSource(renderModel.subtitle, rememberResolvedSourceTitle(item.manga.source))
+    } else {
+        renderModel.subtitle
+    }
     val sourceMetadata = if (resolvedUiPrefs.requiresSourceMetadata()) {
         rememberContentCardSourceMetadata(item.manga.source)
     } else {
@@ -532,34 +465,20 @@ fun KototoroContentCardList(
     val badgeMetrics = remember { contentCardBadgeMetricsFor(48.dp) }
     val sharedTransitionScope = LocalSharedTransitionScope.current
     val animatedVisibilityScope = LocalNavAnimatedVisibilityScope.current
+    val glassMotion = LocalGlassDetailsMotion.current
     val sharedKey = remember(item.id, sharedElementInstanceKey) {
         contentListSharedElementKey(item, sharedElementInstanceKey)
     }
-    val effectiveTopRightBadges = remember(
-        resolvedUiPrefs.badgesTopRight,
-        renderModel.counter,
-        renderModel.scoreText,
-    ) {
-        buildSet {
-            addAll(resolvedUiPrefs.badgesTopRight)
-            if (renderModel.counter > 0) {
-                add("counter")
-            }
-            if (!renderModel.scoreText.isNullOrBlank()) {
-                add("score")
-            }
-        }
-    }
+    val sharedState = if (sharedTransitionEnabled && sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) { rememberSharedContentState(sharedKey) }
+    } else null
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
     val cardShape = RoundedCornerShape(16.dp)
     val tvFocusModifier = rememberTvContentCardFocusModifier(cardShape, focusRequester, onFocused)
     val rimBorderBrush = rememberCoverRimBorderBrush(isIosStyle)
-    val hasProgressBar = resolvedUiPrefs.cardProgressStyle == CardProgressStyle.BOTTOM_BAR &&
-        (renderModel.progress?.let { it.isValid() && it.percent > 0f } == true)
-    val listBottomBadgeOffset = if (hasProgressBar) 2.dp else 0.dp
 
     ContentCompactCard(
-        model = ContentCardPresentation(renderModel.id, renderModel.title, renderModel.subtitle, renderModel.supportingText),
+        model = ContentCardPresentation(renderModel.id, renderModel.title, subtitle, renderModel.supportingText),
         onClick = { onClick(coverBounds.currentBounds()) },
         onLongClick = onLongClick,
         modifier = modifier,
@@ -577,23 +496,6 @@ fun KototoroContentCardList(
                             }
                         } else Modifier,
                     )
-                    .then(
-                        if (sharedTransitionEnabled && sharedTransitionScope != null && animatedVisibilityScope != null) {
-                            with(sharedTransitionScope) {
-                                Modifier.sharedElement(
-                                    rememberSharedContentState(
-                                        key = sharedKey,
-                                    ),
-                                    animatedVisibilityScope = animatedVisibilityScope,
-                                )
-                            }
-                        } else Modifier,
-                    )
-                    .shadow(
-                        elevation = 2.dp,
-                        shape = CompactContentCoverShape,
-                        clip = false,
-                    )
                     .clip(CompactContentCoverShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .border(
@@ -602,80 +504,60 @@ fun KototoroContentCardList(
                         shape = CompactContentCoverShape,
                     )
             ) {
-                ContentCardCoverImage(
-                    coverRequest = coverRequest,
-                    contentDescription = renderModel.title,
-                    sharedKey = sharedKey,
-                    retainSnapshot = shouldRetainContentCoverSnapshot(sharedTransitionEnabled),
-                )
-                ContentCardBookSpine(
-                    modifier = Modifier.align(Alignment.CenterStart),
-                    width = 2.5.dp,
-                )
-                val listBadgePadding = 2.dp
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesTopLeft,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.TopStart,
-                    cardRadius = CompactContentCoverCornerRadius,
-                    metrics = badgeMetrics,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = listBadgePadding, top = listBadgePadding),
-                )
-                ContentCardCornerBadges(
-                    badges = effectiveTopRightBadges,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.TopEnd,
-                    cardRadius = CompactContentCoverCornerRadius,
-                    metrics = badgeMetrics,
+                        .matchParentSize()
+                        .then(
+                            if (sharedState != null && sharedTransitionScope != null && animatedVisibilityScope != null) {
+                                with(sharedTransitionScope) {
+                                    listCoverElement(
+                                        sharedKey,
+                                        animatedVisibilityScope,
+                                        CompactContentCoverCornerRadius,
+                                        state = sharedState,
+                                    )
+                                }
+                            } else Modifier,
+                        )
+                        .clip(CompactContentCoverShape),
+                ) {
+                    ContentCardCoverOrFolderCollage(
+                        context = context,
+                        renderModel = renderModel,
+                        coverRequest = coverRequest,
+                        sharedKey = sharedKey,
+                        sharedTransitionEnabled = sharedTransitionEnabled,
+                    )
+                }
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(end = listBadgePadding, top = listBadgePadding),
-                )
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesBottomLeft,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.BottomStart,
-                    cardRadius = CompactContentCoverCornerRadius,
-                    metrics = badgeMetrics,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = listBadgePadding, bottom = listBadgePadding + listBottomBadgeOffset),
-                )
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesBottomRight,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.BottomEnd,
-                    cardRadius = CompactContentCoverCornerRadius,
-                    metrics = badgeMetrics,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = listBadgePadding, bottom = listBadgePadding + listBottomBadgeOffset),
-                )
-                when (resolvedUiPrefs.cardProgressStyle) {
-                    CardProgressStyle.BOTTOM_BAR -> {
-                        if (renderModel.progress != null) {
-                            ContentCardBottomProgressBar(
+                        .matchParentSize()
+                        .listCoverOverlayAlpha(sharedState, sharedKey, glassMotion),
+                ) {
+                    ContentCardCoverBadges(
+                        prefs = resolvedUiPrefs,
+                        item = renderModel,
+                        sourceMetadata = sourceMetadata,
+                        metrics = badgeMetrics,
+                        edgePadding = 2.dp,
+                    )
+                    when (resolvedUiPrefs.cardProgressStyle) {
+                        CardProgressStyle.BOTTOM_BAR -> {
+                            if (renderModel.progress != null) {
+                                ContentCardBottomProgressBar(
+                                    progress = renderModel.progress,
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                )
+                            }
+                        }
+                        CardProgressStyle.CIRCULAR_BADGE -> {
+                            ContentCardCoverProgressIndicator(
                                 progress = renderModel.progress,
-                                modifier = Modifier.align(Alignment.BottomCenter),
+                                hasBottomRightBadge = false,
+                                metrics = badgeMetrics,
+                                modifier = Modifier.align(Alignment.BottomEnd),
                             )
                         }
-                    }
-                    CardProgressStyle.CIRCULAR_BADGE -> {
-                        val hasBottomRightBadge = remember(resolvedUiPrefs.badgesBottomRight, renderModel, sourceMetadata) {
-                            hasVisibleCardBadges(resolvedUiPrefs.badgesBottomRight, renderModel, sourceMetadata)
-                        }
-                        ContentCardCoverProgressIndicator(
-                            progress = renderModel.progress,
-                            hasBottomRightBadge = hasBottomRightBadge,
-                            metrics = badgeMetrics,
-                            modifier = Modifier.align(Alignment.BottomEnd),
-                        )
                     }
                 }
             }
@@ -697,6 +579,7 @@ fun ContentCardCornerBadges(
     cardRadius: androidx.compose.ui.unit.Dp,
     metrics: ContentCardBadgeMetrics = ContentCardBadgeMetrics(),
     attachedToTitleEdge: Boolean = false,
+    progressStyle: CardProgressStyle = CardProgressStyle.BOTTOM_BAR,
     modifier: Modifier = Modifier,
 ) {
     if (badges.isEmpty()) return
@@ -714,6 +597,7 @@ fun ContentCardCornerBadges(
         cardRadius = cardRadius,
         metrics = metrics,
         attachedToTitleEdge = attachedToTitleEdge,
+        progressStyle = progressStyle,
         modifier = modifier,
     )
 }
@@ -727,142 +611,197 @@ private fun ContentCardCornerBadges(
     cardRadius: androidx.compose.ui.unit.Dp,
     metrics: ContentCardBadgeMetrics = ContentCardBadgeMetrics(),
     attachedToTitleEdge: Boolean = false,
+    progressStyle: CardProgressStyle = CardProgressStyle.BOTTOM_BAR,
     modifier: Modifier = Modifier,
 ) {
     if (badges.isEmpty()) return
-
-    val resolvedSource = sourceMetadata?.resolvedSource
-    val langText = sourceMetadata?.languageText
-    val showTracker = "tracker" in badges && item.metadataTrackingService != null
-    val showFavorite = "favorite" in badges && item.isFavorite
-    val showSaved = "saved" in badges && item.isSaved
-    val showSource = "source" in badges && resolvedSource != null
-    val showLanguage = "language" in badges && !langText.isNullOrBlank()
+    val shown = shownCardBadges(badges, item, sourceMetadata, progressStyle, corner.toContentCardCorner())
     val showCounter = "counter" in badges && item.counter > 0
-    val showScore = "score" in badges && !item.scoreText.isNullOrBlank()
-    val showPin = "pin" in badges && item.isPinned
-    val showNsfw = "nsfw" in badges && item.isNsfw
-    val showOnlyNsfw = showNsfw &&
-        !showTracker &&
-        !showFavorite &&
-        !showSaved &&
-        !showSource &&
-        !showLanguage &&
-        !showCounter &&
-        !showScore &&
-        !showPin
-
-    if (
-        !showTracker &&
-        !showFavorite &&
-        !showSaved &&
-        !showSource &&
-        !showLanguage &&
-        !showCounter &&
-        !showScore &&
-        !showNsfw &&
-        !showPin
-    ) {
-        return
-    }
-
+    if (!showCounter && shown.isEmpty()) return
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
-    val hasCounterOnly = showCounter &&
-        !showTracker &&
-        !showFavorite &&
-        !showSaved &&
-        !showSource &&
-        !showLanguage &&
-        !showScore &&
-        !showNsfw &&
-        !showPin
-    val tone = when {
-        showOnlyNsfw -> ContentCardBadgeTone.NSFW
-        hasCounterOnly -> ContentCardBadgeTone.COUNTER
-        else -> ContentCardBadgeTone.NEUTRAL
-    }
+    val ordered = ContentCardBadgeOrder.filter { it in shown }
+    ContentCardBadgeGroup(
+        isIosStyle = isIosStyle,
+        metrics = metrics,
+        modifier = modifier,
+        counter = if (showCounter) contentCardCounterLabel(item.counter) else null,
+        neutral = if (ordered.isEmpty()) null else { color ->
+            ordered.forEach { key ->
+                ContentCardBadgeCell(metrics) { ContentCardBadgeItem(key, item, sourceMetadata, metrics, color, isIosStyle) }
+            }
+        },
+    )
+}
 
-    ContentCardBadgePill(tone, isIosStyle, metrics, modifier) { colors ->
-        val badgeTextColor = colors.content
-        badges.forEach { badge ->
-            when (badge) {
-                "tracker" -> {
-                    item.metadataTrackingService?.let { service ->
-                        Icon(
-                            painter = rememberSafePainter(service.iconResId),
-                            contentDescription = service.name,
-                            tint = Color.Unspecified,
-                            modifier = Modifier.size(metrics.iconSize),
-                        )
-                    }
-                }
-                "favorite" -> {
-                    if (item.isFavorite) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_heart_outline),
-                            contentDescription = "Favourite",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(metrics.iconSize),
-                        )
-                    }
-                }
-                "saved" -> {
-                    if (item.isSaved) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_storage),
-                            contentDescription = "Local/Saved",
-                            // Same theme accent as the heart and pin badges (#560).
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(metrics.iconSize),
-                        )
-                    }
-                }
-                "source" -> {
-                    if (resolvedSource != null) {
-                        ContentSourceResolvedIcon(
-                            source = resolvedSource,
-                            contentDescription = resolvedSource.name,
-                            modifier = Modifier.size(metrics.iconSize),
-                        )
-                    }
-                }
-                "language" -> {
-                    if (!langText.isNullOrBlank()) {
-                        ContentCardBadgeText(langText, badgeTextColor, metrics)
-                    }
-                }
-                "counter" -> {
-                    if (item.counter > 0) {
-                        ContentCardBadgeText(item.counter.toString(), badgeTextColor, metrics)
-                    }
-                }
-                "score" -> {
-                    item.scoreText?.takeIf { it.isNotBlank() }?.let { scoreText ->
-                        ContentCardBadgeText(scoreText, badgeTextColor, metrics)
-                    }
-                }
-                "nsfw" -> {
-                    if (item.isNsfw) {
-                        ContentCardBadgeText(
-                            text = stringResource(R.string.badge_nsfw),
-                            color = if (isIosStyle) Color.White else if (showOnlyNsfw) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onError,
-                            metrics = metrics,
-                        )
-                    }
-                }
-                "pin" -> {
-                    if (item.isPinned) {
-                        Icon(
-                            painter = painterResource(id = R.drawable.ic_pin),
-                            contentDescription = stringResource(R.string.pin),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(metrics.iconSize),
-                        )
-                    }
-                }
+/**
+ * Android's cover badges on the shared two-group layout (core-ui ContentCardBadgeGroups): the
+ * selected badges that have something to show for [item], placed by kind, with the unread counter
+ * leading the end group and the score shown whenever the work has one. [endFooter] stacks under
+ * the end group, for the circular progress ring when the title sits on the cover.
+ */
+@Composable
+fun BoxScope.ContentCardCoverBadges(
+    prefs: ContentCardUiPrefs,
+    item: ContentCardRenderModel,
+    sourceMetadata: ContentCardSourceMetadata?,
+    metrics: ContentCardBadgeMetrics,
+    edgePadding: androidx.compose.ui.unit.Dp,
+    endFooter: (@Composable () -> Unit)? = null,
+) {
+    val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
+    val shown = remember(prefs, item, sourceMetadata) {
+        // The reading status belongs to the end group, so it is judged for the top-end corner.
+        shownCardBadges(prefs.badges + "score" + "folder", item, sourceMetadata, prefs.cardProgressStyle, ContentCardCorner.TOP_END)
+    }
+    ContentCardBadgeGroups(
+        shown = shown,
+        counter = contentCardCounterLabel(item.counter),
+        isIosStyle = isIosStyle,
+        metrics = metrics,
+        edgePadding = edgePadding,
+        endFooter = endFooter,
+    ) { key, color ->
+        ContentCardBadgeItem(key, item, sourceMetadata, metrics, color, isIosStyle)
+    }
+}
+
+/** The keys of [badges] that have something to draw for [item]; the unread counter is not one of them. */
+private fun shownCardBadges(
+    badges: Set<String>,
+    item: ContentCardRenderModel,
+    sourceMetadata: ContentCardSourceMetadata?,
+    progressStyle: CardProgressStyle,
+    corner: ContentCardCorner?,
+): Set<String> = badges.filterTo(LinkedHashSet()) { key ->
+    when (key) {
+        "tracker" -> item.metadataTrackingService != null
+        "favorite" -> item.isFavorite
+        "saved" -> item.isSaved
+        "source" -> sourceMetadata?.resolvedSource != null
+        "language" -> !sourceMetadata?.languageText.isNullOrBlank()
+        "score" -> !item.scoreText.isNullOrBlank()
+        "pin" -> item.isPinned
+        "folder" -> item.folderSize > 0
+        "nsfw" -> item.isNsfw
+        "reading_status" -> shouldDrawReadingStatusBadge(
+            status = item.readingStatus,
+            progressStyle = progressStyle,
+            corner = corner ?: ContentCardCorner.TOP_START,
+            cornerBadges = badges,
+        )
+        else -> false
+    }
+}
+
+/**
+ * Share of the round source cell the artwork fills. At 0.8 a square icon with the usual 4dp corners
+ * stays inside the circle; at full size the circle cut its corners off.
+ */
+private const val ContentCardSourceArtworkScale = 0.8f
+
+/** Draws one badge [key] of [item] inside a group; [contentColor] is the group's plate content colour. */
+@Composable
+private fun ContentCardBadgeItem(
+    key: String,
+    item: ContentCardRenderModel,
+    sourceMetadata: ContentCardSourceMetadata?,
+    metrics: ContentCardBadgeMetrics,
+    contentColor: Color,
+    isIosStyle: Boolean,
+) {
+    when (key) {
+        // Source and tracker icons are drawn bare (ContentCardBareBadges), as tall as a capsule.
+        "tracker" -> item.metadataTrackingService?.let { service ->
+            Icon(
+                painter = rememberSafePainter(service.iconResId),
+                contentDescription = service.name,
+                tint = Color.Unspecified,
+                modifier = Modifier.size(contentCardBadgeHeight(metrics)),
+            )
+        }
+        "favorite" -> Icon(
+            painter = painterResource(id = R.drawable.ic_heart_outline),
+            contentDescription = "Favourite",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(metrics.iconSize),
+        )
+        "saved" -> Icon(
+            painter = painterResource(id = R.drawable.ic_storage),
+            contentDescription = "Local/Saved",
+            // Same theme accent as the heart and pin badges (#560).
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(metrics.iconSize),
+        )
+        "source" -> sourceMetadata?.resolvedSource?.let { source ->
+            // A round cell on the neutral plate with the icon inside it. Artwork is drawn at
+            // [ContentCardSourceArtworkScale] of the cell, so a rounded-square app icon keeps its
+            // corners inside the circle instead of being cut by it; a source without artwork shows
+            // its letter/glyph stand-in at the capsule's icon size. On its own (no capsule beside
+            // it) the plate makes it a small round chip that still reads on a busy cover.
+            var showsArtwork by remember(source.name) { mutableStateOf(false) }
+            val slot = contentCardBadgeHeight(metrics)
+            val plate = contentCardBadgeColors(ContentCardBadgeTone.NEUTRAL, isIosStyle).container
+            Box(
+                modifier = Modifier
+                    .size(slot)
+                    .clip(CircleShape)
+                    .background(plate),
+                contentAlignment = Alignment.Center,
+            ) {
+                ContentSourceResolvedIcon(
+                    source = source,
+                    contentDescription = source.name,
+                    modifier = Modifier.size(if (showsArtwork) slot * ContentCardSourceArtworkScale else metrics.iconSize),
+                    onArtworkChange = { showsArtwork = it },
+                )
             }
         }
+        "language" -> sourceMetadata?.languageText?.let { ContentCardBadgeText(it, contentColor, metrics) }
+        "score" -> item.scoreText?.let { ContentCardBadgeText(it, contentColor, metrics) }
+        // The NSFW mark is the app's NSFW glyph (the one on the rating filter), sized like the other
+        // icon badges and kept in its warning colour. As text, "18+" was the widest item of the
+        // capsule and read as a second number beside the unread counter.
+        "nsfw" -> Icon(
+            painter = painterResource(id = R.drawable.ic_nsfw),
+            contentDescription = stringResource(R.string.badge_nsfw),
+            tint = contentCardNsfwLabelColor(isIosStyle),
+            modifier = Modifier.size(metrics.iconSize),
+        )
+        "pin" -> Icon(
+            painter = painterResource(id = R.drawable.ic_pin),
+            contentDescription = stringResource(R.string.pin),
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(metrics.iconSize),
+        )
+        // A favourites folder: the folder glyph and how many works it holds.
+        "folder" -> androidx.compose.foundation.layout.Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(
+                painter = painterResource(id = R.drawable.ic_folder),
+                contentDescription = stringResource(R.string.favourites_folder),
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(metrics.iconSize),
+            )
+            ContentCardBadgeText(item.folderSize.toString(), contentColor, metrics)
+        }
+        "reading_status" -> item.readingStatus?.let { status ->
+            ContentCardReadingStatusBadge(status = status, metrics = metrics)
+        }
     }
+}
+
+/**
+ * The one capsule a hero/feed carousel poster shows, at its top end like the grid's state group:
+ * the unread counter, the reading status when selected in [cardBadges], and the NSFW mark, which
+ * the carousels have always shown whether selected or not. [withScore] adds the score item.
+ */
+fun carouselEndBadges(cardBadges: Set<String>, withScore: Boolean = false): Set<String> = buildSet {
+    add("counter")
+    if ("reading_status" in cardBadges) add("reading_status")
+    if (withScore) add("score")
+    add("nsfw")
 }
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalSharedTransitionApi::class)
@@ -878,7 +817,8 @@ fun KototoroContentCardDetailedList(
     onFocused: (() -> Unit)? = null,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showSourceInSubtitle: Boolean = false,
 ) {
     val context = LocalContext.current
     val resolvedUiPrefs = uiPrefs ?: run {
@@ -893,6 +833,11 @@ fun KototoroContentCardDetailedList(
         allowCrossfade = !sharedTransitionEnabled,
     )
     val renderModel = remember(item) { item.toContentCardRenderModel() }
+    val subtitle = if (showSourceInSubtitle) {
+        contentCardSubtitleWithSource(renderModel.subtitle, rememberResolvedSourceTitle(item.manga.source))
+    } else {
+        renderModel.subtitle
+    }
     val sourceMetadata = if (resolvedUiPrefs.requiresSourceMetadata()) {
         rememberContentCardSourceMetadata(item.manga.source)
     } else {
@@ -901,31 +846,17 @@ fun KototoroContentCardDetailedList(
     val badgeMetrics = remember { contentCardBadgeMetricsFor(80.dp) }
     val sharedTransitionScope = LocalSharedTransitionScope.current
     val animatedVisibilityScope = LocalNavAnimatedVisibilityScope.current
+    val glassMotion = LocalGlassDetailsMotion.current
     val sharedKey = remember(item.id, sharedElementInstanceKey) {
         contentListSharedElementKey(item, sharedElementInstanceKey)
     }
-    val effectiveTopRightBadges = remember(
-        resolvedUiPrefs.badgesTopRight,
-        renderModel.counter,
-        renderModel.scoreText,
-    ) {
-        buildSet {
-            addAll(resolvedUiPrefs.badgesTopRight)
-            if (renderModel.counter > 0) {
-                add("counter")
-            }
-            if (!renderModel.scoreText.isNullOrBlank()) {
-                add("score")
-            }
-        }
-    }
+    val sharedState = if (sharedTransitionEnabled && sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) { rememberSharedContentState(sharedKey) }
+    } else null
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
     val cardShape = RoundedCornerShape(16.dp)
     val tvFocusModifier = rememberTvContentCardFocusModifier(cardShape, focusRequester, onFocused)
     val rimBorderBrush = rememberCoverRimBorderBrush(isIosStyle)
-    val hasProgressBar = resolvedUiPrefs.cardProgressStyle == CardProgressStyle.BOTTOM_BAR &&
-        (renderModel.progress?.let { it.isValid() && it.percent > 0f } == true)
-    val detailedBottomBadgeOffset = if (hasProgressBar) 2.dp else 0.dp
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -965,23 +896,6 @@ fun KototoroContentCardDetailedList(
                             }
                         } else Modifier,
                     )
-                    .then(
-                        if (sharedTransitionEnabled && sharedTransitionScope != null && animatedVisibilityScope != null) {
-                            with(sharedTransitionScope) {
-                                Modifier.sharedElement(
-                                    rememberSharedContentState(
-                                        key = sharedKey,
-                                    ),
-                                    animatedVisibilityScope = animatedVisibilityScope,
-                                )
-                            }
-                        } else Modifier,
-                    )
-                    .shadow(
-                        elevation = 2.dp,
-                        shape = ContentCoverShape,
-                        clip = false,
-                    )
                     .clip(ContentCoverShape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .border(
@@ -990,80 +904,55 @@ fun KototoroContentCardDetailedList(
                         shape = ContentCoverShape,
                     )
             ) {
-                ContentCardCoverImage(
-                    coverRequest = coverRequest,
-                    contentDescription = renderModel.title,
-                    sharedKey = sharedKey,
-                    retainSnapshot = shouldRetainContentCoverSnapshot(sharedTransitionEnabled),
-                )
-                ContentCardBookSpine(
-                    modifier = Modifier.align(Alignment.CenterStart),
-                    width = 3.5.dp,
-                )
-                val detailedBadgePadding = 4.dp
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesTopLeft,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.TopStart,
-                    cardRadius = ContentCoverCornerRadius,
-                    metrics = badgeMetrics,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = detailedBadgePadding, top = detailedBadgePadding),
-                )
-                ContentCardCornerBadges(
-                    badges = effectiveTopRightBadges,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.TopEnd,
-                    cardRadius = ContentCoverCornerRadius,
-                    metrics = badgeMetrics,
+                        .matchParentSize()
+                        .then(
+                            if (sharedState != null && sharedTransitionScope != null && animatedVisibilityScope != null) {
+                                with(sharedTransitionScope) {
+                                    listCoverElement(sharedKey, animatedVisibilityScope, state = sharedState)
+                                }
+                            } else Modifier,
+                        )
+                        .clip(ContentCoverShape),
+                ) {
+                    ContentCardCoverOrFolderCollage(
+                        context = context,
+                        renderModel = renderModel,
+                        coverRequest = coverRequest,
+                        sharedKey = sharedKey,
+                        sharedTransitionEnabled = sharedTransitionEnabled,
+                    )
+                }
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(end = detailedBadgePadding, top = detailedBadgePadding),
-                )
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesBottomLeft,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.BottomStart,
-                    cardRadius = ContentCoverCornerRadius,
-                    metrics = badgeMetrics,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = detailedBadgePadding, bottom = detailedBadgePadding + detailedBottomBadgeOffset),
-                )
-                ContentCardCornerBadges(
-                    badges = resolvedUiPrefs.badgesBottomRight,
-                    item = renderModel,
-                    sourceMetadata = sourceMetadata,
-                    corner = Alignment.BottomEnd,
-                    cardRadius = ContentCoverCornerRadius,
-                    metrics = badgeMetrics,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = detailedBadgePadding, bottom = detailedBadgePadding + detailedBottomBadgeOffset),
-                )
-                when (resolvedUiPrefs.cardProgressStyle) {
-                    CardProgressStyle.BOTTOM_BAR -> {
-                        if (renderModel.progress != null) {
-                            ContentCardBottomProgressBar(
+                        .matchParentSize()
+                        .listCoverOverlayAlpha(sharedState, sharedKey, glassMotion),
+                ) {
+                    ContentCardCoverBadges(
+                        prefs = resolvedUiPrefs,
+                        item = renderModel,
+                        sourceMetadata = sourceMetadata,
+                        metrics = badgeMetrics,
+                        edgePadding = 4.dp,
+                    )
+                    when (resolvedUiPrefs.cardProgressStyle) {
+                        CardProgressStyle.BOTTOM_BAR -> {
+                            if (renderModel.progress != null) {
+                                ContentCardBottomProgressBar(
+                                    progress = renderModel.progress,
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                )
+                            }
+                        }
+                        CardProgressStyle.CIRCULAR_BADGE -> {
+                            ContentCardCoverProgressIndicator(
                                 progress = renderModel.progress,
-                                modifier = Modifier.align(Alignment.BottomCenter),
+                                hasBottomRightBadge = false,
+                                metrics = badgeMetrics,
+                                modifier = Modifier.align(Alignment.BottomEnd),
                             )
                         }
-                    }
-                    CardProgressStyle.CIRCULAR_BADGE -> {
-                        val hasBottomRightBadge = remember(resolvedUiPrefs.badgesBottomRight, renderModel, sourceMetadata) {
-                            hasVisibleCardBadges(resolvedUiPrefs.badgesBottomRight, renderModel, sourceMetadata)
-                        }
-                        ContentCardCoverProgressIndicator(
-                            progress = renderModel.progress,
-                            hasBottomRightBadge = hasBottomRightBadge,
-                            metrics = badgeMetrics,
-                            modifier = Modifier.align(Alignment.BottomEnd),
-                        )
                     }
                 }
             }
@@ -1084,9 +973,9 @@ fun KototoroContentCardDetailedList(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                if (!renderModel.subtitle.isNullOrBlank()) {
+                if (!subtitle.isNullOrBlank()) {
                     Text(
-                        text = renderModel.subtitle.orEmpty(),
+                        text = subtitle.orEmpty(),
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontWeight = FontWeight.Medium,
                         ),
@@ -1097,16 +986,10 @@ fun KototoroContentCardDetailedList(
                     )
                 }
                 if (!renderModel.supportingText.isNullOrBlank()) {
-                    Text(
+                    SupportingText(
                         text = renderModel.supportingText.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 3.dp)
+                        maxWrappedLines = 2,
+                        modifier = Modifier.padding(top = 3.dp),
                     )
                 }
                 if (renderModel.authorText.isNotBlank()) {
@@ -1176,6 +1059,8 @@ fun hasVisibleCardBadges(
     badges: Set<String>,
     item: ContentCardRenderModel,
     sourceMetadata: ContentCardSourceMetadata? = null,
+    progressStyle: CardProgressStyle = CardProgressStyle.BOTTOM_BAR,
+    corner: ContentCardCorner = ContentCardCorner.TOP_START,
 ): Boolean {
     if (badges.isEmpty()) return false
     val resolvedSource = sourceMetadata?.resolvedSource
@@ -1188,14 +1073,23 @@ fun hasVisibleCardBadges(
         ("counter" in badges && item.counter > 0) ||
         ("score" in badges && !item.scoreText.isNullOrBlank()) ||
         ("pin" in badges && item.isPinned) ||
-        ("nsfw" in badges && item.isNsfw)
+        ("nsfw" in badges && item.isNsfw) ||
+        shouldDrawReadingStatusBadge(item.readingStatus, progressStyle, corner, badges)
 }
 
 fun hasVisibleCardBadges(
     badges: Set<String>,
     item: ContentListModel,
     sourceMetadata: ContentCardSourceMetadata? = null,
-): Boolean = hasVisibleCardBadges(badges, item.toContentCardRenderModel(), sourceMetadata)
+    progressStyle: CardProgressStyle = CardProgressStyle.BOTTOM_BAR,
+    corner: ContentCardCorner = ContentCardCorner.TOP_START,
+): Boolean = hasVisibleCardBadges(
+    badges = badges,
+    item = item.toContentCardRenderModel(),
+    sourceMetadata = sourceMetadata,
+    progressStyle = progressStyle,
+    corner = corner,
+)
 
 @Composable
 fun ContentCardCoverProgressIndicator(
@@ -1248,6 +1142,44 @@ fun ContentCardNsfwBadge(
 )
 
 @Composable
+private fun BoxScope.ContentCardCoverOrFolderCollage(
+    context: android.content.Context,
+    renderModel: ContentCardRenderModel,
+    coverRequest: ImageRequest?,
+    sharedKey: String,
+    sharedTransitionEnabled: Boolean,
+) {
+    val retainSnapshot = shouldRetainContentCoverSnapshot(sharedTransitionEnabled)
+    if (renderModel.folderSize > 0 && renderModel.folderCoverItems.size > 1) {
+        FolderCollageCover(
+            count = renderModel.folderCoverItems.size,
+            modifier = Modifier.matchParentSize(),
+        ) { index ->
+            val coverItem = renderModel.folderCoverItems[index]
+            val itemRequest = rememberContentCoverRequest(
+                context = context,
+                coverUrl = coverItem.coverUrl,
+                manga = coverItem,
+                allowCrossfade = !sharedTransitionEnabled,
+            )
+            ContentCardCoverImage(
+                coverRequest = itemRequest,
+                contentDescription = coverItem.title,
+                sharedKey = "$sharedKey:folder:$index",
+                retainSnapshot = index == 0 && retainSnapshot,
+            )
+        }
+    } else {
+        ContentCardCoverImage(
+            coverRequest = coverRequest,
+            contentDescription = renderModel.title,
+            sharedKey = sharedKey,
+            retainSnapshot = retainSnapshot,
+        )
+    }
+}
+
+@Composable
 private fun BoxScope.ContentCardCoverImage(
     coverRequest: ImageRequest?,
     contentDescription: String,
@@ -1268,6 +1200,7 @@ private fun BoxScope.ContentCardCoverImage(
     }
     AsyncImage(
         model = coverRequest,
+        placeholder = returningCover(sharedKey),
         contentDescription = contentDescription,
         contentScale = ContentScale.Crop,
         modifier = Modifier.matchParentSize(),

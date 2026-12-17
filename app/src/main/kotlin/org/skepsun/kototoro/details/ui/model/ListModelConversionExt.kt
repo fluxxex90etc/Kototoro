@@ -16,6 +16,7 @@ fun ContentChapter.toListItem(
     isDownloaded: Boolean,
     isBookmarked: Boolean,
     isGrid: Boolean,
+    isDimmed: Boolean = !isUnread,
 ): ChapterListItem {
     var flags: Byte = 0
     if (isCurrent) flags = flags or FLAG_CURRENT
@@ -27,5 +28,21 @@ fun ContentChapter.toListItem(
     return ChapterListItem(
         chapter = this,
         flags = flags,
+        isDimmed = isDimmed,
     )
+}
+
+internal fun List<ChapterListItem>.withVideoDownloads(
+    indexedUris: Map<Long, String>,
+    downloadedOnly: Boolean,
+): List<ChapterListItem> {
+    if (indexedUris.isEmpty()) return this
+    return mapNotNull { item ->
+        val uri = indexedUris[item.chapter.id]
+        when {
+            uri != null -> item.copy(flags = item.flags or FLAG_DOWNLOADED, videoStatsUri = uri)
+            downloadedOnly && !item.isDownloaded -> null
+            else -> item
+        }
+    }
 }

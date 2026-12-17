@@ -106,8 +106,12 @@ enum ContentSpace {
 struct SpaceMenu: View {
     var accessibilityID = "space.menu"
     var compact = false
+    /// Replaces the "全部" title of the all-content space (the library reads "全部媒体"); other pages keep "全部".
+    var allTitle: String? = nil
     @AppStorage(ContentSpace.key) private var kind = ""
     @Environment(\.openSpaceSwitcher) private var open
+
+    private var title: String { kind.isEmpty ? allTitle ?? ContentSpace.title(kind) : ContentSpace.title(kind) }
 
     var body: some View {
         Button(action: open) {
@@ -115,7 +119,7 @@ struct SpaceMenu: View {
                 if compact {
                     Image(systemName: ContentSpace.icon(kind))
                 } else {
-                    Text(ContentSpace.title(kind))
+                    Text(title)
                 }
                 if !compact {
                     Image(systemName: "chevron.down")
@@ -126,7 +130,7 @@ struct SpaceMenu: View {
             .frame(minWidth: compact ? 44 : nil, minHeight: 44)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("当前：\(ContentSpace.title(kind))，切换内容空间")
+        .accessibilityLabel("当前：\(title)，切换内容空间")
         .accessibilityIdentifier(accessibilityID)
     }
 }
@@ -214,6 +218,7 @@ private struct ContentSpacePanel: View {
             }
         }
         .accessibilityIdentifier("space.panel")
+        .sensoryFeedback(.selection, trigger: selection)
     }
 
     private func card(_ kind: String) -> some View {
@@ -349,6 +354,7 @@ struct SpaceEmptyView: View {
 
 /// One source with its on/off switch, used by the management tab and extension details.
 struct SourceToggleRow: View {
+    var provider: String? = nil
     let source: IosSource
     @EnvironmentObject private var sources: SourcesModel
     @EnvironmentObject private var library: LibraryModel
@@ -361,13 +367,16 @@ struct SourceToggleRow: View {
                 SourceIcon(runtime: sources.runtime, source: source, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(source.title).lineLimit(1)
+                    if let provider {
+                        Text(provider).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
                     Text([source.kind == "video" ? String(localized: "影视站点") : SourceLanguage.title(source.locale),
                           SourcesView.kindName(source.mediaKind)].joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
         }
-        .accessibilityIdentifier("source.toggle.\(source.name)")
+        .accessibilityIdentifier(provider == nil ? "source.toggle.\(source.name)" : "source.site.toggle.\(source.name)")
         .contextMenu {
             if source.ecosystem != "LOCAL" {
                 Button("迁移此来源的收藏与历史", systemImage: "arrow.triangle.swap") {
@@ -386,14 +395,38 @@ struct SourceToggleRow: View {
 struct SourceGroupHeader: View {
     let title: String
     let members: [IosSource]
+    // The extension details page reuses the header without a disclosure.
+    var disclosure: (key: String, expanded: Binding<Bool>)?
     @EnvironmentObject private var sources: SourcesModel
 
     var body: some View {
         let enabled = members.filter(sources.isEnabled).count
-        HStack {
+        let label = HStack {
             Text(title).lineLimit(1)
             Text("\(enabled)/\(members.count)").monospacedDigit().foregroundStyle(.secondary)
-            Spacer()
+            Spacer(minLength: 0)
+        }
+        HStack {
+            if let disclosure {
+                let expanded = disclosure.expanded.wrappedValue
+                Button {
+                    disclosure.expanded.wrappedValue.toggle()
+                } label: {
+                    HStack {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.forward")
+                            .font(.caption.weight(.semibold)).frame(width: 14)
+                            .accessibilityHidden(true)
+                        label
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(expanded ? Text("收起") : Text("展开"))
+                .accessibilityIdentifier("source.disclosure.\(disclosure.key)")
+            } else {
+                label
+            }
             Menu {
                 Button("全部开启", systemImage: "checkmark.circle") { Task { await sources.setEnabled(members, true) } }
                 Button("全部关闭", systemImage: "circle") { Task { await sources.setEnabled(members, false) } }
@@ -408,6 +441,7 @@ struct SourceGroupHeader: View {
                 Image(systemName: "ellipsis.circle").imageScale(.large)
             }
             .textCase(nil)
+            .accessibilityLabel("批量开关\(title)")
             .accessibilityIdentifier("source.group.\(title)")
         }
     }
@@ -430,8 +464,10 @@ struct SourceTile: View {
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         VStack(spacing: 4) {
             SourceIcon(runtime: runtime, source: source, size: 40)
+                .shadow(color: .black.opacity(0.12), radius: 2.5, y: 1)
                 .padding(.top, 2)
 
             Text(source.title)
@@ -451,8 +487,9 @@ struct SourceTile: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8).padding(.horizontal, 6)
         .frame(height: Self.height(dynamicTypeSize))
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(.background.secondary, in: shape)
+        .overlay { shape.strokeBorder(.primary.opacity(0.06), lineWidth: 0.5) }
+        .contentShape(shape)
     }
 }
 

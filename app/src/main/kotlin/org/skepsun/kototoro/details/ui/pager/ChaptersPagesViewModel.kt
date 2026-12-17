@@ -53,6 +53,7 @@ import org.skepsun.kototoro.download.ui.worker.DownloadTask
 import org.skepsun.kototoro.download.ui.worker.DownloadTaskKind
 import org.skepsun.kototoro.download.ui.worker.DownloadWorker
 import org.skepsun.kototoro.download.ui.worker.ExecutionChapterRef
+import org.skepsun.kototoro.download.ui.worker.VideoDownloadSubtitleSelection
 import org.skepsun.kototoro.reader.translate.data.ChapterTranslationStore
 import org.skepsun.kototoro.reader.translate.data.TranslatedChapters
 import org.skepsun.kototoro.reader.translate.data.resolveChapterTranslationKey
@@ -65,12 +66,13 @@ import org.skepsun.kototoro.core.parser.ContentRepository
 import org.skepsun.kototoro.parsers.model.Content
 import org.skepsun.kototoro.core.model.getContentType
 import org.skepsun.kototoro.parsers.model.ContentType
-import org.skepsun.kototoro.parsers.util.runCatchingCancellable
 
 import org.skepsun.kototoro.parsers.model.ContentState
 import org.skepsun.kototoro.reader.ui.ReaderActivity
 import org.skepsun.kototoro.reader.ui.ReaderState
 import org.skepsun.kototoro.reader.ui.ReaderViewModel
+import org.skepsun.kototoro.video.domain.VideoCandidate
+import org.skepsun.kototoro.video.domain.resolveDownloadVideoCandidate
 import org.skepsun.kototoro.video.domain.resolveVideoCandidates
 import org.skepsun.kototoro.video.ui.VideoPlayerActivity
 import org.skepsun.kototoro.video.ui.VideoChaptersViewModel
@@ -92,10 +94,20 @@ abstract class ChaptersPagesViewModel(
     val mangaDetails = MutableStateFlow<ContentDetails?>(null)
     val readingState = MutableStateFlow<ReaderState?>(null)
 
-    /** Furthest chapter ever read (0 when not recorded); unlike [readingState] it does not follow reopened chapters. */
+    /** Furthest chapter in saved history, or 0 when unavailable. */
     val furthestReadChapterId = MutableStateFlow(0L)
 
-    data class QualityProbeResult(val snapshot: Set<Long>, val qualities: List<String>)
+    data class VideoSubtitleOption(val key: String, val label: String)
+
+    data class QualityProbeResult(
+        val snapshot: Set<Long>,
+        val qualities: List<String>,
+        val subtitlesByQuality: Map<String?, List<VideoSubtitleOption>> = emptyMap(),
+        val defaultQuality: String? = null,
+        /** The probed episode, not a promise that the other episodes have the same streams. */
+        val episodeTitle: String? = null,
+        val measureBatchSample: (suspend (String?) -> Unit)? = null,
+    )
     val onShowVideoQualityDialog = MutableEventFlow<QualityProbeResult>()
 
     /** Sizes of the quality options of the open quality dialog, keyed by option title; filled in as they are measured. */
@@ -135,6 +147,12 @@ abstract class ChaptersPagesViewModel(
         scope = viewModelScope + Dispatchers.Default,
         key = AppSettings.KEY_HIDE_READ_CHAPTERS,
         valueProducer = { isHideReadChapters },
+    )
+
+    val isKeepReadChaptersDimmed = settings.observeAsStateFlow(
+        scope = viewModelScope + Dispatchers.Default,
+        key = AppSettings.KEY_KEEP_READ_CHAPTERS_DIMMED,
+        valueProducer = { keepReadChaptersDimmed },
     )
 
     val isMergeRepeatedChapters = settings.observeAsStateFlow(
@@ -310,8 +328,8 @@ abstract class ChaptersPagesViewModel(
 
     private val baseChaptersFlow = combine(
         chapterSourceDetails,
-        combine(readingState, furthestReadChapterId) { state, furthest ->
-            ReadMarks(current = state?.chapterId ?: 0L, furthest = furthest)
+        combine(readingState, furthestReadChapterId, isKeepReadChaptersDimmed) { state, furthest, keepDimmed ->
+            ReadMarks(current = state?.chapterId ?: 0L, furthest = furthest, keepDimmed = keepDimmed)
         }.distinctUntilChanged(),
         selectedBranch,
         newChaptersCount,
@@ -336,6 +354,7 @@ abstract class ChaptersPagesViewModel(
                         isGrid = grid,
                         isDownloadedOnly = downloadedOnly,
                         shareProgressAcrossBranches = true,
+                        keepReadChaptersDimmed = marks.keepDimmed,
                     )
                 }
             } else {
@@ -347,6 +366,7 @@ abstract class ChaptersPagesViewModel(
                     bookmarks = bookmarks,
                     isGrid = grid,
                     isDownloadedOnly = downloadedOnly,
+                    keepReadChaptersDimmed = marks.keepDimmed,
                 )
             }
         } else {
@@ -358,13 +378,17 @@ abstract class ChaptersPagesViewModel(
                 bookmarks = bookmarks,
                 isGrid = grid,
                 isDownloadedOnly = downloadedOnly,
+                keepReadChaptersDimmed = marks.keepDimmed,
             )
         }
-        expandEpubChaptersIfNeeded(baseChapters)
+        baseChapters
+    }.combine(downloadInvalidation) { chapters, _ ->
+        // Reread the index when a download changes, even if the source list is unchanged.
+        expandEpubChaptersIfNeeded(chapters)
     }
 
     val chapters = combine(
-        combine(baseChaptersFlow, downloadInvalidation, translatedChaptersFlow) { list, _, translated ->
+        combine(baseChaptersFlow, translatedChaptersFlow) { list, translated ->
             if (translated.isEmpty) {
                 list
             } else {
@@ -389,8 +413,7 @@ abstract class ChaptersPagesViewModel(
         isMergeRepeatedChapters,
         chaptersQuery,
     ) { list, reversed, hideReadChapters, mergeRepeatedChapters, query ->
-        val ordered = if (reversed) list.asReversed() else list
-        val filtered = if (hideReadChapters) ordered.filterReadBeforeCurrent() else ordered
+        val filtered = list.hideReadAndOrder(hideRead = hideReadChapters, reversed = reversed)
         val merged = if (mergeRepeatedChapters) filtered.mergeRepeated() else filtered
         merged.filterSearch(query)
     }.stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, emptyList())
@@ -468,6 +491,10 @@ abstract class ChaptersPagesViewModel(
 
     fun setHideReadChapters(newValue: Boolean) {
         settings.isHideReadChapters = newValue
+    }
+
+    fun setKeepReadChaptersDimmed(newValue: Boolean) {
+        settings.keepReadChaptersDimmed = newValue
     }
 
     fun setMergeRepeatedChapters(newValue: Boolean) {
@@ -549,25 +576,41 @@ abstract class ChaptersPagesViewModel(
     fun probeAndDownload(snapshot: Set<Long>) {
         launchJob(Dispatchers.Default) {
             val manga = mangaDetails.value?.toContent() ?: return@launchJob
-            if (manga.source.getContentType() != ContentType.VIDEO) return@launchJob
+            val type = manga.source.getContentType()
+            if (type != ContentType.VIDEO && type != ContentType.HENTAI_VIDEO) return@launchJob
 
             val chapterId = snapshot.firstOrNull() ?: return@launchJob
             val chapter = chapters.value.find { it.chapter.id == chapterId }?.chapter ?: return@launchJob
             val repo = mangaRepositoryFactory.create(manga.source)
 
-            val options = runCatchingCancellable {
-                repo.resolveVideoCandidates(chapter)
-                    .filter { it.title.trim().isNotEmpty() }
-                    .distinctBy { it.title.trim() }
-            }.getOrNull().orEmpty()
-
             videoQualitySizeJob?.cancel()
             videoQualitySizes.value = emptyMap()
-            // An empty list falls back to the default flow without a specific quality.
-            onShowVideoQualityDialog.call(QualityProbeResult(snapshot, options.map { it.title.trim() }))
-            if (options.isNotEmpty()) {
+            // A failure reaches the error snackbar (which can offer to solve a challenge) and an empty result
+            // gets its own message: offering a lone "Default" here would only queue a download that fails (#920).
+            val candidates = repo.resolveVideoCandidates(chapter)
+            if (candidates.isEmpty()) {
+                onShowMessage.call(R.string.video_download_no_streams)
+                return@launchJob
+            }
+            val preview = videoDownloadPreview(
+                snapshot, chapter.title, candidates, settings.preferredDownloadVideoQuality,
+            ) { candidate ->
+                if (candidate.title.trim() !in videoQualitySizes.value) {
+                    withContext(Dispatchers.IO) {
+                        videoQualitySizeProber.measureEach(listOf(candidate)) { title, size ->
+                            videoQualitySizes.update { it + (title to size) }
+                        }
+                    }
+                }
+            }
+            onShowVideoQualityDialog.call(preview)
+            if (snapshot.size > 1) return@launchJob
+            val measuredCandidates = candidates
+                .filter { it.title.isNotBlank() || preview.defaultQuality == "" }
+                .distinctBy { it.title.trim() }
+            if (measuredCandidates.isNotEmpty()) {
                 videoQualitySizeJob = viewModelScope.launch(Dispatchers.IO) {
-                    videoQualitySizeProber.measureEach(options) { title, size ->
+                    videoQualitySizeProber.measureEach(measuredCandidates) { title, size ->
                         videoQualitySizes.update { it + (title to size) }
                     }
                 }
@@ -575,7 +618,12 @@ abstract class ChaptersPagesViewModel(
         }
     }
 
-    fun download(snapshot: Set<Long>, isMeteredNetworkAllowed: Boolean, preferredQuality: String? = null) {
+    fun download(
+        snapshot: Set<Long>,
+        isMeteredNetworkAllowed: Boolean,
+        preferredQuality: String? = null,
+        videoSubtitleSelection: String? = null,
+    ) {
         val manga = mangaDetails.value?.toContent() ?: return
         val items = chapters.value.filter { it.chapter.id in snapshot }
 
@@ -590,6 +638,7 @@ abstract class ChaptersPagesViewModel(
                 format = null,
                 allowMeteredNetwork = isMeteredNetworkAllowed,
                 preferredQuality = preferredQuality,
+                videoSubtitleSelection = videoSubtitleSelection,
         )
         launchJob(Dispatchers.Default) {
             downloadScheduler.schedule(setOf(manga to task))
@@ -726,18 +775,6 @@ abstract class ChaptersPagesViewModel(
         return filter { it.contains(query) }
     }
 
-    private fun List<ChapterListItem>.filterReadBeforeCurrent(): List<ChapterListItem> {
-        val currentIndex = indexOfFirst { it.isCurrent }
-        if (currentIndex <= 0) {
-            return this
-        }
-        return filterIndexed { index, item ->
-            index >= currentIndex || item.isUnread || item.isCurrent
-        }
-    }
-
-
-
     protected open suspend fun onDownloadComplete(downloadedContent: LocalContent?) {
         mangaDetails.update { interactor.updateLocal(it, downloadedContent) }
     }
@@ -749,6 +786,24 @@ abstract class ChaptersPagesViewModel(
 
     }
 
+}
+
+/**
+ * Applies "hide read chapters" and then the list direction. The receiver must be in reading order:
+ * "read before the current chapter" is judged by position, so filtering an already reversed list
+ * would keep every earlier chapter.
+ */
+internal fun List<ChapterListItem>.hideReadAndOrder(
+    hideRead: Boolean,
+    reversed: Boolean,
+): List<ChapterListItem> {
+    val currentIndex = if (hideRead) indexOfFirst { it.isCurrent } else -1
+    val visible = if (currentIndex <= 0) {
+        this
+    } else {
+        filterIndexed { index, item -> index >= currentIndex || item.isUnread || item.isCurrent }
+    }
+    return if (reversed) visible.asReversed() else visible
 }
 
 internal fun List<ChapterListItem>.mergeRepeated(): List<ChapterListItem> {
@@ -771,7 +826,7 @@ internal fun List<ChapterListItem>.mergeRepeated(): List<ChapterListItem> {
         if (groupList.size == 1) {
             groupList.first()
         } else {
-            groupList.maxWithOrNull(
+            groupList.firstOrNull { it.isCurrent } ?: groupList.maxWithOrNull(
                 compareBy<ChapterListItem> { it.chapter.uploadDate }
                     .thenBy { it.isDownloaded }
                     .thenBy { it.chapter.scanlator?.isNotBlank() == true }
@@ -781,4 +836,36 @@ internal fun List<ChapterListItem>.mergeRepeated(): List<ChapterListItem> {
     }
 }
 
-private data class ReadMarks(val current: Long, val furthest: Long)
+private data class ReadMarks(val current: Long, val furthest: Long, val keepDimmed: Boolean)
+
+/** Only the selected sample is resolved here. The worker re-applies these preferences to each episode. */
+internal fun videoDownloadPreview(
+    snapshot: Set<Long>,
+    episodeTitle: String?,
+    candidates: List<VideoCandidate>,
+    globalPreferences: String,
+    measureSample: suspend (VideoCandidate) -> Unit,
+): ChaptersPagesViewModel.QualityProbeResult {
+    val qualities = candidates.map { it.title.trim() }.filter(String::isNotBlank).distinct()
+    val streams = (listOf<String?>(null) + qualities).associateWith { quality ->
+        resolveDownloadVideoCandidate(candidates, quality, globalPreferences)
+    }
+    return ChaptersPagesViewModel.QualityProbeResult(
+        snapshot = snapshot,
+        qualities = qualities,
+        defaultQuality = streams[null]?.title?.trim(),
+        episodeTitle = episodeTitle,
+        measureBatchSample = if (snapshot.size > 1) {
+            { quality -> streams[quality]?.let { measureSample(it) } }
+        } else {
+            null
+        },
+        subtitlesByQuality = streams.mapValues { (_, stream) ->
+            stream?.subtitleTracks.orEmpty().mapNotNull { track ->
+                if (track.uri == null) return@mapNotNull null
+                val key = VideoDownloadSubtitleSelection.key(track.languageTag, track.label) ?: return@mapNotNull null
+                ChaptersPagesViewModel.VideoSubtitleOption(key, track.label.ifBlank { track.languageTag.orEmpty() })
+            }.distinctBy { it.key }
+        },
+    )
+}

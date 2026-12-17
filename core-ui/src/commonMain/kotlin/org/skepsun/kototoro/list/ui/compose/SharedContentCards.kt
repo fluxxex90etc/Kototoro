@@ -46,11 +46,14 @@ fun ContentPosterCard(
     isSelected: Boolean = false,
     isHighlighted: Boolean = false,
     compactOverlay: Boolean = false,
-    gridScale: Float = 1f,
     cellContentPadding: PaddingValues = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
     focusModifier: Modifier = Modifier,
     coverModifier: Modifier = Modifier,
+    coverElementModifier: Modifier = Modifier,
+    overlayModifier: Modifier = Modifier,
     caption: String? = null,
+    titleBottomInset: androidx.compose.ui.unit.Dp = 0.dp,
+    isFolder: Boolean = false,
     overlays: @Composable BoxScope.() -> Unit = {},
     progress: @Composable BoxScope.() -> Unit = {},
 ) {
@@ -61,7 +64,9 @@ fun ContentPosterCard(
         TabletPosterCover(model.title, style, rimBorderBrush, cover,
             modifier = Modifier.fillMaxWidth().aspectRatio(style.itemWidth.value / style.posterHeight.value)
                 .then(coverModifier),
-            compactOverlay = compactOverlay, gridScale = gridScale,
+            compactOverlay = compactOverlay, titleBottomInset = titleBottomInset, isFolder = isFolder,
+            coverElementModifier = coverElementModifier,
+            overlayModifier = overlayModifier,
             overlays = {
                 if (isSelected) {
                     Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.primary.copy(alpha = .4f)))
@@ -72,11 +77,13 @@ fun ContentPosterCard(
                 overlays()
             }, progress = progress)
         if (!compactOverlay) {
-            val fontSize = resolveGridTitleFontSize(gridScale)
+            // Medium, not SemiBold: under the cover the title is a caption and should not outweigh the art.
+            // The 6dp gap stays well under the grid's row spacing, so the title reads as this cover's.
+            val fontSize = posterTitleFontSize(style)
             Text(model.title, style = MaterialTheme.typography.labelLarge.copy(fontSize = fontSize,
-                lineHeight = (fontSize.value + 4f).sp, fontWeight = FontWeight.SemiBold),
+                lineHeight = (fontSize.value + 4f).sp, fontWeight = FontWeight.Medium),
                 color = MaterialTheme.colorScheme.onSurface, minLines = 2, maxLines = 2,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
             if (!model.supportingText.isNullOrBlank()) {
                 Text(model.supportingText, style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp,
                     lineHeight = 14.sp), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
@@ -123,15 +130,29 @@ fun ContentCompactCard(
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 3.dp))
-                if (!model.supportingText.isNullOrBlank()) Text(model.supportingText,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                if (!model.supportingText.isNullOrBlank()) SupportingText(model.supportingText, maxWrappedLines = 1,
                     modifier = Modifier.padding(top = 3.dp))
                 status()
             }
         }
         HorizontalDivider(Modifier.padding(start = 78.dp), thickness = .5.dp,
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .25f))
+    }
+}
+
+/**
+ * A list row's supporting text. Text with explicit line breaks gets one line each, truncated on its own, so a long
+ * first line cannot wrap over the next; a single paragraph wraps up to [maxWrappedLines].
+ */
+@Composable
+fun SupportingText(text: String, maxWrappedLines: Int, modifier: Modifier = Modifier) {
+    val lines = text.split('\n')
+    Column(modifier) {
+        lines.forEach { line ->
+            Text(line, style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (lines.size > 1) 1 else maxWrappedLines, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

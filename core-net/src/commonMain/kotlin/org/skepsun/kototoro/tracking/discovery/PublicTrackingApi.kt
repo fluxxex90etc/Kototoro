@@ -7,6 +7,10 @@ import io.ktor.client.request.prepareGet
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -16,16 +20,34 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonArray
 
 /** IDs match Android's persisted ScrobblerService IDs. No account or list writes are performed here. */
-enum class PublicTrackingSite(val id: Int, val title: String, val pageSize: Int = 20) {
+enum class PublicTrackingSite(
+    val id: Int,
+    val title: String,
+    val pageSize: Int = 20,
+    val supportsAccount: Boolean = true,
+    val supportsCharts: Boolean = true,
+) {
     SHIKIMORI(1, "Shikimori"), ANILIST(2, "AniList"), MAL(3, "MyAnimeList"),
-    KITSU(4, "Kitsu"), BANGUMI(5, "Bangumi", 10), MANGAUPDATES(6, "MangaUpdates"), SIMKL(7, "SIMKL", 10);
+    KITSU(4, "Kitsu"), BANGUMI(5, "Bangumi", 10), MANGAUPDATES(6, "MangaUpdates"), SIMKL(7, "SIMKL", 10),
+    MANGABAKA(8, "MangaBaka", supportsCharts = false), TMDB(9, "TMDB"), DOUBAN(10, "豆瓣", supportsAccount = false);
+
+    /**
+     * Whether a connected account keeps watched/read progress. TMDB accounts only hold a watchlist and ratings, so
+     * progress edits and automatic progress sync do not apply there.
+     */
+    val supportsProgress: Boolean get() = supportsAccount && this != TMDB
 
     fun supportsCalendar(kind: String): Boolean = kind == "VIDEO" && this in
         listOf(BANGUMI, ANILIST, SHIKIMORI, SIMKL)
 
+    fun supportsBookTrends(kind: String): Boolean = this == ANILIST && kind in listOf("MANGA", "NOVEL")
+
+    /** Dated single-volume releases; Bangumi's manga and novel categories are connected. */
+    fun supportsBookReleases(kind: String): Boolean = this == BANGUMI && kind in listOf("MANGA", "NOVEL")
+
     fun supports(kind: String): Boolean = kind in listOf("MANGA", "NOVEL", "VIDEO") && when (this) {
-        MANGAUPDATES -> kind != "VIDEO"
-        SIMKL -> kind == "VIDEO"
+        MANGAUPDATES, MANGABAKA -> kind != "VIDEO"
+        SIMKL, TMDB -> kind == "VIDEO"
         else -> true
     }
 }
@@ -51,7 +73,21 @@ data class TrackingMetadata(
     val url: String,
     val mediaKind: String,
     val remoteType: String? = null,
+    /** The site's calendar date of the release (yyyy-MM-dd, no time zone), when it states a complete one. */
+    val releaseDate: String? = null,
+    /** The series a single volume belongs to; null when unknown or the work stands alone. */
+    val seriesId: Long? = null,
+    /** Optional title logo / wordmark artwork URL (e.g. TMDB `images.logos`). */
+    val logoUrl: String? = null,
 )
+
+/**
+ * One page of a catalog. [hasMore] comes from the size of the site's own page, before entries of another media kind
+ * or without identity are dropped, so a filtered page (even an empty one) does not end the list early.
+ */
+data class TrackingPage(val items: List<TrackingMetadata>, val hasMore: Boolean) {
+    internal fun filter(predicate: (TrackingMetadata) -> Boolean) = copy(items = items.filter(predicate))
+}
 
 /** Platform-independent discovery, parsing and media identity. The platform owns the HTTP engine. */
 class PublicTrackingApi(
@@ -62,8 +98,64 @@ class PublicTrackingApi(
     private val bangumi = BangumiDiscoveryApi(client)
     private val additional = AdditionalTrackingApi(client, clientIds)
     private val supplements = TrackingSupplementApi(client, clientIds, ::catalogItem, bangumiBaseUrl)
+    private val entityProfiles = TrackingEntityProfileApi(client, ::catalogItem, bangumiBaseUrl)
+    private val bangumiSections = BangumiSections(bangumi, bangumiBaseUrl) { json, kind -> bangumiItem(json, kind) }
+    private val anilistSections = AniListSections(additional.http) { json, kind -> anilistItem(json, kind) }
+    private val malSections = MalSections(additional.http, additional::mal)
+    private val kitsuSections = KitsuSections(additional.http) { json, kind ->
+        kitsuItem(json, if (kind == "VIDEO") "anime" else "manga", kind)
+    }
+    private val shikimoriSections = ShikimoriSections(additional.http, additional::shikimori)
+    private val mangaUpdatesSections = MangaUpdatesSections(additional.http, additional::mangaUpdates)
+    private val simklSections = SimklSections(additional.http, additional::simkl) { type, page ->
+        additional.videos("", type, page)
+    }
+    private val tmdbSections = TmdbSections(client, clientIds)
+    private val doubanSections = DoubanSections(client)
+    private val mangaBaka = MangaBakaCatalog(client)
+    private val community = TrackingCommunityApi(client, ::catalogItem) { kind, page ->
+        doubanSections.browse(kind, popular = true, page = page)
+    }
 
-    /** Calendar is a finite, weekday-specific anime feed; it cannot be requested for a book space. */
+    /** Whether [sectionPage] serves [sectionId] for the site and media kind ([TrackingSectionIds.supported]). */
+    fun supportsSection(site: PublicTrackingSite, mediaKind: String, sectionId: String): Boolean =
+        sectionId in TrackingSectionIds.supported(site, mediaKind)
+
+    /**
+     * One page of a site's native section. [TrackingPage.hasMore] follows the site's raw page, so a page emptied by
+     * filtering (media kind, status, release date) does not end the list. Calendars need [TrackingQuery.day] and, for
+     * Bangumi's weekly schedule, [TrackingQuery.weekday]; windows counted back from today need [TrackingQuery.date].
+     */
+    suspend fun sectionPage(site: PublicTrackingSite, mediaKind: String, query: TrackingQuery): TrackingPage {
+        require(supportsSection(site, mediaKind, query.sectionId)) { "此网站不支持该栏目" }
+        val id = query.sectionId
+        return when {
+            id == TrackingSectionIds.CALENDAR_MOVIES -> {
+                val day = requireNotNull(query.day) { "缺少日期" }
+                if (query.page > 1) return TrackingPage(emptyList(), hasMore = false)
+                TrackingPage(additional.calendar(site, day, "movies", query.page).distinctBy { it.remoteId }, false)
+            }
+            TrackingSectionIds.isCalendar(id) -> return recommendationsPage(site, mediaKind, id,
+                // Only Bangumi's schedule is per weekday; the others read the exact day boundaries.
+                if (site == PublicTrackingSite.BANGUMI) query.weekday else query.weekday.coerceIn(1, 7),
+                query.page, query.day)
+            id == TrackingSectionIds.POPULAR || id == TrackingSectionIds.RATING ->
+                browsePage(site, mediaKind, id == TrackingSectionIds.POPULAR, query.page)
+            else -> when (site) {
+                PublicTrackingSite.BANGUMI -> bangumiSections.page(mediaKind, query)
+                PublicTrackingSite.ANILIST -> anilistSections.page(mediaKind, query)
+                PublicTrackingSite.MAL -> malSections.page(mediaKind, query)
+                PublicTrackingSite.KITSU -> kitsuSections.page(mediaKind, query)
+                PublicTrackingSite.SHIKIMORI -> shikimoriSections.page(mediaKind, query)
+                PublicTrackingSite.MANGAUPDATES -> mangaUpdatesSections.page(mediaKind, query)
+                PublicTrackingSite.SIMKL -> simklSections.page(query)
+                PublicTrackingSite.TMDB -> tmdbSections.page(query)
+                PublicTrackingSite.DOUBAN -> doubanSections.page(mediaKind, query)
+                PublicTrackingSite.MANGABAKA -> error("此网站不支持该栏目")
+            }
+        }.valid(mediaKind).let { page -> page.copy(items = page.items.distinctBy { it.remoteId }) }
+    }
+
     suspend fun recommendations(
         site: PublicTrackingSite,
         mediaKind: String,
@@ -71,27 +163,97 @@ class PublicTrackingApi(
         weekday: Int,
         page: Int,
         day: TrackingScheduleDay? = null,
-    ): List<TrackingMetadata> {
+    ): List<TrackingMetadata> = recommendationsPage(site, mediaKind, category, weekday, page, day).items
+
+    /** Calendar is a finite, weekday-specific anime feed; it cannot be requested for a book space. */
+    suspend fun recommendationsPage(
+        site: PublicTrackingSite,
+        mediaKind: String,
+        category: String,
+        weekday: Int,
+        page: Int,
+        day: TrackingScheduleDay? = null,
+    ): TrackingPage {
         require(page > 0 && site.supports(mediaKind))
         if (category.startsWith("calendar")) {
             require(site.supportsCalendar(mediaKind) && weekday in 1..7)
             require(category == "calendar" || (site == PublicTrackingSite.SIMKL && category == "calendar_tv"))
-            if (page > 1) return emptyList()
+            if (page > 1) return TrackingPage(emptyList(), hasMore = false)
             val items = when (site) {
                 PublicTrackingSite.BANGUMI -> {
                     Json.parseToJsonElement(bangumi.calendar(bangumiBaseUrl)).jsonArray
                         .map { it.jsonObject }.filter { it.obj("weekday").int("id") == weekday }
                         .flatMap { it.array("items") }.map { it.jsonObject }.filter { it.int("type") == 2 }
-                        .map { bangumiItem(it, "VIDEO", false) }
+                        .map { bangumiItem(it, "VIDEO") }
                 }
                 PublicTrackingSite.ANILIST -> anilistCalendar(requireNotNull(day))
-                else -> additional.calendar(site, requireNotNull(day), category == "calendar_tv", page)
+                else -> additional.calendar(site, requireNotNull(day),
+                    if (category == "calendar_tv") "tv" else "anime", page)
             }
-            return items.filter { it.remoteId > 0 && it.title.isNotBlank() && it.mediaKind == mediaKind }
-                .distinctBy { it.remoteId }
+            return TrackingPage(items.filter { it.remoteId > 0 && it.title.isNotBlank() && it.mediaKind == mediaKind }
+                .distinctBy { it.remoteId }, hasMore = false)
         }
         require(category == "popular" || category == "rating")
-        return browse(site, mediaKind, category == "popular", page).filter { it.mediaKind == mediaKind }
+        return browsePage(site, mediaKind, category == "popular", page).filter { it.mediaKind == mediaKind }
+    }
+
+    /** AniList counts related activity in the past hour. Zero activity is not evidence of a trend. */
+    suspend fun bookTrends(site: PublicTrackingSite, kind: String): List<TrackingMetadata> {
+        if (!site.supportsBookTrends(kind)) return emptyList()
+        val format = anilistFormat(kind)
+        return anilist("""query { Page(perPage: 20) {
+            media(type: MANGA, isAdult: false, sort: TRENDING_DESC$format) {
+                $ANILIST_SEARCH_FIELDS trending coverImage { extraLarge }
+            } } }""").obj("Page").array("media")
+            .map { it.jsonObject }
+            .filter {
+                val format = it.text("format")
+                val matchesKind = if (kind == "NOVEL") format == "NOVEL" else format in listOf("MANGA", "ONE_SHOT")
+                it.text("type") == "MANGA" && matchesKind && (it.int("trending") ?: 0) > 0
+            }
+            .map { anilistItem(it, kind) }
+            .filter { it.remoteId > 0 && it.title.isNotBlank() && it.coverUrl != null }
+            .distinctBy { it.remoteId }
+    }
+
+    /**
+     * Bangumi's manga or novels released within [since]..[today] (both yyyy-MM-dd), newest first, at most [limit], each
+     * with the series it belongs to. One search request ranked by collections, so a busy window keeps its most
+     * collected works; undated, adult and coverless entries are left out. [onPartial] receives them before their
+     * series are looked up, and a work whose series cannot be read keeps a null [TrackingMetadata.seriesId].
+     */
+    suspend fun bookReleases(
+        site: PublicTrackingSite,
+        mediaKind: String,
+        since: String,
+        today: String,
+        limit: Int = BOOK_RELEASE_LIMIT,
+        onPartial: (suspend (List<TrackingMetadata>) -> Unit)? = null,
+    ): List<TrackingMetadata> {
+        if (!site.supportsBookReleases(mediaKind) || limit <= 0) return emptyList()
+        require(isCalendarDate(since) && isCalendarDate(today) && since <= today) { "无效的发售日期范围" }
+        val releases = bangumiSections.recentReleases(mediaKind, since, today)
+            .filter { it.remoteId > 0 && it.title.isNotBlank() && it.coverUrl != null && it.mediaKind == mediaKind }
+            .distinctBy { it.remoteId }
+            .take(limit)
+        // The volumes show at once; their series (one request each) follow.
+        onPartial?.invoke(releases)
+        return releases.chunked(SERIES_LOOKUPS).flatMap { batch ->
+            coroutineScope {
+                batch.map { async { it.copy(seriesId = bangumiSeries(it.remoteId)) } }.awaitAll()
+            }
+        }
+    }
+
+    private suspend fun bangumiSeries(id: Long): Long? = try {
+        Json.parseToJsonElement(bangumi.relatedSubjects(id, bangumiBaseUrl)).jsonArray
+            .map { it.jsonObject }
+            .firstOrNull { it.text("relation") == "系列" && it.int("type") == 1 }
+            ?.long("id")?.takeIf { it > 0 }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
     private suspend fun anilistCalendar(day: TrackingScheduleDay): List<TrackingMetadata> {
@@ -102,17 +264,53 @@ class PublicTrackingApi(
             val data = anilist("""query { Page(page: $page, perPage: 50) {
                 pageInfo { hasNextPage }
                 airingSchedules(airingAt_greater: ${day.start - 1}, airingAt_lesser: ${day.end},
-                sort: TIME) { media { $ANILIST_SEARCH_FIELDS } } } }""").obj("Page")
-            result += data.array("airingSchedules").map { anilistItem(it.jsonObject.obj("media"), "VIDEO", false) }
+                sort: TIME) { airingAt media { $ANILIST_SEARCH_FIELDS coverImage { extraLarge } } } } }""").obj("Page")
+            result += data.array("airingSchedules").map { it.jsonObject }
+                .filter { (it.long("airingAt") ?: Long.MIN_VALUE) in day.start until day.end }
+                .map { anilistItem(it.obj("media"), "VIDEO") }
             page++
         } while (data.obj("pageInfo").text("hasNextPage") == "true")
         return result
     }
 
-    suspend fun supplement(site: PublicTrackingSite, id: Long, kind: String): TrackingSupplement {
+    suspend fun supplement(
+        site: PublicTrackingSite,
+        id: Long,
+        kind: String,
+        remoteType: String? = null,
+    ): TrackingSupplement {
         require(id > 0 && site.supports(kind))
-        return supplements.load(site, id, kind)
+        return when (site) {
+            PublicTrackingSite.TMDB -> tmdbSections.supplement(id)
+            PublicTrackingSite.DOUBAN -> doubanSections.supplement(id, kind, remoteType)
+            else -> supplements.load(site, id, kind)
+        }
     }
+
+    /** Optional person data does not block or replace the work's metadata, reviews, or episode list. */
+    suspend fun entityRails(site: PublicTrackingSite, id: Long, kind: String): TrackingSupplement {
+        require(id > 0 && site.supports(kind))
+        val rails = entityProfiles.rails(site, id, kind)
+        return TrackingSupplement(characters = rails.characters, staff = rails.staff)
+    }
+
+    suspend fun entityProfile(site: PublicTrackingSite, kind: TrackingEntityKind, id: Long): TrackingEntityProfile? =
+        if (site == PublicTrackingSite.TMDB && kind == TrackingEntityKind.PERSON) {
+            require(id > 0)
+            if (id > Int.MAX_VALUE) null else tmdbSections.personProfile(id.toInt())
+        } else {
+            entityProfiles.load(site, kind, id)
+        }
+
+    fun supportsCommunity(site: PublicTrackingSite, mediaKind: String): Boolean =
+        community.supports(site, mediaKind)
+
+    suspend fun communityFeed(
+        site: PublicTrackingSite,
+        mediaKind: String,
+        kind: String = TrackingCommunityKinds.REVIEW,
+        page: Int = 1,
+    ): TrackingCommunityPage = community.feed(site, mediaKind, kind, page)
 
     internal fun catalogItem(site: PublicTrackingSite, json: JsonObject, kind: String): TrackingMetadata = when (site) {
         PublicTrackingSite.BANGUMI -> bangumiItem(json, kind)
@@ -121,26 +319,37 @@ class PublicTrackingApi(
         else -> additional.catalogItem(site, json, kind)
     }
 
+    /** A TMDB movie (`isTv = false`) or show row, with the shared movie/TV identity encoding; null without identity. */
+    internal fun tmdbItem(json: JsonObject, isTv: Boolean): TrackingMetadata? = tmdbSections.toMetadata(json, isTv)
+
     suspend fun search(
         site: PublicTrackingSite,
         query: String,
         mediaKind: String,
         page: Int = 1,
-    ): List<TrackingMetadata> {
+    ): List<TrackingMetadata> = searchPage(site, query, mediaKind, page).items
+
+    suspend fun searchPage(
+        site: PublicTrackingSite,
+        query: String,
+        mediaKind: String,
+        page: Int = 1,
+    ): TrackingPage {
         require(page > 0)
         require(site.supports(mediaKind)) { "此网站不支持该作品类型" }
         val text = query.trim()
-        if (text.isEmpty()) return emptyList()
+        if (text.isEmpty()) return TrackingPage(emptyList(), hasMore = false)
         val anime = mediaKind == "VIDEO"
         return when (site) {
-            PublicTrackingSite.BANGUMI -> parse(bangumi.search(text, (page - 1) * 10, anime, bangumiBaseUrl))
-                .array("data").map { bangumiItem(it.jsonObject, mediaKind, fullCover = false) }
+            PublicTrackingSite.BANGUMI -> sitePage(site,
+                parse(bangumi.search(text, (page - 1) * site.pageSize, anime, bangumiBaseUrl)).array("data"),
+            ) { bangumiItem(it, mediaKind, fullCover = false) }
             PublicTrackingSite.ANILIST -> {
-                val format = if (mediaKind == "NOVEL") ", format: NOVEL" else ""
+                val format = anilistFormat(mediaKind)
                 val data = anilist("""query { Page(page: $page, perPage: 20) {
                     media(type: ${if (anime) "ANIME" else "MANGA"}, search: ${JsonPrimitive(text)},
                     sort: SEARCH_MATCH$format) { $ANILIST_SEARCH_FIELDS } } }""")
-                data.obj("Page").array("media").map { anilistItem(it.jsonObject, mediaKind, fullCover = false) }
+                sitePage(site, data.obj("Page").array("media")) { anilistItem(it, mediaKind, fullCover = false) }
             }
             PublicTrackingSite.KITSU -> {
                 val type = if (anime) "anime" else "manga"
@@ -151,10 +360,13 @@ class PublicTrackingApi(
                     url.parameters.append("page[limit]", "20")
                     url.parameters.append("page[offset]", ((page - 1) * 20).toString())
                 }.execute { parse(it.bodyAsText()) }
-                data.array("data").map { kitsuItem(it.jsonObject, type, mediaKind, fullCover = false) }
+                sitePage(site, data.array("data")) { kitsuItem(it, type, mediaKind, fullCover = false) }
             }
+            PublicTrackingSite.TMDB -> tmdbSections.search(text, page)
+            PublicTrackingSite.DOUBAN -> doubanSections.search(text, mediaKind, page)
+            PublicTrackingSite.MANGABAKA -> mangaBaka.search(text, mediaKind, page)
             else -> additional.search(site, text, mediaKind, page)
-        }.filter { it.remoteId > 0 && it.title.isNotBlank() }
+        }.filter { it.remoteId > 0 && it.title.isNotBlank() && it.mediaKind == mediaKind }
     }
 
     suspend fun details(site: PublicTrackingSite, id: Long, mediaKind: String, remoteType: String = "anime"): TrackingMetadata {
@@ -174,6 +386,9 @@ class PublicTrackingApi(
                     it.jsonObject.takeIf { item -> item.text("type") == "categories" }?.obj("attributes")?.text("title")
                 })
             }
+            PublicTrackingSite.TMDB -> tmdbSections.details(id)
+            PublicTrackingSite.DOUBAN -> doubanSections.details(id, mediaKind, remoteType)
+            PublicTrackingSite.MANGABAKA -> mangaBaka.details(id, mediaKind)
             else -> additional.details(site, id, mediaKind, remoteType)
         }
         require(item.remoteId == id && item.title.isNotBlank()) { "追踪网站返回了无效的作品详情" }
@@ -181,9 +396,15 @@ class PublicTrackingApi(
     }
 
     suspend fun videos(query: String, remoteType: String, page: Int): List<TrackingMetadata> =
+        videosPage(query, remoteType, page).items
+
+    suspend fun videosPage(query: String, remoteType: String, page: Int): TrackingPage =
         additional.videos(query, remoteType, page)
 
-    suspend fun browse(site: PublicTrackingSite, mediaKind: String, popular: Boolean, page: Int): List<TrackingMetadata> {
+    suspend fun browse(site: PublicTrackingSite, mediaKind: String, popular: Boolean, page: Int): List<TrackingMetadata> =
+        browsePage(site, mediaKind, popular, page).items
+
+    suspend fun browsePage(site: PublicTrackingSite, mediaKind: String, popular: Boolean, page: Int): TrackingPage {
         require(page > 0 && site.supports(mediaKind))
         val anime = mediaKind == "VIDEO"
         return when (site) {
@@ -203,39 +424,43 @@ class PublicTrackingApi(
                         }),
                     )).toString())
                 }.execute { parse(it.bodyAsText()) }
-                data.array("data").map { bangumiItem(it.jsonObject, mediaKind, false) }
+                sitePage(site, data.array("data")) { bangumiItem(it, mediaKind, false) }
             }
             PublicTrackingSite.ANILIST -> {
-                val format = if (mediaKind == "NOVEL") ", format: NOVEL" else ""
-                anilist("""query { Page(page: $page, perPage: 20) {
+                val format = anilistFormat(mediaKind)
+                val data = anilist("""query { Page(page: $page, perPage: 20) {
                     media(type: ${if (anime) "ANIME" else "MANGA"},
                     sort: ${if (popular) "POPULARITY_DESC" else "SCORE_DESC"}$format) { $ANILIST_SEARCH_FIELDS } } }""")
-                    .obj("Page").array("media").map { anilistItem(it.jsonObject, mediaKind, false) }
+                sitePage(site, data.obj("Page").array("media")) { anilistItem(it, mediaKind, false) }
             }
             PublicTrackingSite.KITSU -> {
                 val type = if (anime) "anime" else "manga"
-                client.prepareGet("https://kitsu.io/api/edge/$type") {
+                val data = client.prepareGet("https://kitsu.io/api/edge/$type") {
                     expectSuccess = true
                     url.parameters.append("sort", if (popular) "popularityRank" else "ratingRank")
                     if (mediaKind == "NOVEL") url.parameters.append("filter[subtype]", "novel")
                     url.parameters.append("page[limit]", "20")
                     url.parameters.append("page[offset]", ((page - 1) * 20).toString())
-                }.execute { parse(it.bodyAsText()) }.array("data")
-                    .map { kitsuItem(it.jsonObject, type, mediaKind, false) }
+                }.execute { parse(it.bodyAsText()) }
+                sitePage(site, data.array("data")) { kitsuItem(it, type, mediaKind, false) }
             }
+            PublicTrackingSite.TMDB -> tmdbSections.browse(popular, page)
+            PublicTrackingSite.DOUBAN -> doubanSections.browse(mediaKind, popular, page)
+            PublicTrackingSite.MANGABAKA -> TrackingPage(emptyList(), false)
             else -> additional.browse(site, mediaKind, popular, page)
         }.filter { it.remoteId > 0 && it.title.isNotBlank() }
     }
 
-    private suspend fun anilist(query: String): JsonObject {
-        val result = client.preparePost("https://graphql.anilist.co") {
-            expectSuccess = true
-            header("Content-Type", "application/json")
-            setBody(JsonObject(mapOf("query" to JsonPrimitive(query))).toString())
-        }.execute { parse(it.bodyAsText()) }
-        check(result.array("errors").isEmpty()) { "AniList 请求失败，请稍后重试" }
-        return result["data"] as? JsonObject ?: error("AniList 返回了无效的数据")
+    private fun sitePage(site: PublicTrackingSite, rows: JsonArray, item: (JsonObject) -> TrackingMetadata) =
+        TrackingPage(rows.map { item(it.jsonObject) }, hasMore = rows.size >= site.pageSize)
+
+    private fun anilistFormat(kind: String): String = when (kind) {
+        "NOVEL" -> ", format: NOVEL"
+        "MANGA" -> ", format_in: [MANGA, ONE_SHOT]"
+        else -> ""
     }
+
+    private suspend fun anilist(query: String): JsonObject = additional.http.anilist(query)
 
     private fun bangumiItem(json: JsonObject, kind: String, fullCover: Boolean = true): TrackingMetadata {
         val id = json.long("id") ?: 0
@@ -250,17 +475,21 @@ class PublicTrackingApi(
             else -> emptyList()
         } }
         return TrackingMetadata(5, id, json.text("name_cn") ?: original.orEmpty(), listOfNotNull(original),
-            (if (fullCover) images.text("large") else images.text("medium"))
-                ?: images.text("common") ?: images.text("large"),
+            ((if (fullCover) images.text("large") else images.text("medium"))
+                ?: images.text("common") ?: images.text("large") ?: images.text("medium"))
+                ?.let { if (it.startsWith("http://lain.bgm.tv/")) "https://" + it.removePrefix("http://") else it },
             cleanTrackingDescription(json.text("summary")), json.obj("rating").float("score"),
             tags = json.array("tags").mapNotNull { it.jsonObject.text("name") }, authors = info.distinct(),
             year = json.text("date")?.take(4)?.toIntOrNull(), totalChapters = json.int("eps")?.takeIf { it > 0 },
-            url = "https://bgm.tv/subject/$id", mediaKind = if (json.int("type") == 2) "VIDEO" else kind)
+            url = "https://bgm.tv/subject/$id", mediaKind = if (json.int("type") == 2) "VIDEO" else kind,
+            releaseDate = json.text("date")?.takeIf(::isCalendarDate))
     }
 
     private fun anilistItem(json: JsonObject, kind: String, fullCover: Boolean = true): TrackingMetadata {
         val title = json.obj("title")
         val cover = json.obj("coverImage")
+        val startDate = json.obj("startDate")
+        val releaseDate = formatFuzzyDate(startDate.int("year"), startDate.int("month"), startDate.int("day"))
         return TrackingMetadata(2, json.long("id") ?: 0,
             title.text("userPreferred") ?: title.text("romaji") ?: title.text("native").orEmpty(),
             listOfNotNull(title.text("native"), title.text("english")),
@@ -271,14 +500,21 @@ class PublicTrackingApi(
                 val role = it.text("role").orEmpty()
                 role.contains("Story") || role.contains("Art") || role == "Original Creator" || role == "Director"
             }?.obj("node")?.obj("name")?.text("full") }.distinct(),
-            json.obj("startDate").int("year"), json.int(if (kind == "VIDEO") "episodes" else "chapters"),
+            startDate.int("year"), json.int(if (kind == "VIDEO") "episodes" else "chapters"),
             json.text("siteUrl")
                 ?: "https://anilist.co/${if (kind == "VIDEO") "anime" else "manga"}/${json.long("id")}",
             when {
                 json.text("type") == "ANIME" -> "VIDEO"
                 json.text("format") == "NOVEL" -> "NOVEL"
                 else -> "MANGA"
-            })
+            },
+            releaseDate = releaseDate)
+    }
+
+    private fun formatFuzzyDate(year: Int?, month: Int?, day: Int?): String? {
+        if (year == null || month == null || day == null) return null
+        val value = "${year.toString().padStart(4, '0')}-${month.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}"
+        return value.takeIf { TrackingDates.isDate(it) }
     }
 
     private fun kitsuItem(json: JsonObject, type: String, kind: String, fullCover: Boolean = true): TrackingMetadata {
@@ -301,6 +537,7 @@ class PublicTrackingApi(
             })
     }
 
+    private fun isCalendarDate(value: String) = CALENDAR_DATE.matches(value)
     private fun parse(text: String) = Json.parseToJsonElement(text).jsonObject
     private fun JsonObject.obj(key: String) = this[key] as? JsonObject ?: JsonObject(emptyMap())
     private fun JsonObject.array(key: String) = this[key] as? JsonArray ?: JsonArray(emptyList())
@@ -309,10 +546,16 @@ class PublicTrackingApi(
     private fun JsonObject.int(key: String) = text(key)?.toIntOrNull()
     private fun JsonObject.float(key: String) = text(key)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0 }
 
-    private companion object {
-        const val ANILIST_SEARCH_FIELDS = """id type format title { userPreferred romaji native english }
+    companion object {
+        /** Newest volumes whose series are looked up; enough to fill the lead even on a bulk release day. */
+        const val BOOK_RELEASE_LIMIT = 24
+        private const val BOOK_RELEASE_PAGE = 50
+        private const val SERIES_LOOKUPS = 4
+        private val CALENDAR_DATE = Regex("[1-9]\\d{3}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])")
+
+        private const val ANILIST_SEARCH_FIELDS = """id type format title { userPreferred romaji native english }
             coverImage { medium large } siteUrl meanScore"""
-        const val ANILIST_FIELDS = """id type format title { userPreferred romaji native english }
+        private const val ANILIST_FIELDS = """id type format title { userPreferred romaji native english }
             coverImage { extraLarge large } description(asHtml: false) siteUrl meanScore genres
             startDate { year } episodes chapters staff(perPage: 25) { edges { role node { name { full } } } }"""
     }

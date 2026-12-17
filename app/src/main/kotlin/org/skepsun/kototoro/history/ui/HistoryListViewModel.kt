@@ -2,6 +2,8 @@ package org.skepsun.kototoro.history.ui
 
 import org.skepsun.kototoro.list.ui.ListDisplaySection
 import android.content.Context
+import android.text.format.DateFormat
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -51,6 +53,7 @@ import org.skepsun.kototoro.list.domain.ContentListMapper
 import org.skepsun.kototoro.list.domain.QuickFilterListener
 import org.skepsun.kototoro.list.domain.ReadingProgress
 import org.skepsun.kototoro.list.ui.ContentListViewModel
+import org.skepsun.kototoro.list.ui.model.CollapsibleListHeader
 import org.skepsun.kototoro.list.ui.model.EmptyState
 import org.skepsun.kototoro.list.ui.model.InfoModel
 import org.skepsun.kototoro.list.ui.model.ListHeader
@@ -59,11 +62,18 @@ import org.skepsun.kototoro.list.ui.model.LoadingState
 import org.skepsun.kototoro.list.ui.model.toErrorState
 import org.skepsun.kototoro.parsers.model.Content
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import org.skepsun.kototoro.history.domain.HistoryCalendarDate
+import org.skepsun.kototoro.history.domain.HistoryPeriodGroup
+import org.skepsun.kototoro.history.domain.historyPeriodGroup
 import javax.inject.Inject
 import org.skepsun.kototoro.local.data.LocalStorageChanges
 import org.skepsun.kototoro.local.domain.model.LocalContent
 import kotlinx.coroutines.flow.SharedFlow
 import org.skepsun.kototoro.core.jsonsource.SourceGroupManager
+import org.skepsun.kototoro.explore.data.SourcePreset
 import org.skepsun.kototoro.explore.ui.model.BrowseGroupTab
 import org.skepsun.kototoro.explore.ui.model.SourceTag
 import org.skepsun.kototoro.core.model.isNsfw
@@ -85,6 +95,37 @@ import org.skepsun.kototoro.search.domain.LibrarySearchQueries
 import org.skepsun.kototoro.search.domain.LibrarySearchScope
 
 private const val PAGE_SIZE = 32
+private const val KEY_COLLAPSED_GROUPS = "history_collapsed_groups"
+private const val KEY_BYPASSED_SOURCE_PRESET = "history_bypassed_source_preset"
+
+internal data class HistorySourcePresetFilter(
+    val preset: SourcePreset? = null,
+    val bypassedPresetId: Long? = null,
+) {
+    val sources: Set<String>? get() = preset?.takeUnless { it.id == bypassedPresetId }?.sources
+    val isBypassed: Boolean get() = preset != null && preset.id == bypassedPresetId
+}
+
+/** The History header's note about the language preset; only exists while the preset hides something. */
+data class HistorySourcePresetNotice(
+    val presetTitle: String,
+    val hiddenCount: Int,
+    val isBypassed: Boolean,
+)
+
+/**
+ * The language preset narrows History like every library page, but it is picked in the overflow menu
+ * (or fixed in settings when its filter is hidden), so nothing on the page shows that it hides entries,
+ * while "Continue reading" still opens them. Say so only when it hides at least one entry.
+ */
+internal fun historySourcePresetNotice(
+    rows: List<org.skepsun.kototoro.history.domain.library.HistoryCardEntry>,
+    filter: HistorySourcePresetFilter,
+): HistorySourcePresetNotice? {
+    val preset = filter.preset ?: return null
+    val hidden = rows.count { it.sourceName !in preset.sources }
+    return if (hidden == 0) null else HistorySourcePresetNotice(preset.title, hidden, filter.isBypassed)
+}
 
 /**
  * Gate for the history page's secondary header read. [dashboard] is subscribed once, when
@@ -117,7 +158,7 @@ private data class HistoryUiParams(
     val incognito: Boolean,
     val groupTab: BrowseGroupTab,
     val sourceTags: Set<SourceTag>,
-    val preset: org.skepsun.kototoro.explore.data.SourcePreset?,
+    val presetSources: Set<String>?,
     val spaceId: SpaceId?,
     val query: String,
 )
@@ -140,6 +181,7 @@ class HistoryListViewModel @Inject constructor(
     private val historyCardMapper: org.skepsun.kototoro.history.domain.library.HistoryCardMapper,
     private val spaceContentPolicy: org.skepsun.kototoro.space.domain.SpaceContentPolicy,
     private val librarySearchQueries: LibrarySearchQueries,
+    private val savedStateHandle: SavedStateHandle,
     spaceBrowseScope: SpaceBrowseScope,
 ) : ContentListViewModel(settings, dataRepository, localStorageChanges), QuickFilterListener, SpaceBindableViewModel {
     private val spaceBinding = spaceBrowseScope.createBinding(viewModelScope + Dispatchers.Default)
@@ -225,6 +267,29 @@ class HistoryListViewModel @Inject constructor(
 
     fun clearLibraryQuery() = librarySearchQueries.clear(LibrarySearchScope.HISTORY)
 
+    private val bypassedPresetId = savedStateHandle.getStateFlow<Long?>(KEY_BYPASSED_SOURCE_PRESET, null)
+
+    internal val sourcePresetFilter = combine(
+        settings.observeAsFlow(AppSettings.KEY_ACTIVE_SOURCE_PRESET_ID) { activeSourcePresetId }
+            .flatMapLatest { id ->
+                if (id == -1L) flowOf(null)
+                else sourcePresetsRepository.observe(id)
+            },
+        bypassedPresetId,
+        ::HistorySourcePresetFilter,
+    ).stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, HistorySourcePresetFilter())
+
+    internal val sourcePresetNotice: StateFlow<HistorySourcePresetNotice?> =
+        combine(historySnapshot, sourcePresetFilter) { snapshot, filter ->
+            historySourcePresetNotice(snapshot.rows, filter)
+        }.distinctUntilChanged()
+            .stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, null)
+
+    fun toggleSourcePresetForHistory() {
+        val filter = sourcePresetFilter.value
+        savedStateHandle[KEY_BYPASSED_SOURCE_PRESET] = if (filter.isBypassed) null else filter.preset?.id
+    }
+
     private val uiParams = combine(
         sortOrder,
         quickFilter.appliedOptions,
@@ -233,11 +298,7 @@ class HistoryListViewModel @Inject constructor(
         settings.observeAsFlow(AppSettings.KEY_INCOGNITO_MODE) { isIncognitoModeEnabled },
         this.currentGroupTab,
         this.currentSourceTags,
-        settings.observeAsFlow(AppSettings.KEY_ACTIVE_SOURCE_PRESET_ID) { activeSourcePresetId }
-            .flatMapLatest { id ->
-                if (id == -1L) flowOf(null)
-                else sourcePresetsRepository.observe(id)
-            },
+        sourcePresetFilter.map { it.sources }.distinctUntilChanged(),
         settings.observeAsFlow(AppSettings.KEY_DISABLE_NSFW) { isNsfwContentDisabled },
         activeSpaceScope,
         libraryQuery,
@@ -249,7 +310,8 @@ class HistoryListViewModel @Inject constructor(
         val incognito = values[4] as Boolean
         val groupTab = values[5] as BrowseGroupTab
         val sourceTags = values[6] as Set<SourceTag>
-        val preset = values[7] as? org.skepsun.kototoro.explore.data.SourcePreset
+        @Suppress("UNCHECKED_CAST")
+        val presetSources = values[7] as Set<String>?
         val skipNsfw = values[8] as Boolean
         val spaceId = values[9] as? SpaceId
         HistoryUiParams(
@@ -261,7 +323,7 @@ class HistoryListViewModel @Inject constructor(
             incognito = incognito,
             groupTab = groupTab,
             sourceTags = sourceTags,
-            preset = preset,
+            presetSources = presetSources,
             spaceId = spaceId,
             query = values[10] as String,
         )
@@ -294,7 +356,7 @@ class HistoryListViewModel @Inject constructor(
                     excludedNsfw = settings.isHistoryExcludeNsfw || params.effectiveFilters != params.filters,
                     groupTab = params.groupTab,
                     sourceTags = params.sourceTags,
-                    presetSources = params.preset?.sources?.toSet(),
+                    presetSources = params.presetSources,
                     space = space,
                     query = params.query,
                 ),
@@ -308,6 +370,22 @@ class HistoryListViewModel @Inject constructor(
             org.skepsun.kototoro.history.domain.library.HistoryCardEntry::uiId,
         )
 
+    /** What the date labels depend on besides the data; refreshed when the page resumes. */
+    private val dateEnvironment = MutableStateFlow(currentDateEnvironment())
+
+    private val collapsedGroups: StateFlow<ArrayList<String>> =
+        savedStateHandle.getStateFlow(KEY_COLLAPSED_GROUPS, ArrayList())
+
+    private val listing: StateFlow<HistoryListing?> = combine(
+        derivedRows,
+        uiParams,
+        settings.observeAsFlow(AppSettings.KEY_PROGRESS_INDICATORS) { progressIndicatorMode },
+        hasAnyHistory,
+        dateEnvironment,
+    ) { rows, params, progressMode, hasAnyHistory, _ ->
+        buildListing(rows, params, progressMode, hasAnyHistory)
+    }.stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, null)
+
     /**
      * The one and only history list: derived rows mapped to cards, with the
      * order-aware date headers (grouping on) and the incognito banner. The
@@ -315,14 +393,33 @@ class HistoryListViewModel @Inject constructor(
      * is gone; the snapshot store is Room-invalidation driven, so refreshes
      * are implicit.
      */
-    override val content: StateFlow<List<ListModel>> = combine(
-        derivedRows,
-        uiParams,
-        settings.observeAsFlow(AppSettings.KEY_PROGRESS_INDICATORS) { progressIndicatorMode },
-        hasAnyHistory,
-    ) { rows, params, progressMode, hasAnyHistory ->
-        buildStaticContent(rows, params, progressMode, hasAnyHistory)
+    override val content: StateFlow<List<ListModel>> = combine(listing, collapsedGroups) { listing, collapsed ->
+        listing?.toListModels(collapsed.toSet()) ?: listOf(LoadingState)
     }.stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, listOf(LoadingState))
+
+    /** Every card of the current result, including those inside folded groups. */
+    val allCards: StateFlow<List<ContentListModel>> = listing
+        .map { it?.cards.orEmpty() }
+        .stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, emptyList())
+
+    fun toggleGroup(groupId: String) {
+        val current = collapsedGroups.value
+        savedStateHandle[KEY_COLLAPSED_GROUPS] = ArrayList(
+            if (groupId in current) current - groupId else current + groupId,
+        )
+    }
+
+    /** Picks up a new day, time zone, locale or 12/24 h setting. */
+    fun refreshDateEnvironment() {
+        dateEnvironment.value = currentDateEnvironment()
+    }
+
+    private fun currentDateEnvironment() = listOf(
+        LocalDate.now(),
+        ZoneId.systemDefault(),
+        DateFormat.is24HourFormat(appContext),
+        appContext.resources.configuration.locales,
+    )
 
     /**
      * Reading statistics summary shown at the top of the history page. Secondary to the
@@ -361,6 +458,7 @@ class HistoryListViewModel @Inject constructor(
      */
     fun resetFilters() {
         clearFilter()
+        sourcePresetFilter.value.preset?.let { savedStateHandle[KEY_BYPASSED_SOURCE_PRESET] = it.id }
         // Not GlobalFavoritesState.resetFilters: that also drops the favourites
         // page's own quick filter.
         globalFavoritesState.clearSourceTags()
@@ -417,21 +515,23 @@ class HistoryListViewModel @Inject constructor(
 
     /**
      * Builds the static history list: quick-filter chip, incognito banner, the
-     * order-aware headers (grouping on), the cards, and the empty states.
+     * order-aware groups (grouping on) with their cards, and the empty states.
      */
-    private suspend fun buildStaticContent(
+    private suspend fun buildListing(
         rows: List<org.skepsun.kototoro.history.domain.library.HistoryCardEntry>,
         params: HistoryUiParams,
         progressMode: org.skepsun.kototoro.core.prefs.ProgressIndicatorMode,
         hasAnyHistory: Boolean,
-    ): List<ListModel> {
+    ): HistoryListing {
         if (rows.isEmpty()) {
             val isNarrowed = params.filters.isNotEmpty() || params.groupTab != BrowseGroupTab.All ||
-                params.sourceTags.isNotEmpty() || params.query.isNotEmpty()
+                params.sourceTags.isNotEmpty() || params.query.isNotEmpty() || params.presetSources != null
             val kind = historyEmptyStateKind(hasAnyHistory = hasAnyHistory, isNarrowed = isNarrowed)
-            return listOfNotNull(
-                quickFilter.filterItem(params.filters),
-                getEmptyState(kind),
+            return HistoryListing(
+                listOfNotNull(
+                    quickFilter.filterItem(params.filters),
+                    getEmptyState(kind),
+                ),
             )
         }
         val cards = historyCardMapper.map(
@@ -441,34 +541,82 @@ class HistoryListViewModel @Inject constructor(
                 progressMode = progressMode,
             ),
         )
-        val result = ArrayList<ListModel>(cards.size + 8)
-        quickFilter.filterItem(params.filters)?.let(result::add)
+        val leading = ArrayList<ListModel>(2)
+        quickFilter.filterItem(params.filters)?.let(leading::add)
         if (params.incognito) {
-            result += InfoModel(
+            leading += InfoModel(
                 key = AppSettings.KEY_INCOGNITO_MODE,
                 title = R.string.incognito_mode,
                 text = R.string.incognito_mode_hint,
                 icon = R.drawable.ic_incognito,
             )
         }
-        if (params.grouped) {
-            var prevHeader: ListHeader? = null
-            val headers = HashMap<Long, ListHeader?>(cards.size)
-            for (row in rows) {
-                headers[row.uiId] = headerFor(row, params.order)
-            }
-            for (card in cards) {
-                val header = headers[card.id]
-                if (header != prevHeader) {
-                    header?.let(result::add)
-                    prevHeader = header
-                }
-                result += card
-            }
-        } else {
-            result.addAll(cards)
+        val sections = when {
+            !params.grouped -> listOf(HistorySection(header = null, cards = cards))
+            params.order == ListSortOrder.LAST_READ ||
+                params.order == ListSortOrder.LONG_AGO_READ -> periodSections(rows, cards, params.query.isEmpty())
+
+            else -> headerSections(rows, cards, params.order)
         }
-        return result
+        return HistoryListing(leading, sections)
+    }
+
+    /** Foldable periods of the reading time. A text search keeps them open so that no match stays hidden. */
+    private fun periodSections(
+        rows: List<org.skepsun.kototoro.history.domain.library.HistoryCardEntry>,
+        cards: List<ContentListModel>,
+        isCollapsible: Boolean,
+    ): List<HistorySection> {
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone).toCalendarDate()
+        val updatedAt = rows.associate { it.uiId to it.updatedAt }
+        return cards.groupBy { card ->
+            val date = updatedAt[card.id]?.takeIf { it > 0L }
+                ?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDate().toCalendarDate() }
+            historyPeriodGroup(date, today)
+        }.map { (group, groupCards) ->
+            HistorySection(
+                header = CollapsibleListHeader(
+                    text = periodTitle(group),
+                    isCollapsible = isCollapsible,
+                    groupId = group.id,
+                ),
+                cards = groupCards,
+            )
+        }
+    }
+
+    private fun periodTitle(group: HistoryPeriodGroup): String = when (group) {
+        HistoryPeriodGroup.LastSevenDays -> appContext.getString(R.string.history_group_last_7_days)
+        is HistoryPeriodGroup.ThisMonth -> appContext.getString(R.string.this_month)
+        is HistoryPeriodGroup.Month -> formatPeriod(LocalDate.of(group.year, group.month, 1), "LLLL")
+        is HistoryPeriodGroup.Year -> formatPeriod(LocalDate.of(group.year, 1, 1), "y")
+        HistoryPeriodGroup.Unknown -> appContext.getString(R.string.unknown)
+    }
+
+    private fun formatPeriod(date: LocalDate, skeleton: String): String {
+        val locale = appContext.resources.configuration.locales[0]
+        return DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, skeleton), locale).format(date)
+    }
+
+    private fun LocalDate.toCalendarDate() = HistoryCalendarDate(toEpochDay(), year, monthValue)
+
+    /** The other orders keep their fixed headers. */
+    private fun headerSections(
+        rows: List<org.skepsun.kototoro.history.domain.library.HistoryCardEntry>,
+        cards: List<ContentListModel>,
+        order: ListSortOrder,
+    ): List<HistorySection> {
+        val headers = rows.associate { it.uiId to headerFor(it, order) }
+        val sections = ArrayList<HistorySection>()
+        var start = 0
+        for (index in 1..cards.size) {
+            if (index == cards.size || headers[cards[index].id] != headers[cards[start].id]) {
+                sections += HistorySection(headers[cards[start].id], cards.subList(start, index))
+                start = index
+            }
+        }
+        return sections
     }
 
     /** The order-aware group header of one row (null when the order has none). */
@@ -476,10 +624,9 @@ class HistoryListViewModel @Inject constructor(
         row: org.skepsun.kototoro.history.domain.library.HistoryCardEntry,
         order: ListSortOrder,
     ): ListHeader? = when (order) {
+        // Grouped into foldable periods instead.
         ListSortOrder.LAST_READ,
-        ListSortOrder.LONG_AGO_READ -> calculateTimeAgo(java.time.Instant.ofEpochMilli(row.updatedAt))?.let {
-            ListHeader(it)
-        } ?: ListHeader(R.string.unknown)
+        ListSortOrder.LONG_AGO_READ -> null
 
         ListSortOrder.OLDEST,
         ListSortOrder.NEWEST -> calculateTimeAgo(java.time.Instant.ofEpochMilli(row.createdAt))?.let {
@@ -500,6 +647,8 @@ class HistoryListViewModel @Inject constructor(
         ListSortOrder.ALPHABETIC_REVERSE,
         ListSortOrder.RELEVANCE,
         ListSortOrder.NEW_CHAPTERS,
+        ListSortOrder.UNREAD_CHAPTERS,
+        ListSortOrder.UNREAD_CHAPTERS_ASC,
         ListSortOrder.UPDATED,
         ListSortOrder.RATING,
         ListSortOrder.MANUAL -> null

@@ -19,6 +19,68 @@ extension XCUIApplication {
         }
     }
 
+    /// Browse → 内容源: the installed sources, one tap behind the browse home's toolbar. A resumed work's cover is
+    /// closed first, as it would hide the browse page.
+    func openSourceCatalog(file: StaticString = #filePath, line: UInt = #line) {
+        mainTab("浏览").tap()
+        if navigationBars.buttons["关闭"].exists { navigationBars.buttons["关闭"].tap() }
+        if navigationBars["内容源"].exists { return }
+        let entry = buttons["browse.sources"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 30), debugDescription, file: file, line: line)
+        entry.tap()
+        XCTAssertTrue(navigationBars["内容源"].waitForExistence(timeout: 10), debugDescription, file: file, line: line)
+    }
+
+    /// Browse home → a section's “全部” (`browse.hero.all` the lead's section, `browse.site.all` the first rail
+    /// below the lead, `browse.site.all.<sectionId>` subsequent rails),
+    /// scrolling the lazy home until the entry is materialized and can be tapped.
+    func openBrowseSection(_ identifier: String, file: StaticString = #filePath, line: UInt = #line) {
+        mainTab("浏览").tap()
+        showSiteBrowse(file: file, line: line)
+        let entry = buttons[identifier]
+        if !entry.waitForExistence(timeout: identifier == "browse.hero.all" ? 30 : 8) {
+            for _ in 0..<12 where !entry.exists { swipeUp() }
+        }
+        XCTAssertTrue(entry.waitForExistence(timeout: 20), debugDescription, file: file, line: line)
+        for _ in 0..<10 where !entry.isHittable { swipeUp() }
+        entry.tap()
+    }
+
+    /// Browse → the Kototoro entry of the site menu → the “为你推荐” section's “全部”, the full suggestions page.
+    func openSuggestions(file: StaticString = #filePath, line: UInt = #line) {
+        showLocalBrowse(file: file, line: line)
+        let entry = buttons["local.suggestions.all"]
+        if !entry.waitForExistence(timeout: 8) {
+            for _ in 0..<12 where !entry.exists { swipeUp() }
+        }
+        XCTAssertTrue(entry.waitForExistence(timeout: 20), debugDescription, file: file, line: line)
+        for _ in 0..<10 where !entry.isHittable { swipeUp() }
+        entry.tap()
+    }
+
+    /// Browse with the site menu on a tracking site, when an earlier step left it on Kototoro's own page.
+    func showSiteBrowse(site: String = "Bangumi", file: StaticString = #filePath, line: UInt = #line) {
+        let menu = buttons["browse.site"]
+        guard menu.waitForExistence(timeout: 30), menu.label.contains("Kototoro") else { return }
+        menu.tap()
+        let item = buttons[site]
+        XCTAssertTrue(item.waitForExistence(timeout: 10), debugDescription, file: file, line: line)
+        item.tap()
+    }
+
+    /// Browse with the site menu set to Kototoro's own page (reading, library, community), not a tracking site.
+    func showLocalBrowse(file: StaticString = #filePath, line: UInt = #line) {
+        mainTab("浏览").tap()
+        let menu = buttons["browse.site"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 30), debugDescription, file: file, line: line)
+        if !(menu.label.contains("Kototoro")) {
+            menu.tap()
+            let item = buttons["Kototoro"]
+            XCTAssertTrue(item.waitForExistence(timeout: 10), debugDescription, file: file, line: line)
+            item.tap()
+        }
+    }
+
     /// Records → Bookmarks → the notes overview of every work.
     func openNotes(file: StaticString = #filePath, line: UInt = #line) {
         mainTab("记录").tap()
@@ -33,6 +95,63 @@ extension XCUIApplication {
     /// All record kinds stay on the same timeline.
     func selectRecordsFilter(_ filter: String) {
         buttons["timeline.filter.\(filter)"].tap()
+    }
+
+    /// Titles of the library More menu's actions. On iOS 27 the items of a SwiftUI `Menu` reach the
+    /// accessibility tree with their label only (the `accessibilityIdentifier` is dropped), so they are
+    /// matched by identifier or by this title.
+    private static let libraryMenuTitles = [
+        "category.add": "新建分类",
+        "category.manage": "管理分类",
+        "library.select": "选择",
+        "library.migrate": "换源 / 迁移",
+        "library.linkTracker": "批量关联追踪网站",
+        "library.duplicates": "查找重复",
+    ]
+
+    /// An action of the open library More menu, found by identifier or by its title.
+    func libraryMenuItem(_ identifier: String) -> XCUIElement {
+        guard let title = Self.libraryMenuTitles[identifier] else { return buttons[identifier] }
+        return buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", identifier, title)).firstMatch
+    }
+
+    /// The app launches on 浏览 (the first tab); this selects 作品库 and waits for its toolbar.
+    @discardableResult
+    func openLibraryTab(file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let tab = mainTab("作品库")
+        XCTAssertTrue(tab.waitForExistence(timeout: 30), debugDescription, file: file, line: line)
+        if !tab.isSelected { tab.tap() }
+        let more = buttons["library.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 30), debugDescription, file: file, line: line)
+        return more
+    }
+
+    /// Opens an action nested inside the library's top-right More menu (e.g. category.add / category.manage),
+    /// selecting the library tab first since the app launches on 浏览.
+    /// Actions stay disabled while the library loads; the menu shows the state it opened with, so it is
+    /// closed and reopened until the action is enabled.
+    func openLibraryMenuItem(_ identifier: String, file: StaticString = #filePath, line: UInt = #line) {
+        let more = openLibraryTab(file: file, line: line)
+        XCTAssertTrue(more.waitForExistence(timeout: 30), debugDescription, file: file, line: line)
+        let item = libraryMenuItem(identifier)
+        let deadline = Date().addingTimeInterval(30)
+        while true {
+            more.tap()
+            XCTAssertTrue(item.waitForExistence(timeout: 10), debugDescription, file: file, line: line)
+            if item.isEnabled || Date() >= deadline { break }
+            more.tap()
+            XCTAssertTrue(item.waitForNonExistence(timeout: 5), debugDescription, file: file, line: line)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        XCTAssertTrue(item.isEnabled, debugDescription, file: file, line: line)
+        item.tap()
+    }
+
+    /// The source search on a tracking work's page, before a source work is known.
+    func trackingSourceSearch(timeout: TimeInterval = 15) -> XCUIElement {
+        let search = buttons["tracking.searchWork"]
+        _ = search.waitForExistence(timeout: timeout)
+        return search
     }
 
     /// Reading stays in the header until it scrolls away, then moves to the native toolbar.
@@ -137,4 +256,14 @@ func synthesizeTouches(_ touches: [SyntheticTouch], file: StaticString = #filePa
     let (synthesize, synthesizeSel) = method(recordClass, "synthesizeWithError:", as: Synthesize.self)
     XCTAssertTrue(synthesize(record, synthesizeSel, &error), "\(error.map(String.init(describing:)) ?? "")",
                   file: file, line: line)
+}
+
+extension XCUIApplication {
+    /// The management page's native segmented control (源 / 扩展 / 仓库), which swaps the list in place.
+    func openManagementTab(_ title: String, file: StaticString = #filePath, line: UInt = #line) {
+        let tabs = segmentedControls["repository.tabs"]
+        XCTAssertTrue(tabs.waitForExistence(timeout: 30), debugDescription, file: file, line: line)
+        tabs.buttons[title].tap()
+        XCTAssertTrue(tabs.buttons[title].isSelected, debugDescription, file: file, line: line)
+    }
 }

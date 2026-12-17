@@ -93,7 +93,7 @@ class SharedContentCardsTest {
                             ContentCompactCard(ContentCardPresentation(9, "很长的标题".repeat(20), "作者", "来源"), {}, {},
                                 cover = { Box(Modifier.size(48.dp, 72.dp).background(Color.Blue)) },
                                 isSelected = true,
-                                status = { ContentCardBottomProgressBar(.4f, false, Modifier.testTag("progress")) })
+                                status = { ContentCardBottomProgressBar(.4f, Modifier.testTag("progress")) })
                         }
                     }
                 }
@@ -108,6 +108,42 @@ class SharedContentCardsTest {
                     image.encodeToData()?.use { Files.write(report, it.bytes) }
                 }
             }
+        }
+    }
+
+    @Test
+    fun `folder poster preserves cover bounds and renders collage tiles`() {
+        val colors = listOf(Color.Red, Color.Green, Color.Blue, Color.Yellow)
+        for (count in listOf(1, 2, 3, 4)) runDesktopComposeUiTest(width = 200, height = 320) {
+            var coverBounds = Rect.Zero
+            val width = 112.dp
+            val height = 168.dp
+            setContent {
+                DesktopTheme(DesktopAppearance.LIGHT) {
+                    ContentPosterCard(
+                        ContentCardPresentation(100L + count, "文件夹 $count", supportingText = "$count 部作品"),
+                        CompactPosterCardStyle(width, height, 12.dp),
+                        rememberCoverRimBorderBrush(false),
+                        onClick = {},
+                        onLongClick = {},
+                        isFolder = true,
+                        cover = {
+                            FolderCollageCover(count, Modifier.matchParentSize()) { index ->
+                                Box(Modifier.matchParentSize().background(colors[index]).testTag("collage-tile:$index"))
+                            }
+                        },
+                        modifier = Modifier.width(width),
+                        cellContentPadding = PaddingValues(0.dp),
+                        coverModifier = Modifier.onGloballyPositioned { coverBounds = it.boundsInRoot() },
+                    )
+                }
+            }
+            waitForIdle()
+            runOnIdle { assertEquals(width.value / height.value, coverBounds.width / coverBounds.height, .02f) }
+            for (i in 0 until count) {
+                onNodeWithTag("collage-tile:$i", useUnmergedTree = true).assertIsDisplayed()
+            }
+            onNodeWithText("文件夹 $count").assertIsDisplayed()
         }
     }
 }

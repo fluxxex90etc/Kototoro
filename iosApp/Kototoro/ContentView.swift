@@ -2,7 +2,7 @@ import SwiftUI
 import KototoroShared
 
 struct ContentView: View {
-    private enum MainTab: Hashable { case library, browse, records, settings, search }
+    private enum MainTab: Hashable { case browse, library, records, settings, search }
     @ObservedObject var library: LibraryModel
     @StateObject private var sources = SourcesModel.shared
     @StateObject private var storage = ReaderStorageModel()
@@ -14,10 +14,12 @@ struct ContentView: View {
     @State private var incomingLink: IncomingRepositoryLink?
     @State private var openedFileMessage: String?
     @State private var globalSearchQuery = ""
-    @State private var selectedTab = MainTab.library
+    @State private var selectedTab = MainTab.browse
     @State private var resumed: CategoryContent?
     @AppStorage(ContentSpace.key) private var space = ""
     @AppStorage(ContentSpace.enabledKey) private var spacesEnabled = true
+    /// The tab bar minimizes while scrolling down and returns on scrolling up, like Apple Music's; on by default.
+    @AppStorage(TabBarSettings.minimizeKey) private var minimizesTabBar = true
 
     private var resumeLatest: IosLibraryEntry? {
         ContentSpace.latest(in: library.history, enabled: spacesEnabled, space: space)
@@ -26,11 +28,12 @@ struct ContentView: View {
     var body: some View {
         let latest = resumeLatest
         TabView(selection: $selectedTab) {
-            Tab("作品库", systemImage: "books.vertical", value: MainTab.library) {
-                LibraryView(library: library, sources: sources)
-            }
+            // Browse leads the tab bar and is the launch tab: the tracking-site home is the app's front page.
             Tab("浏览", systemImage: "safari", value: MainTab.browse) {
                 SourcesView(library: library, model: sources)
+            }
+            Tab("作品库", systemImage: "books.vertical", value: MainTab.library) {
+                LibraryView(library: library, sources: sources)
             }
             Tab("记录", systemImage: "clock.arrow.circlepath", value: MainTab.records) {
                 LibraryRecordsView()
@@ -47,19 +50,22 @@ struct ContentView: View {
                 GlobalSearchView(query: $globalSearchQuery)
             }
         }
+        // Scrolling down folds the tab bar into a compact control and the continue-reading accessory moves inline
+        // beside it (`tabViewBottomAccessoryPlacement == .inline`); scrolling up restores both.
+        .tabBarMinimizeBehavior(minimizesTabBar ? .onScrollDown : .never)
         // The global search belongs to its own tab: `.searchable` on the TabView is inherited by every tab's
         // navigation bar and showed a second search field under the library and browse titles.
         .tabViewSearchActivation(.searchTabSelection)
         .tabViewStyle(.sidebarAdaptable)
         .modifier(MainTabPlacement())
-        // Switching sections is more frequent than resuming; keep every tab reachable while scrolling.
-        .tabBarMinimizeBehavior(.never)
         .continueReadingAccessory(
-            enabled: !ReaderPresence.shared.shouldSuppressAccessory && (spacesEnabled || latest != nil)
+            enabled: !ReaderPresence.shared.shouldSuppressAccessory && latest != nil
         )
         .spaceSwitcherPresentation { resumed = $0 }
         .continueReadingPresentation(opened: $resumed)
         .environment(\.openContinueReading) { resumed = $0 }
+        // The browse home's “接下来 · 全部” opens the full reading and update records.
+        .environment(\.openRecords) { selectedTab = .records }
         .task(id: "\(library.recordsRevision)|\(library.history.count)|\(sources.runtime != nil)") {
             await WidgetSnapshot.write(history: library.history, runtime: sources.runtime)
         }
@@ -68,7 +74,6 @@ struct ContentView: View {
             guard let latest, let runtime = sources.runtime else { return }
             ContinueReadingCover.shared.image = try? await CoverImage.image(runtime: runtime, content: latest.content)
         }
-        .environment(\.openGlobalSearch) { selectedTab = .search }
         .environmentObject(library)
         .environmentObject(sources)
         .environmentObject(downloads)
@@ -209,6 +214,28 @@ struct FavouriteCategoriesView: View {
         else { changes[id] = checked }
     }
 
+    @State private var duplicate: IosSourceContent?
+    @State private var confirmingDuplicate = false
+
+    private func save(checkDuplicates: Bool) {
+        saving = true
+        Task {
+            defer { saving = false }
+            // Recheck at save time, including adds from browse and suggestions. Never block on a failed lookup.
+            if checkDuplicates, changes.values.contains(true),
+               let match = try? await library.library?.duplicates.savedElsewhere(contents: contents) {
+                duplicate = match
+                confirmingDuplicate = true
+                return
+            }
+            do {
+                try await library.updateCategories(contents, changes: changes)
+                onSaved?()
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -252,17 +279,8 @@ struct FavouriteCategoriesView: View {
                     Button("取消") { dismiss() }.disabled(saving).accessibilityIdentifier("favourite.cancel")
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        saving = true
-                        Task {
-                            do {
-                                try await library.updateCategories(contents, changes: changes)
-                                onSaved?()
-                                dismiss()
-                            } catch { self.error = error.localizedDescription }
-                            saving = false
-                        }
-                    }.disabled(saving || loading || changes.isEmpty)
+                    Button("保存") { save(checkDuplicates: true) }
+                        .disabled(saving || loading || changes.isEmpty)
                         .accessibilityIdentifier("favourite.save")
                 }
             }
@@ -277,6 +295,14 @@ struct FavouriteCategoriesView: View {
                 catch { self.error = error.localizedDescription }
             }
             .interactiveDismissDisabled(saving)
+            .alert("可能重复收藏", isPresented: $confirmingDuplicate, presenting: duplicate) { _ in
+                Button("取消", role: .cancel) {}
+                Button("仍然收藏") { save(checkDuplicates: false) }
+                    .accessibilityIdentifier("favourite.keepBoth")
+            } message: { match in
+                let source = SourcesModel.shared.favouriteSourceTitle(for: match, missing: library.missingSources)
+                Text("收藏中已有「\(match.title)」（\(source)）。继续保存会保留不同来源的版本。")
+            }
             .alert("新建分类", isPresented: $addingCategory) {
                 TextField("分类名称", text: $categoryTitle).accessibilityIdentifier("favourite.category.title")
                 Button("取消", role: .cancel) {}

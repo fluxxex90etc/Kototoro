@@ -327,19 +327,17 @@ struct SourceBrowseView: View {
                     }
                     .disabled(selectedKeys.isEmpty)
                     .labelStyle(.titleAndIcon)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .accessibilityIdentifier("browse.selection.favourite")
                 }
             } else {
-                ToolbarItem(placement: .topBarTrailing) { ContentListModeMenu(mode: $mode, gridSize: $gridSize) }
-                if model.source.name == "LOCAL_VIDEO" {
-                    ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    ContentListModeMenu(mode: $mode, gridSize: $gridSize)
+                    if model.source.name == "LOCAL_VIDEO" {
                         Button("导入视频文件夹", systemImage: "folder.badge.plus") { importingFolder = true }
                             .accessibilityIdentifier("browse.importFolder")
                     }
-                }
-                // Filtering stays on the chip at the start of the category row; the toolbar opens the source's settings.
-                ToolbarItem(placement: .topBarTrailing) {
+                    // Filtering stays on the chip at the start of the category row; the toolbar opens the source's settings.
                     if isLocal {
                         Button("导入文件", systemImage: "plus") { importingFiles = true }
                             .accessibilityIdentifier("browse.importLocal")
@@ -350,6 +348,7 @@ struct SourceBrowseView: View {
                 }
             }
         }
+        .sensoryFeedback(.selection, trigger: selecting)
         .sheet(item: $favouriteRequest) { request in
             FavouriteCategoriesView(contents: request.contents, onSaved: { clearSelection() })
         }
@@ -486,6 +485,8 @@ struct CoverImage: View {
     var plain = false
     var contentMode: ContentMode = .fill
     @State private var image: UIImage?
+    /// Which cover `image` belongs to: the same view is reused when a work's cover changes (tracker data chosen).
+    @State private var imageKey: String?
     @State private var failed = false
 
     init(runtime: IosSources, content: IosSourceContent, plain: Bool = false, contentMode: ContentMode = .fill) {
@@ -495,10 +496,11 @@ struct CoverImage: View {
         self.contentMode = contentMode
         // Scrolling back re-creates lazy cells; start from the decoded cover instead of loading again.
         _image = State(initialValue: CoverCache.shared.image(for: content))
+        _imageKey = State(initialValue: CoverCache.identity(content))
     }
 
     private var currentImage: UIImage? {
-        image ?? CoverCache.shared.image(for: content)
+        (imageKey == CoverCache.identity(content) ? image : nil) ?? CoverCache.shared.image(for: content)
     }
 
     var body: some View {
@@ -517,10 +519,10 @@ struct CoverImage: View {
             .task(id: CoverCache.identity(content)) {
                 if currentImage != nil { return }
                 if let cached = CoverCache.shared.image(for: content) {
-                    self.image = cached
+                    self.image = cached; imageKey = CoverCache.identity(content)
                     return
                 }
-                failed = false
+                failed = false; image = nil
                 let fetches = runtime.fetchesCovers(content: content)
                 guard fetches ? content.hasCover : content.coverUrl.flatMap(URL.init(string:)) != nil else {
                     failed = true; return
@@ -601,7 +603,7 @@ struct CoverImage: View {
 
     private func store(_ decoded: UIImage) {
         CoverCache.shared.store(decoded, for: content)
-        image = decoded
+        image = decoded; imageKey = CoverCache.identity(content)
     }
 
     private var placeholder: some View {
@@ -699,6 +701,17 @@ final class CoverCache: @unchecked Sendable {
         cache.object(forKey: key(content))
     }
 
+    private func urlKey(_ url: URL) -> NSString { "url|\(url.absoluteString)" as NSString }
+
+    func image(for url: URL) -> UIImage? {
+        cache.object(forKey: urlKey(url))
+    }
+
+    func store(_ image: UIImage, for url: URL) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? Int(image.size.width * image.size.height * 4)
+        cache.setObject(image, forKey: urlKey(url), cost: cost)
+    }
+
     func clear() {
         cache.removeAllObjects()
         if let dir = Self.diskCacheDirectory {
@@ -720,10 +733,20 @@ final class CoverCache: @unchecked Sendable {
         }
     }
 
-    /// Plain-URL covers (native CMS sources) with persistent disk cache; decoding is bounded and off the main actor.
+    /// Adds host-specific headers required by anti-hotlink CDNs such as Douban's `*.doubanio.com`.
+    static func request(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 20)
+        if let host = url.host?.lowercased(), host == "doubanio.com" || host.hasSuffix(".doubanio.com") {
+            request.setValue("https://m.douban.com/", forHTTPHeaderField: "Referer")
+        }
+        return request
+    }
+
+    /// Plain-URL covers (native CMS sources and tracking sites) with persistent disk cache; decoding is bounded and
+    /// off the main actor.
     static func loadData(_ url: URL) async throws -> Data {
         if let data = cachedData(for: url) { return data }
-        let request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 20)
+        let request = Self.request(for: url)
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw URLError(.badServerResponse)
@@ -732,21 +755,67 @@ final class CoverCache: @unchecked Sendable {
         return data
     }
 
-    static func decode(_ data: Data) async throws -> UIImage {
+    static func decode(_ data: Data, maxPixelSize: Int = 600) async throws -> UIImage {
         try await Task.detached(priority: .userInitiated) {
-            try preparedThumbnail(data)
+            try preparedThumbnail(data, maxPixelSize: maxPixelSize)
         }.value
     }
 
-    private static func preparedThumbnail(_ data: Data) throws -> UIImage {
+    private static func preparedThumbnail(_ data: Data, maxPixelSize: Int = 600) throws -> UIImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 600,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
                 kCGImageSourceShouldCacheImmediately: true,
               ] as CFDictionary) else { throw URLError(.cannotDecodeContentData) }
         return UIImage(cgImage: image)
+    }
+}
+
+/// Loads tracking artwork through [CoverCache] (memory + disk) with required headers such as Douban's Referer.
+struct TrackingCoverImage<Placeholder: View>: View {
+    let urlString: String?
+    var maxPixelSize: Int = 600
+    @ViewBuilder let placeholder: () -> Placeholder
+    @State private var image: UIImage?
+    @State private var loadedKey: String?
+
+    private var url: URL? { urlString.flatMap(URL.init(string:)) }
+
+    var body: some View {
+        let key = urlString ?? ""
+        let displayed = (loadedKey == key ? image : nil) ?? url.flatMap { CoverCache.shared.image(for: $0) }
+        Group {
+            if let displayed {
+                Image(uiImage: displayed)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: key) {
+            guard let url else { image = nil; loadedKey = key; return }
+            if let cached = CoverCache.shared.image(for: url) {
+                image = cached
+                loadedKey = key
+                return
+            }
+            if loadedKey != key { image = nil }
+            do {
+                let data = try await gated(RequestGate.covers, priority: 1) { try await CoverCache.loadData(url) }
+                let decoded = try await gated(RequestGate.coverDecoding, priority: 1) {
+                    try await CoverCache.decode(data, maxPixelSize: maxPixelSize)
+                }
+                guard !Task.isCancelled else { return }
+                CoverCache.shared.store(decoded, for: url)
+                image = decoded
+                loadedKey = key
+            } catch {
+                // Keep placeholder when artwork cannot be fetched or decoded.
+            }
+        }
     }
 }
 

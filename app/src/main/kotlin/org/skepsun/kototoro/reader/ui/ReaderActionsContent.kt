@@ -62,6 +62,8 @@ internal data class ReaderActionsCallbacks(
     val onPreviousChapter: () -> Unit = {},
     val onNextChapter: () -> Unit = {},
     val onSavePage: () -> Unit = {},
+    val onSavePageLongClick: () -> Unit = {},
+    val onCropSave: () -> Unit = {},
     val onTimer: (Boolean) -> Unit = {},
     val onPages: () -> Unit = {},
     val onPagesLongClick: () -> Unit = {},
@@ -76,6 +78,7 @@ internal data class ReaderActionsCallbacks(
     val onOptionsLongClick: () -> Unit = {},
     val onSliderValueChanged: (Float) -> Unit = {},
     val onSliderValueChangeFinished: () -> Unit = {},
+    val sliderPreview: (@androidx.compose.runtime.Composable (Int) -> Unit)? = null,
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -193,6 +196,16 @@ internal fun ReaderActionsContent(
                 contentDescription = stringResource(R.string.save_page),
                 contentColor = normalContentColor,
                 onClick = callbacks.onSavePage,
+                onLongClick = callbacks.onSavePageLongClick,
+            )
+        }
+        if (ReaderControl.CROP_SAVE in state.controls) {
+            ReaderActionButton(
+                modifier = actionModifier(),
+                iconRes = R.drawable.ic_crop,
+                contentDescription = stringResource(R.string.crop_and_save_page),
+                contentColor = normalContentColor,
+                onClick = callbacks.onCropSave,
             )
         }
         if (ReaderControl.TIMER in state.controls) {

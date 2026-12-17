@@ -20,6 +20,14 @@ final class SourcesModel: ObservableObject {
     private var byName: [String: IosSource] = [:]
 
     func source(named name: String) -> IosSource? { byName[name] }
+
+    func favouriteSourceTitle(for item: IosSourceContent, missing: [IosMissingSource]) -> String {
+        item.favouriteSourceTitle(
+            installed: source(named: item.sourceName)?.title,
+            restored: missing.first { $0.key == item.sourceName }?.title
+        )
+    }
+
     @Published private(set) var catalogRevision = 0
     @Published private(set) var extensionError: String?
     @Published private(set) var error: String?
@@ -51,6 +59,33 @@ final class SourcesModel: ObservableObject {
         ("JAR", String(localized: "解析器插件（kototoro / kotatsu / UMA）"), "shippingbox"),
         ("TVBOX", String(localized: "苹果 CMS / TVBox 影视"), "play.tv"),
     ]
+
+    struct BrowseInventory {
+        var kinds = Set<String>()
+        var pins: [IosSource] = []
+        var hasOnlineSource = false
+    }
+    private var inventoryCache: (key: String, inventory: BrowseInventory)?
+
+    /// One Kotlin catalog pass per settings/catalog revision, not per hero or recommendation refresh.
+    /// Global availability must not depend on the selected Space or the content-source page's filters.
+    func browseInventory(showAdult: Bool) -> BrowseInventory {
+        let key = "\(revision)|\(showAdult)"
+        if let inventoryCache, inventoryCache.key == key { return inventoryCache.inventory }
+        var inventory = BrowseInventory()
+        for source in sources where isEnabled(source) && (showAdult || !source.isAdult) {
+            inventory.kinds.insert(source.mediaKind)
+            if !inventory.hasOnlineSource && source.kind != "local" { inventory.hasOnlineSource = true }
+            if isPinned(source) { inventory.pins.append(source) }
+        }
+        inventory.pins = ordered(inventory.pins)
+        inventoryCache = (key, inventory)
+        return inventory
+    }
+
+    func availableKinds(showAdult: Bool) -> Set<String> {
+        browseInventory(showAdult: showAdult).kinds
+    }
 
     func isEnabled(_ source: IosSource) -> Bool { settings[source.name]?.enabled ?? Self.defaultEnabled(source) }
     func isPinned(_ source: IosSource) -> Bool { settings[source.name]?.pinned ?? false }
@@ -302,18 +337,66 @@ enum SourceSort: String, CaseIterable, Identifiable {
     }
 }
 
+/// The browse tab: one home page (lead, up next, the site's rail, suggestions); the source list is one tap away under
+/// “内容源”, and every rail's “全部” opens the existing full page.
 struct SourcesView: View {
-    private enum Page: String { case sources, personal, website }
-    @State private var page = Page.sources
+    /// Held without observing here: the home page observes what it shows, and the preview sheet only reads it.
+    let library: LibraryModel
+    @ObservedObject var model: SourcesModel
+    /// The tracking work opened from the home, pushed as a full details page.
+    @State private var trackingWork: TrackingPreviewSelection?
+    /// Content types hidden by the former display-menu toggles; migrated once into the page's kind switch.
+    @AppStorage("sources.hiddenKinds") private var hiddenKinds = ""
+    @AppStorage("sources.kind") private var pageKind = ""
+
+    var body: some View {
+        NavigationStack {
+            BrowseHomeView(model: model, onPreview: previewTracking)
+                // Value-based like the source route, so both live in one stack path; a closure link pushed from the
+                // home's toolbar was dropped and re-pushed when a source was opened from the catalog.
+                .navigationDestination(for: SourceCatalogRoute.self) { route in
+                    switch route {
+                    case .catalog: SourceCatalogView(library: library, model: model)
+                    case .market: RepositoriesView()
+                    }
+                }
+                .navigationDestination(for: SourceRoute.self) { route in
+                    if let runtime = model.runtime {
+                        SourceBrowseView(runtime: runtime, source: route.source)
+                    }
+                }
+                // Presentation belongs to the screen, not a row that can be recreated as source usage changes.
+                .navigationDestination(item: $trackingWork) { selection in
+                    SourceDetailsView(trackingItem: selection.item, tracking: selection.tracking)
+                }
+                .onAppear(perform: migrateHiddenKinds)
+        }
+    }
+
+    private func previewTracking(_ item: IosTrackingItem) {
+        guard let tracking = library.library?.tracking else { return }
+        trackingWork = TrackingPreviewSelection(item: item, tracking: tracking)
+    }
+
+    /// The former menu hid kinds; one remaining kind becomes the switch's selection, anything else shows all.
+    private func migrateHiddenKinds() {
+        guard !hiddenKinds.isEmpty else { return }
+        let visible = Set(SourceFilterOption.kinds.map(\.id)).subtracting(SourceFilterOption.decode(hiddenKinds))
+        if visible.count == 1, let only = visible.first { pageKind = only }
+        hiddenKinds = ""
+    }
+}
+
+/// The installed sources, formerly the browse tab's first segment: search, grouping, sort, layout, pins, repositories
+/// and extensions, migration and the switches, unchanged. Pushed from the browse home's “内容源”.
+struct SourceCatalogView: View {
     /// Held without observing: the library publishes often (update checks, refreshes) and every publish would rebuild
-    /// and re-diff the whole source list mid-scroll; only actions and the preview sheet read it.
+    /// and re-diff the whole source list mid-scroll; only actions read it.
     let library: LibraryModel
     @ObservedObject var model: SourcesModel
     @State private var query = ""
     @AppStorage("sources.showAdult") private var showAdult = false
     @AppStorage("sources.layout") private var layout = SourceListLayout.list
-    /// Content types hidden by the former display-menu toggles; migrated once into the content space.
-    @AppStorage("sources.hiddenKinds") private var hiddenKinds = ""
     @AppStorage(ContentSpace.key) private var space = ""
     @AppStorage(ContentSpace.enabledKey) private var spacesEnabled = true
     @AppStorage("sources.kind") private var pageKind = ""
@@ -323,36 +406,17 @@ struct SourcesView: View {
     @AppStorage("sources.newOnly") private var newOnly = false
     @State private var reordering = false
     @State private var migration: LibraryMigrationRequest?
-    @State private var trackingPreview: TrackingPreviewSelection?
     /// The grid page's content width, measured once at the page rather than by every grid or tile.
     @State private var contentWidth: CGFloat = 0
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.openGlobalSearch) private var openGlobalSearch
 
     private struct DisplaySources {
         let sections: [(id: String, title: String, sources: [IosSource])]
         let newSourceCount: Int
     }
 
-    /// Derived once per catalog/settings change: the body asks for it several times, and each pass bridged every
-    /// source's content type out of Kotlin.
-    private final class KindsCache { var key: String?; var kinds: Set<String> = [] }
-    @State private var kindsCache = KindsCache()
-
     /// Content types among the enabled sources, independent of the search text so the switch stays put.
-    private var availableKinds: Set<String> {
-        let key = "\(model.revision)|\(showAdult)"
-        if kindsCache.key == key { return kindsCache.kinds }
-        var kinds = Set<String>()
-        for source in model.sources {
-            if model.isEnabled(source) && (showAdult || !source.isAdult) {
-                kinds.insert(source.mediaKind)
-            }
-        }
-        kindsCache.key = key
-        kindsCache.kinds = kinds
-        return kinds
-    }
+    private var availableKinds: Set<String> { model.availableKinds(showAdult: showAdult) }
 
     /// The content space, or this page's own switch while spaces are off.
     private var kind: String? {
@@ -428,55 +492,25 @@ struct SourcesView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                switch page {
-                case .sources: sourcePage
-                case .personal: SuggestionsView()
-                case .website: TrackingRecommendationsView(spaceKind: kind, onPreview: previewTracking)
-                }
-            }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                Picker("浏览分页", selection: $page) {
-                    Text("来源").tag(Page.sources)
-                    Text("为你推荐").tag(Page.personal)
-                    Text("网站推荐").tag(Page.website)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal).padding(.vertical, 6)
-                .background(.bar)
-                .accessibilityIdentifier("browse.page")
-            }
-            .navigationTitle("浏览")
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: SourceRoute.self) { route in
-                if let runtime = model.runtime {
-                    SourceBrowseView(runtime: runtime, source: route.source)
-                }
-            }
+        sourcePage
+            .navigationTitle("内容源")
+            .navigationBarTitleDisplayMode(.large)
+            .incognitoNavigationSubtitle()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if spacesEnabled { SpaceMenu() }
                 }
-                if page == .sources {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        NavigationLink { RepositoriesView() } label: {
-                            Label("仓库与扩展", systemImage: "shippingbox")
-                        }.accessibilityIdentifier("sources.repositories")
-                        displayMenu
-                    }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    NavigationLink(value: SourceCatalogRoute.market) {
+                        Label("仓库与扩展", systemImage: "shippingbox")
+                    }.accessibilityIdentifier("sources.repositories")
+                    displayMenu
                 }
             }
-            .onAppear(perform: migrateHiddenKinds)
             .sheet(isPresented: $reordering) { SourceOrderSheet() }
             .sheet(item: $migration) { request in
                 NavigationStack { BatchMigrationView(contents: request.contents) }
             }
-        }
-        // Presentation belongs to the screen, not a List row that can be recreated as source usage changes.
-        .sheet(item: $trackingPreview, onDismiss: { Task { await library.refresh() } }) { selection in
-            TrackingItemPreview(item: selection.item, tracking: selection.tracking, content: nil, onBound: {})
-        }
     }
 
     private var sourcePage: some View {
@@ -487,19 +521,6 @@ struct SourcesView: View {
         .overlay { if model.isLoading && model.sources.isEmpty { ProgressView("正在读取源…") } }
         .pageSearch(text: $query, prompt: String(localized: "搜索源"))
         .refreshable { await model.load() }
-    }
-
-    private func previewTracking(_ item: IosTrackingItem) {
-        guard let tracking = library.library?.tracking else { return }
-        trackingPreview = TrackingPreviewSelection(item: item, tracking: tracking)
-    }
-
-    /// The former menu hid kinds; one remaining kind becomes the switch's selection, anything else shows all.
-    private func migrateHiddenKinds() {
-        guard !hiddenKinds.isEmpty else { return }
-        let visible = Set(SourceFilterOption.kinds.map(\.id)).subtracting(SourceFilterOption.decode(hiddenKinds))
-        if visible.count == 1, let only = visible.first { pageKind = only }
-        hiddenKinds = ""
     }
 
     // MARK: Layouts
@@ -529,7 +550,7 @@ struct SourcesView: View {
                                 if source.kind == "video" {
                                     Button("删除", systemImage: "trash", role: .destructive) { Task { await model.delete(source) } }
                                 } else {
-                                    Button("停用", systemImage: "eye.slash") { Task { await model.setEnabled([source], false) } }
+                                    Button("关闭", systemImage: "eye.slash") { Task { await model.setEnabled([source], false) } }
                                 }
                             }
                     }
@@ -570,7 +591,9 @@ struct SourcesView: View {
                     if let error = model.extensionError {
                         Text(error).foregroundStyle(.red).padding(.horizontal).accessibilityIdentifier("sources.extensionError")
                     }
-                    runtimeLabel.padding(.horizontal, 20)
+                    if showsRuntimeBanner {
+                        runtimeLabel.padding(.horizontal, 20)
+                    }
                 }
                 if display.newSourceCount > 0 { newSourcesNotice(count: display.newSourceCount).padding(.horizontal, 20) }
                 ForEach(display.sections, id: \.id) { section in
@@ -625,7 +648,7 @@ struct SourcesView: View {
         if source.kind == "video" {
             Button("删除站点", systemImage: "trash", role: .destructive) { Task { await model.delete(source) } }
         } else {
-            Button("停用此来源", systemImage: "eye.slash") { Task { await model.setEnabled([source], false) } }
+            Button("关闭此来源", systemImage: "eye.slash") { Task { await model.setEnabled([source], false) } }
         }
     }
 
@@ -641,15 +664,21 @@ struct SourcesView: View {
                 Button("重试") { Task { await model.load() } }.disabled(model.isLoading)
             }
         }
-        if NativeSourceTransport.isAvailable {
+        if NativeSourceTransport.isAvailable, model.extensionError != nil || showsRuntimeBanner {
             Section {
                 if let error = model.extensionError {
                     Text(error).foregroundStyle(.red).accessibilityIdentifier("sources.extensionError")
                 }
             } footer: {
-                runtimeLabel
+                if showsRuntimeBanner {
+                    runtimeLabel
+                }
             }
         }
+    }
+
+    private var showsRuntimeBanner: Bool {
+        model.previewLabel != nil || ProcessInfo.processInfo.environment["KOTOTORO_SOURCE_DIAGNOSTICS"] == "1"
     }
 
     /// Shown only with the embedded extension runtime (preview builds name their profile here).
@@ -706,45 +735,51 @@ struct SourcesView: View {
 
     private var disabledFooter: some View {
         NavigationLink { RepositoriesView(startTab: 2) } label: {
-            Label("\(disabledCount) 个来源未启用 · 管理来源", systemImage: "slider.horizontal.3")
+            // Says where a source that was switched off went and what the link does, in the switches' own words.
+            Label("已关闭 \(disabledCount) 个来源 · 去开启", systemImage: "slider.horizontal.3")
                 .font(.footnote)
         }
         .accessibilityIdentifier("sources.manage")
     }
 
-    /// Layout and filters in one menu that stays open while toggling.
+    /// Layout and filters in one menu that stays open while toggling, in three titled parts: how the page looks,
+    /// how sources are arranged, and which sources show. A reset sits at the top while anything is hidden.
     private var displayMenu: some View {
         Menu {
-            Picker("布局", selection: $layout) {
-                Label("列表", systemImage: "list.bullet").tag(SourceListLayout.list)
-                Label("网格", systemImage: "square.grid.2x2").tag(SourceListLayout.grid)
+            if filtersActive {
+                Button("显示全部类型", systemImage: "arrow.counterclockwise") {
+                    hiddenEcosystems = ""; newOnly = false
+                }
             }
-            .pickerStyle(.inline)
-            Picker("分组", systemImage: "rectangle.3.group",
-                   selection: Binding(get: { effectiveGrouping }, set: { grouping = $0 })) {
-                ForEach(SourceGrouping.allCases.filter { !isKindSelected || $0 != .content }) { Text($0.title).tag($0) }
+            Section("外观") {
+                Picker("布局", selection: $layout) {
+                    Label("列表", systemImage: "list.bullet").tag(SourceListLayout.list)
+                    Label("网格", systemImage: "square.grid.2x2").tag(SourceListLayout.grid)
+                }
+                .pickerStyle(.inline)
             }
-            .pickerStyle(.menu)
-            Picker("排序", systemImage: "arrow.up.arrow.down", selection: $sort) {
-                ForEach(SourceSort.allCases) { Text($0.title).tag($0) }
+            Section("排列") {
+                Picker("分组", systemImage: "rectangle.3.group",
+                       selection: Binding(get: { effectiveGrouping }, set: { grouping = $0 })) {
+                    ForEach(SourceGrouping.allCases.filter { !isKindSelected || $0 != .content }) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                Picker("排序", systemImage: "arrow.up.arrow.down", selection: $sort) {
+                    ForEach(SourceSort.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                Button("手动调整顺序…", systemImage: "line.3.horizontal") { sort = .manual; reordering = true }
+                    .accessibilityIdentifier("sources.reorder")
             }
-            .pickerStyle(.menu)
-            Button("调整顺序…", systemImage: "line.3.horizontal") { sort = .manual; reordering = true }
-                .accessibilityIdentifier("sources.reorder")
-            Section("来源类型") {
+            Section("显示哪些来源") {
                 ForEach(SourcesModel.ecosystems.filter { eco in model.sources.contains { SourceFilterOption.ecosystemKey($0) == eco.id } },
                         id: \.id) { ecosystem in
                     Toggle(isOn: hiddenBinding(ecosystem.id, in: $hiddenEcosystems)) {
                         Label(ecosystem.title, systemImage: ecosystem.icon)
                     }
                 }
-            }
-            Toggle("显示成人内容源", isOn: $showAdult)
-            Toggle("仅显示本版本新来源", isOn: $newOnly).accessibilityIdentifier("sources.newOnly")
-            if filtersActive {
-                Button("显示全部类型", systemImage: "arrow.counterclockwise") {
-                    hiddenEcosystems = ""; newOnly = false
-                }
+                Toggle("成人内容", isOn: $showAdult)
+                Toggle("仅本版本新增", isOn: $newOnly).accessibilityIdentifier("sources.newOnly")
             }
         } label: {
             Label("显示", systemImage: filtersActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
@@ -804,6 +839,9 @@ extension SourcesView {
         }
     }
 }
+
+/// A value push stays open when installing a site removes the home page's first-run link.
+enum SourceCatalogRoute: Hashable { case catalog, market }
 
 struct SourceRoute: Hashable {
     let source: IosSource

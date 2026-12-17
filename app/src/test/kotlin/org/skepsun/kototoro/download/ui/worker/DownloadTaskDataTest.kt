@@ -140,4 +140,50 @@ class DownloadTaskDataTest {
 		assertEquals(DownloadTaskKind.TRANSLATE, restored.kind)
 		assertTrue(restored.isRetranslation)
 	}
+
+	@Test
+	fun `batch keeps the stream preference and external subtitle language on restore`() {
+		val ids = longArrayOf(12L, 15L, 28L)
+		val task = DownloadTask.createExecutionTask(
+			executionMangaId = 7L,
+			isPaused = false,
+			isSilent = false,
+			executionChapterIds = ids,
+			destination = null,
+			format = null,
+			allowMeteredNetwork = false,
+			preferredQuality = "Server B 720p",
+			videoSubtitleSelection = "language:en",
+		)
+
+		val restored = DownloadTask(task.toData())
+		assertTrue(restored.executionChapterIds contentEquals ids)
+		assertEquals("Server B 720p", restored.preferredQuality)
+		assertEquals("language:en", restored.videoSubtitleSelection)
+		assertTrue(task.hasSameRequestAs(restored))
+	}
+
+	@Test
+	fun `download subtitle selection persists and participates in deduplication`() {
+		fun task(selection: String?) = DownloadTask.createExecutionTask(
+			executionMangaId = 1L,
+			isPaused = false,
+			isSilent = false,
+			executionChapterIds = longArrayOf(7L),
+			destination = null,
+			format = null,
+			allowMeteredNetwork = true,
+			videoSubtitleSelection = selection,
+		)
+
+		val english = task("language:en")
+		val restored = DownloadTask(english.toData())
+
+		assertEquals("language:en", restored.videoSubtitleSelection)
+		assertEquals(english, restored)
+		assertTrue(english.hasSameRequestAs(restored))
+		assertFalse(english.hasSameRequestAs(task(VideoDownloadSubtitleSelection.NONE)))
+		assertEquals(null, DownloadTask(task(null).toData()).videoSubtitleSelection)
+		assertEquals(null, DownloadTask(Data.Builder().build()).videoSubtitleSelection)
+	}
 }

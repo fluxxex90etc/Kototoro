@@ -7,10 +7,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.focusGroup
+import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
+import org.skepsun.kototoro.core.ui.adaptive.tvDownFocusLink
 import org.skepsun.kototoro.core.ui.adaptive.TabletLayoutTokens
 import org.skepsun.kototoro.core.ui.adaptive.tabletOverlaysFitTogether
 import org.skepsun.kototoro.core.ui.adaptive.tabletPreviewCardWidth
@@ -24,6 +25,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,22 +41,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import com.kyant.shapes.RoundedRectangle
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -62,15 +68,17 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.window.Dialog
@@ -98,10 +106,12 @@ import org.skepsun.kototoro.core.ui.compose.contentCoverSharedKey
 import org.skepsun.kototoro.core.ui.compose.clearFailedContentSourceIcon
 import org.skepsun.kototoro.core.ui.compose.rememberResolvedSourceTitle
 import org.skepsun.kototoro.core.ui.compose.SheetDragHandle
-import org.skepsun.kototoro.core.ui.compose.StableAnchoredBottomSheet
-import org.skepsun.kototoro.core.ui.compose.KototoroSheetSurface
+import org.skepsun.kototoro.core.ui.compose.StableAnchoredSheetLayout
 import org.skepsun.kototoro.core.ui.compose.LocalArtworkBackdrop
 import org.skepsun.kototoro.core.ui.glass.LocalGlassPrefs
+import org.skepsun.kototoro.core.ui.glass.LocalGlassTuning
+import org.skepsun.kototoro.core.ui.glass.emptyGlassTuningState
+import org.skepsun.kototoro.core.ui.glass.rememberGlassPrefsOrFallback
 import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassBackdrop
 import org.skepsun.kototoro.core.ui.compose.immersiveEdgeBlurRadius
 import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassLayerBackdrop
@@ -139,11 +149,11 @@ import org.skepsun.kototoro.parsers.model.Content
 import org.skepsun.kototoro.parsers.util.runCatchingCancellable
 
 internal val SearchPinnedChipHeight = 32.dp
-private val SearchPinnedRowVisualHeight = SearchPinnedChipHeight + 8.dp
-private val SearchFilterSheetLightMinAlpha = 0.88f
-private val SearchFilterSheetLightMaxAlpha = 0.92f
-private val SearchFilterSheetDarkMinAlpha = 0.82f
-private val SearchFilterSheetDarkMaxAlpha = 0.88f
+internal val SearchPinnedRowTopPadding = 6.dp
+internal val SearchPinnedRowBottomPadding = 8.dp
+// Reserve the same height as the rendered strip, so the overlay does not cover the first work row.
+private val SearchPinnedRowVisualHeight =
+    SearchPinnedRowTopPadding + SearchPinnedChipHeight + SearchPinnedRowBottomPadding
 
 
 private data class SearchContentPreparedItems(
@@ -179,29 +189,67 @@ internal fun lerpFloat(
     fraction: Float,
 ): Float = start + (endInclusive - start) * fraction.coerceIn(0f, 1f)
 
+internal fun resolveSearchTopBarCollapseOffset(
+    collapseOffsetPx: Float,
+    maxCollapsePx: Float,
+    isNavBarPinned: Boolean,
+): Float {
+    if (isNavBarPinned) return 0f
+    return collapseOffsetPx.coerceIn(0f, maxCollapsePx.coerceAtLeast(0f))
+}
+
+internal fun updateSearchTopBarCollapseOffset(
+    currentOffsetPx: Float,
+    consumedDeltaY: Float,
+    maxCollapsePx: Float,
+    isNavBarPinned: Boolean,
+    searchMode: Boolean,
+): Float {
+    if (isNavBarPinned) return 0f
+    val safeMax = maxCollapsePx.coerceAtLeast(0f)
+    if (searchMode || consumedDeltaY == 0f) {
+        return currentOffsetPx.coerceIn(0f, safeMax)
+    }
+    return (currentOffsetPx - consumedDeltaY).coerceIn(0f, safeMax)
+}
+
 @Composable
 private fun SearchFilterSheetSurface(
     modifier: Modifier = Modifier,
     dragModifier: Modifier,
+    contentTopPadding: Dp = 0.dp,
+    contentBottomPadding: Dp = 0.dp,
+    visibleHeightPxProvider: (() -> Float)? = null,
     content: @Composable () -> Unit,
 ) {
-    KototoroSheetSurface(
+    SearchFilterDrawerGlassSurface(
         modifier = modifier,
+        cornerRadius = 28.dp,
+        visibleHeightPxProvider = visibleHeightPxProvider,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .padding(
+                    top = contentTopPadding,
+                    bottom = contentBottomPadding,
+                )
                 .navigationBarsPadding(),
         ) {
-            SheetDragHandle(
+            Box(
                 modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .then(dragModifier),
-            )
+                    .fillMaxWidth()
+                    .then(dragModifier)
+                    .padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                SheetDragHandle()
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .then(dragModifier),
             ) {
                 content()
             }
@@ -220,6 +268,7 @@ private fun SearchDialogSurface(
         style = GlassDefaults.prominentStyle(),
         dialogSurface = true,
         componentRole = GlassComponentRole.Dialog,
+        pressFeedbackEnabled = SEARCH_OVERLAY_PANEL_PRESS_FEEDBACK_ENABLED,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             Box(
@@ -317,9 +366,7 @@ fun AppSearchContentListRoute(
     val authorsProperty by viewModel.filterCoordinator.authors.collectAsStateWithLifecycle()
     val savedFiltersProperty by viewModel.filterCoordinator.savedFilters.collectAsStateWithLifecycle()
 
-    val isFilterSaveEnabled by derivedStateOf {
-        filterSnapshot.listFilter.isNotEmpty() && savedFiltersProperty.selectedItems.isEmpty()
-    }
+    val isFilterSaveEnabled = filterSnapshot.listFilter.isNotEmpty() && savedFiltersProperty.selectedItems.isEmpty()
 
     val context = LocalContext.current
     val activity = context as? Activity
@@ -333,13 +380,20 @@ fun AppSearchContentListRoute(
     val tabletListPreviewMode by settings.observeAsState(AppSettings.KEY_TABLET_LIST_PREVIEW_MODE) {
         tabletListPreviewMode
     }
+    val tabletPreviewCardStyle by settings.observeAsState(AppSettings.KEY_TABLET_PREVIEW_CARD_STYLE) {
+        tabletPreviewCardStyle
+    }
     val isTabletListFilterPanelDefaultOpen by settings.observeAsState(
         AppSettings.KEY_TABLET_LIST_FILTER_PANEL_DEFAULT,
     ) {
         isTabletListFilterPanelDefaultOpen
     }
+    val hideInLibrary by viewModel.filterCoordinator.hideInLibrary.collectAsState()
     val globalTagBlacklist by settings.observeAsState(AppSettings.KEY_GLOBAL_TAG_BLACKLIST) {
         this.globalTagBlacklist
+    }
+    val isNavBarPinned by settings.observeAsState(AppSettings.KEY_NAV_PINNED) {
+        isNavBarPinned
     }
     val isWideAdaptiveLayout = remember(context, configuration.orientation, configuration.screenWidthDp, tabletUiMode) {
         FoldableUtils.shouldUseTabletLayout(context, settings, configuration)
@@ -413,6 +467,9 @@ fun AppSearchContentListRoute(
     var selectedItemsIds by rememberSaveable { mutableStateOf<Set<Long>>(emptySet()) }
     val hapticFeedback = LocalHapticFeedback.current
     val focusRequester = remember { FocusRequester() }
+    val isTv = LocalUiPresentationConfig.current.isTv
+    val cardFocus = if (isTv) remember { FocusRequester() } else null
+    val visibleCards = if (isTv) remember { FocusRequester() } else null
     val selectedItems: Set<Content> = remember(selectedItemsIds, contentListItems) {
         contentListItems
             .asSequence()
@@ -525,36 +582,93 @@ fun AppSearchContentListRoute(
     val showPinnedRow = !searchMode && (quickFilter != null || extractedPinnedTags.isNotEmpty() || !filterSnapshot.listFilter.query.isNullOrBlank())
     val topOverlayHeight = statusBarTopPadding + topActionsHeight +
         if (showPinnedRow) SearchPinnedRowVisualHeight else 0.dp
-    val wideGridState = remember { LazyGridState() }
-    val wideListState = remember { LazyListState() }
-    val wideDetailedListState = remember { LazyListState() }
+    val wideGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val wideListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val wideDetailedListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    var showPageJump by rememberSaveable(source.name) { mutableStateOf(false) }
+    var pageJumpText by rememberSaveable(source.name) { mutableStateOf("") }
+    val isSourceLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    LaunchedEffect(viewModel.pageJumpEvent) {
+        viewModel.pageJumpEvent.collect { event ->
+            event?.consume { succeeded ->
+                if (succeeded) {
+                    collapseOffsetPx = 0f
+                    viewModel.panels.closePreview()
+                    wideGridState.requestScrollToItem(0)
+                    wideListState.requestScrollToItem(0)
+                    wideDetailedListState.requestScrollToItem(0)
+                } else {
+                    Toast.makeText(context, R.string.source_jump_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+    if (showPageJump && viewModel.supportsPageJump) {
+        val target = pageJumpText.toIntOrNull()?.takeIf { it >= 1 }
+        AlertDialog(
+            onDismissRequest = { showPageJump = false },
+            title = { Text(stringResource(R.string.source_jump_to_page)) },
+            text = {
+                OutlinedTextField(
+                    value = pageJumpText,
+                    onValueChange = { value ->
+                        if (value.length <= 10 && value.all { it in '0'..'9' }) pageJumpText = value
+                    },
+                    label = { Text(stringResource(R.string.source_jump_page_number)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = target != null && !isSourceLoading,
+                    onClick = {
+                        target?.let(viewModel::jumpToPage)
+                        showPageJump = false
+                    },
+                ) { Text(stringResource(R.string.source_jump_action)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPageJump = false }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
+    }
     val providedLayerBackdrop = LocalLiquidGlassLayerBackdrop.current
     val backdropBackground = MaterialTheme.colorScheme.background
+    val artworkBackdrop = LocalArtworkBackdrop.current
+    val opaqueFallbackBackground = resolveOpaqueFilterBackdropBaseColor(
+        background = backdropBackground,
+        surface = MaterialTheme.colorScheme.surface,
+    )
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
     val fallbackLayerBackdrop = if (isIosStyle && providedLayerBackdrop == null) {
         rememberLayerBackdrop {
-            drawRect(backdropBackground)
+            drawRect(if (artworkBackdrop != null) backdropBackground else opaqueFallbackBackground)
             drawContent()
         }
     } else {
         null
     }
     val listLayerBackdrop = providedLayerBackdrop ?: fallbackLayerBackdrop
+    val resolvedGlassBackdrop = when {
+        !isIosStyle || listLayerBackdrop == null -> null
+        artworkBackdrop != null -> rememberCombinedBackdrop(artworkBackdrop, listLayerBackdrop)
+        else -> listLayerBackdrop
+    }
     // Like the main shell: iOS blurs the list it already records for glass; Material records the list only while
     // the edge blur is on, and never exposes that layer to glass components.
     val isTopEdgeBlurred = immersiveEdgeBlurRadius() > 0.dp &&
         LocalGlassPrefs.current?.isTopImmersiveEdgeEnabled != false
     val materialEdgeLayer = if (!isIosStyle && isTopEdgeBlurred) {
         rememberLayerBackdrop {
-            drawRect(backdropBackground)
+            drawRect(if (artworkBackdrop != null) backdropBackground else opaqueFallbackBackground)
             drawContent()
         }
     } else {
         null
     }
-    val artworkBackdrop = LocalArtworkBackdrop.current
     val topEdgeBackdrop = when {
-        isIosStyle -> listLayerBackdrop
+        isIosStyle -> resolvedGlassBackdrop
         materialEdgeLayer == null -> null
         artworkBackdrop != null -> rememberCombinedBackdrop(artworkBackdrop, materialEdgeLayer)
         else -> materialEdgeLayer
@@ -569,15 +683,25 @@ fun AppSearchContentListRoute(
         if (previewContent != null) viewModel.panels.closePreview() else viewModel.panels.setFilterOpen(false)
     }
 
-    val nestedScrollConnection = remember(maxCollapsePx, searchMode) {
+    LaunchedEffect(isNavBarPinned) {
+        if (isNavBarPinned && collapseOffsetPx != 0f) {
+            collapseOffsetPx = 0f
+        }
+    }
+
+    val nestedScrollConnection = remember(maxCollapsePx, searchMode, isNavBarPinned) {
         object : NestedScrollConnection {
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (searchMode) return Offset.Zero
-                val totalY = consumed.y
-                if (totalY == 0f) return Offset.Zero
-                val delta = -totalY
-                val newOffset = (collapseOffsetPx + delta).coerceIn(0f, maxCollapsePx)
-                collapseOffsetPx = newOffset
+                val newOffset = updateSearchTopBarCollapseOffset(
+                    currentOffsetPx = collapseOffsetPx,
+                    consumedDeltaY = consumed.y,
+                    maxCollapsePx = maxCollapsePx,
+                    isNavBarPinned = isNavBarPinned,
+                    searchMode = searchMode,
+                )
+                if (newOffset != collapseOffsetPx) {
+                    collapseOffsetPx = newOffset
+                }
                 return Offset.Zero
             }
         }
@@ -670,6 +794,13 @@ fun AppSearchContentListRoute(
                         searchMode = false
                     },
                     focusRequester = focusRequester,
+                    // The pinned row overlays the full-height list. Prefer the last card, then let
+                    // the visible group pick a child if the original card was recycled.
+                    pinnedRowModifier = if (isTv && contentListItems.isNotEmpty()) {
+                        Modifier.tvDownFocusLink(cardFocus).tvDownFocusLink(visibleCards)
+                    } else {
+                        Modifier
+                    },
                     sourceTitle = resolvedSourceTitle,
                 activeQuery = filterSnapshot.listFilter.query,
                 currentSortLabel = stringResource(filterSnapshot.sortOrder.titleRes),
@@ -681,12 +812,19 @@ fun AppSearchContentListRoute(
                 listMode = listMode,
                 gridSize = gridSize,
                 topActionsHeight = topActionsHeight,
-                collapseOffsetPx = collapseOffsetPx,
+                collapseOffsetPx = resolveSearchTopBarCollapseOffset(
+                    collapseOffsetPx = collapseOffsetPx,
+                    maxCollapsePx = maxCollapsePx,
+                    isNavBarPinned = isNavBarPinned,
+                ),
                 isRandomLoading = isRandomLoading,
                 activeSpaceId = activeSpaceId,
                 onBackClick = onBackClick,
                 onSpaceSwitcherClick = onSpaceSwitcherClick,
                 onRandomClick = viewModel::openRandom,
+                onJumpToPage = if (viewModel.supportsPageJump) {
+                    { pageJumpText = ""; showPageJump = true }
+                } else null,
                 onFilterClick = {
                     if (isWideAdaptiveLayout) {
                         setFilterDrawerOpen(!panels.filterOpen)
@@ -714,7 +852,7 @@ fun AppSearchContentListRoute(
     }
 
     CompositionLocalProvider(
-        LocalLiquidGlassBackdrop provides listLayerBackdrop,
+        LocalLiquidGlassBackdrop provides resolvedGlassBackdrop,
         LocalLiquidGlassLayerBackdrop provides listLayerBackdrop,
     ) {
         androidx.compose.material3.Scaffold(contentWindowInsets = WindowInsets.navigationBars) { paddingValues ->
@@ -738,7 +876,10 @@ fun AppSearchContentListRoute(
                             bottom = paddingValues.calculateBottomPadding(),
                         ),
                         sharedTransitionEnabled = sharedTransitionEnabled,
-                        modifier = Modifier.nestedScroll(nestedScrollConnection),
+                        tvContentFocusRequester = cardFocus,
+                        modifier = Modifier.nestedScroll(nestedScrollConnection).then(
+                            if (visibleCards != null) Modifier.focusRequester(visibleCards).focusGroup() else Modifier,
+                        ),
                         onPrepareItemTransition = { _, _ -> },
                         onItemClick = itemClick@{ item ->
                             if (selectedItemsIds.isNotEmpty()) {
@@ -787,6 +928,9 @@ fun AppSearchContentListRoute(
                         onRetry = ::resolveErrorAndRetry,
                         onSecondaryAction = ::openErrorInBrowser,
                         highlightedItemId = panels.previewContentId,
+                        gridState = wideGridState,
+                        listState = wideListState,
+                        detailedListState = wideDetailedListState,
                     )
                 }
                 Box(
@@ -828,6 +972,9 @@ fun AppSearchContentListRoute(
                                     authors = authorsProperty.availableItems,
                                     selectedAuthor = authorsProperty.selectedItems.firstOrNull(),
                                     blacklistedTagCount = globalTagBlacklist.size,
+                                    showHideInLibrary = !viewModel.source.isLocal,
+                                    hideInLibrary = hideInLibrary,
+                                    onHideInLibraryChange = viewModel.filterCoordinator::setHideInLibrary,
                                     onOpenGlobalTagBlacklist = appRouter::openGlobalTagBlacklist,
                                     onRefreshFilters = viewModel.filterCoordinator::refreshFilters,
                                     onSortOrderChange = viewModel.filterCoordinator::setSortOrder,
@@ -848,7 +995,7 @@ fun AppSearchContentListRoute(
                                     textInputLabel = viewModel.filterCoordinator::getTextInputLabel,
                                     onSetTextInputValue = viewModel.filterCoordinator::setTextInputValue,
                                     modifier = Modifier.fillMaxHeight(),
-                                    contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 12.dp, bottom = 12.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
                                     onClose = { viewModel.panels.setFilterOpen(false) },
                                     savedFilters = savedFiltersProperty,
                                     isSaveEnabled = isFilterSaveEnabled,
@@ -860,10 +1007,9 @@ fun AppSearchContentListRoute(
                                 )
                         }
                     }
-                    AnimatedVisibility(
+                    SearchPreviewHost(
                         visible = previewContent != null,
-                        enter = slideInHorizontally { it } + fadeIn(),
-                        exit = slideOutHorizontally { it } + fadeOut(),
+                        onDismiss = viewModel.panels::closePreview,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(
@@ -877,45 +1023,55 @@ fun AppSearchContentListRoute(
                         // Keeps the last card on screen while it slides out.
                         var lastPreview by remember { mutableStateOf(previewContent) }
                         if (previewContent != null) lastPreview = previewContent
-                        val shownPreview = lastPreview ?: return@AnimatedVisibility
-                        Crossfade(targetState = shownPreview, label = "search-preview-card") { content ->
+                        val shownPreview = lastPreview ?: return@SearchPreviewHost
+                        SearchPreviewTransition(shownPreview) { content ->
                             SearchPreviewCard(
                                 content = content,
                                 isLoading = isPreviewDetailsLoading,
                                 hasLoadError = hasPreviewDetailsError,
                                 onClose = viewModel.panels::closePreview,
                                 onRetry = { previewReloadKey++ },
-                                onRead = { appRouter.openReader(content) },
+                                onRead = {
+                                    if (viewModel.panels.consumePreviewForReader(content.id)) {
+                                        appRouter.openReader(content)
+                                    }
+                                },
                                 onOpenDetails = {
                                     openDetailsHandler(content, contentCoverSharedKey(content, content.coverUrl))
                                 },
                                 onAddToFavorites = { appRouter.showFavoriteDialog(content) },
                                 onOpenChapter = { chapter ->
-                                    appRouter.openReader(
-                                        manga = content,
-                                        state = ReaderState(chapterId = chapter.id, page = 0, scroll = 0),
-                                    )
+                                    if (viewModel.panels.consumePreviewForReader(content.id)) {
+                                        appRouter.openReader(
+                                            manga = content,
+                                            state = ReaderState(chapterId = chapter.id, page = 0, scroll = 0),
+                                        )
+                                    }
                                 },
                                 modifier = Modifier.fillMaxSize(),
+                                style = tabletPreviewCardStyle,
+                                onShare = { ShareHelper(context).shareContentLink(content) },
                             )
                         }
                     }
                 }
-            }
-
-            if (!isWideAdaptiveLayout && showFilterSheet) {
-                StableAnchoredBottomSheet(
-                    onDismissRequest = { showFilterSheet = false },
-                    shape = RectangleShape,
-                    containerColor = Color.Transparent,
-                    dragHandle = null,
-                ) { sheetDragModifier ->
-                    SearchFilterSheetSurface(
-                        modifier = Modifier
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .fillMaxSize(),
-                        dragModifier = sheetDragModifier,
-                    ) {
+                if (!isWideAdaptiveLayout && showFilterSheet) {
+                    val density = LocalDensity.current
+                    val filterSheetUseFrosted = shouldUseFrostedFilterDrawerBackdrop(
+                        interfaceStyle = LocalInterfaceStyle.current,
+                        prefs = rememberGlassPrefsOrFallback(),
+                        hasBackdrop = LocalLiquidGlassBackdrop.current != null,
+                        tuning = LocalGlassTuning.current ?: remember { emptyGlassTuningState() },
+                    )
+                    var sheetHostHeightPx by remember { mutableFloatStateOf(0f) }
+                    val sheetVisibleHeightPx = remember { mutableFloatStateOf(0f) }
+                    val visibleHeightPxProvider = remember(sheetVisibleHeightPx) {
+                        { sheetVisibleHeightPx.floatValue }
+                    }
+                    // Hoisted outside StableAnchoredSheetLayout's per-frame `sheet(scope)` lambda
+                    // with `fillAvailableHeight = false` so dragging the sheet never recomposes
+                    // or re-measures the panel's tag/library FlowRows.
+                    val compactFilterPanelContent: @Composable () -> Unit = {
                         SearchFilterPanel(
                             sourceName = viewModel.source.name,
                             sortOrders = sortOrderProperty.availableItems,
@@ -931,6 +1087,9 @@ fun AppSearchContentListRoute(
                             authors = authorsProperty.availableItems,
                             selectedAuthor = authorsProperty.selectedItems.firstOrNull(),
                             blacklistedTagCount = globalTagBlacklist.size,
+                            showHideInLibrary = !viewModel.source.isLocal,
+                            hideInLibrary = hideInLibrary,
+                            onHideInLibraryChange = viewModel.filterCoordinator::setHideInLibrary,
                             onOpenGlobalTagBlacklist = appRouter::openGlobalTagBlacklist,
                             onRefreshFilters = viewModel.filterCoordinator::refreshFilters,
                             onSortOrderChange = viewModel.filterCoordinator::setSortOrder,
@@ -951,13 +1110,38 @@ fun AppSearchContentListRoute(
                             textInputLabel = viewModel.filterCoordinator::getTextInputLabel,
                             onSetTextInputValue = viewModel.filterCoordinator::setTextInputValue,
                             modifier = Modifier.fillMaxWidth(),
-                            fillAvailableHeight = true,
+                            fillAvailableHeight = false,
                             savedFilters = savedFiltersProperty,
                             isSaveEnabled = isFilterSaveEnabled,
                             onToggleSavedFilter = viewModel.filterCoordinator::toggleSavedFilter,
                             onSaveFilter = viewModel.filterCoordinator::saveCurrentFilter,
                             onRenameSavedFilter = viewModel.filterCoordinator::renameSavedFilter,
                             onDeleteSavedFilter = viewModel.filterCoordinator::deleteSavedFilter,
+                            onSetSavedFilterAutoEnabled = viewModel.filterCoordinator::setSavedFilterAutoEnabled,
+                        )
+                    }
+                    StableAnchoredSheetLayout(
+                        onDismissRequest = { showFilterSheet = false },
+                        scrimColor = Color.Black.copy(
+                            alpha = resolveFilterSheetScrimAlpha(filterSheetUseFrosted),
+                        ),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onSizeChanged { sheetHostHeightPx = it.height.toFloat() },
+                    ) { scope ->
+                        sheetVisibleHeightPx.floatValue =
+                            (sheetHostHeightPx - with(density) { scope.contentBottomPadding.toPx() })
+                                .coerceAtLeast(0f)
+                        SearchFilterSheetSurface(
+                            modifier = Modifier
+                                .padding(start = 12.dp, end = 12.dp, top = 8.dp)
+                                .fillMaxSize(),
+                            dragModifier = scope.dragModifier,
+                            contentTopPadding = (statusBarTopPadding - scope.contentBottomPadding)
+                                .coerceAtLeast(0.dp),
+                            contentBottomPadding = scope.contentBottomPadding,
+                            visibleHeightPxProvider = visibleHeightPxProvider,
+                            content = compactFilterPanelContent,
                         )
                     }
                 }
@@ -967,35 +1151,60 @@ fun AppSearchContentListRoute(
     }
 }
 
-internal const val GLASS_PANEL_VEIL_ALPHA = 0.9f
-
-/** The tablet filter drawer's surface: glass under the iOS style, an opaque card otherwise. */
+/** The tablet filter drawer's surface: frosted Favourites-style glass under iOS style, solid card otherwise. */
 @Composable
 private fun SearchFilterDrawerSurface(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    if (LocalInterfaceStyle.current == InterfaceStyle.IOS) {
-        val shape = RoundedRectangle(28.dp)
-        GlassSurface(
-            modifier = modifier.clip(shape),
-            shape = shape,
-            style = GlassDefaults.prominentStyle(),
-            componentRole = GlassComponentRole.BottomPanel,
+    SearchFilterDrawerGlassSurface(
+        modifier = modifier,
+        content = content,
+    )
+}
+
+/**
+ * A TV remote needs a separate focus owner: an overlay drawn in the same window otherwise
+ * leaves D-pad events on the grid underneath. Closing the window returns to the same card.
+ * Touch layouts intentionally keep the non-modal preview and its slide animation.
+ */
+@Composable
+internal fun BoxScope.SearchPreviewHost(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier,
+    content: @Composable () -> Unit,
+) {
+    if (!LocalUiPresentationConfig.current.isTv) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInHorizontally { it } + fadeIn(),
+            exit = slideOutHorizontally { it } + fadeOut(),
+            modifier = modifier,
+        ) { content() }
+    } else if (visible) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
-            // The glass tint alone lets the grid's covers and titles show through the controls.
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface.copy(alpha = GLASS_PANEL_VEIL_ALPHA))) {
-                content()
+            val previewFocus = remember { FocusRequester() }
+            Box(Modifier.fillMaxSize()) {
+                Box(modifier.focusRequester(previewFocus).focusGroup()) { content() }
+            }
+            LaunchedEffect(previewFocus) {
+                withFrameNanos { }
+                previewFocus.requestFocus()
             }
         }
+    }
+}
+
+/** A same-work metadata refresh must not dispose the remote's currently focused action. */
+@Composable
+private fun SearchPreviewTransition(target: Content, content: @Composable (Content) -> Unit) {
+    if (LocalUiPresentationConfig.current.isTv) {
+        content(target)
     } else {
-        Surface(
-            modifier = modifier,
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shadowElevation = 8.dp,
-        ) {
-            content()
-        }
+        Crossfade(targetState = target, label = "search-preview-card", content = content)
     }
 }

@@ -4,13 +4,13 @@ import android.content.Intent
 import android.content.ContentValues
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ComposeFoundationFlags
@@ -53,6 +53,7 @@ import androidx.core.app.ShareCompat
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import org.skepsun.kototoro.reader.ui.remindToTakeReadingBreaks
 import org.skepsun.kototoro.core.model.isNsfw
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -61,10 +62,10 @@ import dagger.hilt.android.AndroidEntryPoint
 import android.util.SparseArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.skepsun.kototoro.core.model.getLocalizedTitle
@@ -75,12 +76,15 @@ import org.skepsun.kototoro.core.util.ext.isPageEbookChapter
 import org.skepsun.kototoro.bookmarks.domain.novelBookmarkProgress
 import org.skepsun.kototoro.core.util.ext.isTextEbookChapter
 import org.skepsun.kototoro.R
+import org.skepsun.kototoro.reader.novel.tts.engine.sortedSystemVoices
+import org.skepsun.kototoro.reader.novel.tts.engine.systemVoiceLabel
 import org.skepsun.kototoro.BuildConfig
 import org.skepsun.kototoro.core.model.isLocal
-import org.skepsun.kototoro.core.model.parcelable.ParcelableContent
 import org.skepsun.kototoro.core.nav.AppRouter
 import org.skepsun.kototoro.core.nav.ContentIntent
 import org.skepsun.kototoro.core.parser.ContentRepository
+import org.skepsun.kototoro.core.parser.kotatsu.KotatsuParserRepository
+import org.skepsun.kototoro.core.parser.kotatsu.KotatsuParserSource
 import org.skepsun.kototoro.core.prefs.AppSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.skepsun.kototoro.core.model.getLocale
@@ -88,9 +92,14 @@ import org.skepsun.kototoro.download.ui.worker.DownloadTask
 import org.skepsun.kototoro.download.ui.worker.DownloadTaskKind
 import org.skepsun.kototoro.download.ui.worker.DownloadWorker
 import org.skepsun.kototoro.download.ui.worker.ExecutionChapterRef
+import org.skepsun.kototoro.reader.translate.compose.RemoteTranslationConsentDialog
 import org.skepsun.kototoro.reader.translate.data.ChapterTranslationStore
 import org.skepsun.kototoro.reader.translate.data.resolveChapterTranslationKey
 import org.skepsun.kototoro.reader.translate.data.resolveChapterTranslationLanguagePair
+import org.skepsun.kototoro.reader.translate.domain.PendingRemoteTranslationConsent
+import org.skepsun.kototoro.reader.translate.domain.RemoteTranslationConsentDecision
+import org.skepsun.kototoro.reader.translate.domain.evaluateRemoteAskBookConsent
+import org.skepsun.kototoro.reader.translate.domain.evaluateRemoteTranslationConsent
 import org.skepsun.kototoro.core.prefs.ReaderMode
 import org.skepsun.kototoro.core.prefs.observeAsFlow
 import org.skepsun.kototoro.core.prefs.observeAsState
@@ -105,7 +114,7 @@ import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassLayerBackdrop
 import org.skepsun.kototoro.local.epub.EpubError
 import org.skepsun.kototoro.local.epub.EpubException
 import org.skepsun.kototoro.local.epub.buildEpubChapterUrl
-import org.skepsun.kototoro.local.epub.resolveLocalEpubFile
+import org.skepsun.kototoro.local.epub.expandDownloadedEpubChapters
 import org.skepsun.kototoro.core.prefs.InterfaceStyle
 import org.skepsun.kototoro.core.ui.theme.LocalInterfaceStyle
 import org.skepsun.kototoro.core.util.ext.getParcelableExtraCompat
@@ -114,6 +123,7 @@ import org.skepsun.kototoro.core.util.ext.isAnimationsEnabled
 import org.skepsun.kototoro.core.util.ext.isNightMode
 import org.skepsun.kototoro.core.util.ext.performConfirmHapticFeedback
 import org.skepsun.kototoro.core.util.ext.performRejectHapticFeedback
+import org.skepsun.kototoro.core.util.ext.processLifecycleScope
 import org.skepsun.kototoro.core.util.ext.copyToClipboard
 import org.skepsun.kototoro.core.util.ShareHelper
 import org.skepsun.kototoro.parsers.model.Content
@@ -137,6 +147,9 @@ import org.skepsun.kototoro.reader.novel.compose.ComposeNovelChaptersSheet
 import androidx.compose.foundation.isSystemInDarkTheme
 import org.skepsun.kototoro.reader.novel.compose.NovelChromeTheme
 import org.skepsun.kototoro.reader.novel.NovelReaderThemePreset
+import org.skepsun.kototoro.reader.novel.ambience.AndroidAmbienceOutput
+import org.skepsun.kototoro.reader.novel.ambience.NovelAmbienceSession
+import org.skepsun.kototoro.reader.novel.ambience.ReaderAmbienceStore
 import org.skepsun.kototoro.reader.novel.compose.ComposeNovelReaderOptionsSheet
 import org.skepsun.kototoro.reader.novel.compose.TranslationTextEditorDialog
 import org.skepsun.kototoro.core.dictionary.DictPair
@@ -276,6 +289,7 @@ class NovelReaderActivity :
 
     private lateinit var scrollTimer: org.skepsun.kototoro.reader.ui.ScrollTimer
     private lateinit var manga: Content
+    private var ambience by mutableStateOf<NovelAmbienceSession?>(null)
 
     /** Chapters whose translation is stored for the current settings; drives the chapter panel badge. */
     private val translatedChapterIds = MutableStateFlow<Set<Long>>(emptySet())
@@ -313,21 +327,27 @@ class NovelReaderActivity :
      */
     private fun translateChapterFromSheet(chapter: ContentChapter, isRetranslation: Boolean) {
         val content = if (::manga.isInitialized) manga else return
-        lifecycleScope.launch {
-            val task = DownloadTask.createExecutionTask(
-                executionMangaId = content.id,
-                displayMangaId = content.id,
-                isPaused = false,
-                isSilent = true,
-                executionChapterIds = longArrayOf(chapter.id),
-                executionChapterRefs = listOf(ExecutionChapterRef.fromChapter(chapter)),
-                destination = null,
-                format = null,
-                allowMeteredNetwork = true,
-                kind = DownloadTaskKind.TRANSLATE,
-                isRetranslation = isRetranslation,
-            )
-            downloadScheduler.schedule(setOf(content to task))
+        if (!hasTranslationConfig()) {
+            showReaderMessage(getString(R.string.novel_reader_translation_not_configured), 3000L)
+            return
+        }
+        runWithRemoteTranslationConsent {
+            lifecycleScope.launch {
+                val task = DownloadTask.createExecutionTask(
+                    executionMangaId = content.id,
+                    displayMangaId = content.id,
+                    isPaused = false,
+                    isSilent = true,
+                    executionChapterIds = longArrayOf(chapter.id),
+                    executionChapterRefs = listOf(ExecutionChapterRef.fromChapter(chapter)),
+                    destination = null,
+                    format = null,
+                    allowMeteredNetwork = true,
+                    kind = DownloadTaskKind.TRANSLATE,
+                    isRetranslation = isRetranslation,
+                )
+                downloadScheduler.schedule(setOf(content to task))
+            }
         }
     }
 
@@ -370,7 +390,46 @@ class NovelReaderActivity :
     private lateinit var repository: ContentRepository
     private var originalContent: Content? = null  // Store original for online fallback
     private lateinit var readerSettings: NovelReaderSettings
+    private var importingLocalFont = false
+    private val localFontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || importingLocalFont) return@registerForActivityResult
+        importingLocalFont = true
+        lifecycleScope.launch {
+            try {
+                val revision = withContext(Dispatchers.IO) {
+                    LocalNovelFontStore.import(applicationContext, uri)
+                }
+                if (revision == null) {
+                    showReaderMessage(R.string.novel_reader_font_import_failed)
+                } else {
+                    val updated = readerSettings.copy(font = NovelReaderFont.LOCAL, localFontRevision = revision)
+                    composeReaderViewModel.publishSettings(updated)
+                    applyNovelReaderSettings(updated)
+                }
+            } finally {
+                importingLocalFont = false
+            }
+        }
+    }
+
+    private fun pickLocalNovelFont() {
+        if (importingLocalFont) return
+        try {
+            // Providers often report TTF and OTF as application/octet-stream.
+            localFontPicker.launch(arrayOf("*/*"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            showReaderMessage(R.string.novel_reader_font_picker_unavailable)
+        }
+    }
     private lateinit var epubInternalChapterLoader: EpubInternalChapterLoader
+    private var initialWorkTitle: String = ""
+    private var contentInitJob: Job? = null
+    private var replaceRulesObservationJob: Job? = null
+
+    private val isContentInitialized: Boolean
+        get() = ::manga.isInitialized && ::repository.isInitialized
+
+    private fun currentWorkTitle(): String = if (::manga.isInitialized) manga.title else initialWorkTitle
 
     private var chapters: List<ContentChapter> = emptyList()
     private var displayChapters: List<ContentChapter> = emptyList()
@@ -403,6 +462,7 @@ class NovelReaderActivity :
     private var translationEditorRevision by mutableStateOf(0)
     private var glossaryDraft by mutableStateOf<String?>(null)
     private var glossarySaving by mutableStateOf(false)
+    private var pendingRemoteTranslationConsent by mutableStateOf<PendingRemoteTranslationConsent?>(null)
 
     override val readerMode: ReaderMode?
         get() = ReaderMode.STANDARD
@@ -416,6 +476,7 @@ class NovelReaderActivity :
     private var ttsService: org.skepsun.kototoro.reader.novel.tts.TtsService? = null
     private var isTtsBound = false
     private var ttsScrollModeChapterIndex: Int = -1
+    private var ttsPlaybackChapterId: Long? = null
     private var readerPalette: NovelReaderPalette? = null
     private var ttsVoiceDialogState by mutableStateOf<NovelTtsVoiceDialogState?>(null)
     private val eInkRefreshPolicy = EInkRefreshPolicy()
@@ -452,12 +513,19 @@ class NovelReaderActivity :
 
             lifecycleScope.launch {
                 ttsService?.getState()?.collect { state ->
+                    ambience?.speechChanged(state)
                     composeReaderViewModel.publishTtsState(state)
 
                     if (state == org.skepsun.kototoro.reader.novel.tts.TtsState.PLAYING) {
-                        // TODO string sync highlighting
+                        // Highlighting is driven by getPlayingTokenIndex() below
                     } else if (state == org.skepsun.kototoro.reader.novel.tts.TtsState.IDLE) {
-                        composeReaderViewModel.publishTtsHighlight(null)
+                        ttsPlaybackChapterId = null
+                        composeReaderViewModel.publishTtsHighlight(null, null)
+                    } else if (state == org.skepsun.kototoro.reader.novel.tts.TtsState.ERROR) {
+                        val message = ttsService?.getFailureMessage()
+                            ?: getString(R.string.novel_reader_tts_engine_failed)
+                        showReaderMessage(message, 3500L)
+                        ttsService?.stopTts()
                     }
 
                     // 当当前页朗读完成时，自动翻页并继续朗读
@@ -473,13 +541,17 @@ class NovelReaderActivity :
             lifecycleScope.launch {
                 ttsService?.getPlayingTokenIndex()?.collectLatest { index ->
                     val range = index?.let { ttsService?.getToken(it)?.range }
-                    composeReaderViewModel.publishTtsHighlight(range)
+                    composeReaderViewModel.publishTtsHighlight(
+                        range = range,
+                        chapterId = if (range != null) ttsPlaybackChapterId else null,
+                    )
                 }
             }
         }
         override fun onServiceDisconnected(name: android.content.ComponentName?) {
             isTtsBound = false
             ttsService = null
+            ambience?.speechChanged(org.skepsun.kototoro.reader.novel.tts.TtsState.IDLE)
         }
     }
 
@@ -494,6 +566,7 @@ class NovelReaderActivity :
     }
 
     override fun onPause() {
+        ambience?.interrupt()
         tvKeyDispatcher.reset()
         super.onPause()
         if (::scrollTimer.isInitialized && scrollTimer.isActive.value) {
@@ -505,7 +578,8 @@ class NovelReaderActivity :
 
     override fun onStop() {
         super.onStop()
-        finishReadingSession()
+        // Back can destroy this Activity while the final Room transaction is still queued.
+        finishReadingSession(saveScope = processLifecycleScope)
         composeReaderViewModel.clearDiscordRpc()
         if (isFinishing) {
             ttsService?.stopTts()
@@ -538,7 +612,19 @@ class NovelReaderActivity :
         )
     }
 
+    override fun onResume() {
+        super.onResume()
+        checkActiveNovelTranslationConsentIfNeeded()
+        if (returningFromNovelSettings) {
+            returningFromNovelSettings = false
+            val updated = NovelReaderSettings.load(this).copy(isTranslationEnabled = readerSettings.isTranslationEnabled)
+            applyNovelReaderSettings(updated)
+            composeReaderViewModel.publishSettings(updated)
+        }
+    }
+
     override fun onDestroy() {
+        ambience?.release()
         restoreNovelSystemTextToolbar()
         super.onDestroy()
     }
@@ -546,6 +632,7 @@ class NovelReaderActivity :
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tvPresentationEnabled = resolveUiPresentationConfig(this, settings).isTv
+        remindToTakeReadingBreaks(settings)
 
         // Compose 1.12 enables the new Android text context menu by default. It bypasses
         // LocalTextToolbar, so the reader's own selection actions would otherwise be shown
@@ -622,70 +709,84 @@ class NovelReaderActivity :
             .onEach(::setKeepScreenOn)
             .launchIn(lifecycleScope)
 
-        val parcelable = intent.getParcelableExtraCompat<ParcelableContent>(AppRouter.KEY_MANGA)
-        val mangaSeed = runBlocking {
-            contentDataRepository.resolveIntent(ContentIntent(intent), withChapters = true)
-        } ?: parcelable?.manga
-        if (mangaSeed == null) {
-            finish()
-            return
-        }
+        // 进入当前小说时显式清空上一轮阅读会话中的翻译状态，
+        // 但不清理长期翻译缓存。
+        resetTranslationSession()
 
-        // Save original manga for online fallback（若当前是本地 URI，尝试从 index.json 恢复对应的远端信息以获得原始 URL）
-        val isContentSeedLocalUrl = mangaSeed.url.let { it.startsWith("file://") || it.startsWith("zip://") || it.startsWith("cbz://") || it.startsWith("local://") }
-        val maybeRemote = runCatching {
-            runBlocking {
-                if (isContentSeedLocalUrl) localContentRepository.getRemoteContent(mangaSeed) else null
-            }
-        }.getOrNull()
-        originalContent = maybeRemote ?: mangaSeed
+        epubInternalChapterLoader = EpubInternalChapterLoader(
+            context = this,
+            epubFileManager = epubFileManager,
+            epubChapterMappingDao = epubChapterMappingDao,
+            epubContentCache = epubContentCache,
+        )
 
-        val local = runCatching {
-            runBlocking {
-                localContentRepository.findSavedContent(mangaSeed, withDetails = true)
-            }
-        }.getOrNull()
-        manga = local?.manga ?: mangaSeed
+        val contentIntent = ContentIntent(intent)
+        val fallbackManga = contentIntent.manga
+        initialWorkTitle = fallbackManga?.title.orEmpty()
 
-        // 如果是从历史记录进入（可能 URL 是 local 但 source 已修正）或者来源是 Unknown，
-        // 尝试修正为原始来源以支持在线跳转，并确保有远程 URL 可用
-        if ((manga.source.name.startsWith("LOCAL") || manga.source == org.skepsun.kototoro.core.model.UnknownContentSource)
-            && originalContent != null) {
-            manga = manga.copy(source = originalContent!!.source, url = originalContent!!.url)
-            android.util.Log.d("NovelReaderActivity", "Fixed manga source to ${manga.source.name} and URL to ${manga.url}")
-        }
-        if (local != null && (manga.chapters.isNullOrEmpty())) {
-            // 某些情况下索引未带章节，兜底从本地解析一遍
-            runCatching {
-                manga = runBlocking { localContentRepository.getDetails(manga) }
-                android.util.Log.d(
-                    "NovelReaderActivity",
-                    "Refetched local details, chapters=${manga.chapters?.size ?: 0}",
-                )
-            }.onFailure {
-                android.util.Log.w("NovelReaderActivity", "Failed to refetch local details", it)
-            }
-            // 再次兜底：直接用 LocalContentParser 解析目录/CBZ
-            if (manga.chapters.isNullOrEmpty()) {
-                runCatching {
-                    val uri = Uri.parse(manga.url)
-                    val localTarget = resolveLocalEpubFile(
-                        manga.url,
-                        uri.path.takeIf { uri.fragment == null && '?' !in manga.url },
-                    )
-                    val parser = localTarget?.let(org.skepsun.kototoro.local.data.input.LocalContentParser::getOrNull)
-                    if (parser != null) {
-                        manga = runBlocking { parser.getContent(withDetails = true).manga }
-                        android.util.Log.d(
-                            "NovelReaderActivity",
-                            "Parsed chapters via LocalContentParser fallback, count=${manga.chapters?.size ?: 0}",
-                        )
-                    }
-                }.onFailure {
-                    android.util.Log.w("NovelReaderActivity", "Fallback parse failed", it)
+        spaceSwitcherDelegate.bind(
+            activity = this,
+            snackbarAnchor = contentRoot,
+            origin = SpaceSwitchOrigin.NOVEL_READER,
+            availabilityProvider = {
+                if (isContentInitialized) {
+                    SpaceSwitchAvailability.SAVE_AND_SWITCH
+                } else {
+                    SpaceSwitchAvailability.UNAVAILABLE
                 }
-            }
+            },
+            progressFlusher = SpaceProgressFlusher { flushForSpaceSwitch() },
+        )
+        spaceSwitcherDelegate.setControlsVisible(isUiVisible)
+
+        if (initialWorkTitle.isNotEmpty()) {
+            title = initialWorkTitle
+            supportActionBar?.title = initialWorkTitle
         }
+
+        applyReaderPalette()
+        applyReaderBrightness(readerSettings)
+
+        updateDualPageMode()
+        updateFullscreenMode()
+        updateReadingStatusVisibility()
+
+        applyInitialUiVisibility()
+        showLoading(true)
+
+        setupComposeContent()
+
+        contentInitJob?.cancel()
+        contentInitJob = lifecycleScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                resolveNovelReaderContent(
+                    contentIntent = contentIntent,
+                    fallbackManga = fallbackManga,
+                    contentDataRepository = contentDataRepository,
+                    localContentRepository = localContentRepository,
+                )
+            }
+            if (isFinishing || isDestroyed) {
+                return@launch
+            }
+            if (resolved == null) {
+                showLoading(false)
+                finish()
+                return@launch
+            }
+            onContentResolved(resolved)
+        }
+    }
+
+    private fun onContentResolved(resolved: ResolvedNovelContent) {
+        originalContent = resolved.originalContent
+        manga = resolved.manga
+        ambience?.release()
+        ambience = NovelAmbienceSession(
+            store = ReaderAmbienceStore(applicationContext),
+            output = AndroidAmbienceOutput(applicationContext),
+            book = manga.id.takeUnless { it == 0L || settings.isIncognitoModeEnabled(manga.isNsfw()) },
+        ).also { session -> ttsService?.getState()?.value?.let(session::speechChanged) }
 
         replaceRulesEnabled = novelBookPreferences.areReplaceRulesEnabled(manga)
         disabledReplaceRuleIds = novelBookPreferences.getDisabledReplaceRuleIds(manga)
@@ -704,60 +805,36 @@ class NovelReaderActivity :
             disabledRuleIds = disabledReplaceRuleIds,
         )
 
-        // 进入当前小说时显式清空上一轮阅读会话中的翻译状态，
-        // 但不清理长期翻译缓存。
-        resetTranslationSession()
-
         repository = mangaRepositoryFactory.create(manga.source)
-        if (local != null) {
+        if (resolved.isLocal) {
             android.util.Log.d("NovelReaderActivity", "Using local manga for reading: ${manga.title}")
         }
-        epubInternalChapterLoader = EpubInternalChapterLoader(
-            context = this,
-            epubFileManager = epubFileManager,
-            epubChapterMappingDao = epubChapterMappingDao,
-            epubContentCache = epubContentCache
-        )
 
-        android.util.Log.d("NovelReaderActivity", "=== onCreate ===")
+        android.util.Log.d("NovelReaderActivity", "=== onCreate (resolved) ===")
         android.util.Log.d("NovelReaderActivity", "Content: id=${manga.id}, title=${manga.title}")
         android.util.Log.d("NovelReaderActivity", "Content has chapters: ${manga.chapters != null}, count: ${manga.chapters?.size ?: 0}")
         android.util.Log.d("NovelReaderActivity", "Repository type: ${repository.javaClass.simpleName}")
 
-        spaceSwitcherDelegate.bind(
-            activity = this,
-            snackbarAnchor = contentRoot,
-            origin = SpaceSwitchOrigin.NOVEL_READER,
-            availabilityProvider = { SpaceSwitchAvailability.SAVE_AND_SWITCH },
-            progressFlusher = SpaceProgressFlusher { flushForSpaceSwitch() },
-        )
-        spaceSwitcherDelegate.setControlsVisible(isUiVisible)
-
         // 设置标题为小说名称
         title = manga.title
         supportActionBar?.title = manga.title
+        composeReaderViewModel.publishChrome(
+            controlsVisible = isUiVisible,
+            workTitle = currentWorkTitle(),
+        )
+        spaceSwitcherDelegate.invalidateAvailability()
         observeReplaceRules()
         setupImageHeaders()
-        setupComposeContent()
-
-        applyReaderPalette()
-        applyReaderBrightness(readerSettings)
-
-        applyReadingModeToggles()
-
-        updateDualPageMode()
-        updateFullscreenMode()
-        updateReadingStatusVisibility()
-
-        applyInitialUiVisibility()
 
         loadChapters()
     }
 
     private fun setupImageHeaders() {
         imageHeadersProvider = { imageUrl ->
-            val source = manga.source
-            if (source.name == "BILINOVEL") {
+            val source = if (::manga.isInitialized) manga.source else null
+            if (source == null) {
+                null
+            } else if (source.name == "BILINOVEL") {
                 mapOf(
                     "Referer" to "https://www.bilinovel.com/",
                     "Origin" to "https://www.bilinovel.com",
@@ -842,8 +919,8 @@ class NovelReaderActivity :
             onDismissTools = ::onToolsPanelDismissed,
             onShowSettings = { composeReaderViewModel.showSettings(readerSettings) },
             onShowChapters = ::showChaptersSheet,
-            onShowReplaceRules = composeReaderViewModel::showReplaceRules,
-            onShowMarkings = composeReaderViewModel::showMarkings,
+            onShowReplaceRules = { if (isContentInitialized) composeReaderViewModel.showReplaceRules() },
+            onShowMarkings = { if (isContentInitialized) composeReaderViewModel.showMarkings() },
             onToggleTranslation = ::toggleTranslation,
             onToggleReplaceRules = ::toggleReplaceRules,
             onDismissReplaceRules = composeReaderViewModel::dismissReplaceRules,
@@ -897,6 +974,7 @@ class NovelReaderActivity :
             onTtsNext = { ttsService?.seekNext() },
             onTtsSpeedChange = ::onTtsSpeedChange,
             onTtsVoice = ::showVoiceSelectionDialog,
+            onHideTtsControls = composeReaderViewModel::hideTtsControls,
             onTtsClose = {
                 onTtsStopClicked()
                 composeReaderViewModel.hideTtsControls()
@@ -904,7 +982,7 @@ class NovelReaderActivity :
         )
         composeReaderViewModel.publishChrome(
             controlsVisible = isUiVisible,
-            workTitle = manga.title,
+            workTitle = currentWorkTitle(),
         )
         setFullscreenComposeContent {
             KototoroTheme {
@@ -953,8 +1031,8 @@ class NovelReaderActivity :
                             onSettingsChanged = ::applyNovelReaderSettings,
                             onToggleTranslation = ::toggleTranslation,
                             onToggleReplaceRules = ::toggleReplaceRules,
-                            onShowReplaceRules = composeReaderViewModel::showReplaceRules,
-                            onShowMarkings = composeReaderViewModel::showMarkings,
+                            onShowReplaceRules = { if (isContentInitialized) composeReaderViewModel.showReplaceRules() },
+                            onShowMarkings = { if (isContentInitialized) composeReaderViewModel.showMarkings() },
                             onDismissReplaceRules = composeReaderViewModel::dismissReplaceRules,
                             onReplaceRuleToggle = ::toggleReplaceRule,
                             onDismissMarkings = composeReaderViewModel::dismissMarkings,
@@ -964,6 +1042,8 @@ class NovelReaderActivity :
                             onAutoScroll = { onScrollTimerClick(false) },
                             onTts = ::onTtsClick,
                             onClearTranslationCache = ::onClearTranslationCacheClick,
+                            onOpenReaderSettings = ::openNovelReaderSettings,
+                            onImportLocalFont = ::pickLocalNovelFont,
                             onChapterSelected = ::onChapterSelected,
                             onSearchResultSelected = ::jumpToNovelSearchResult,
                             onTtsPrevious = { ttsService?.seekPrev() },
@@ -1080,6 +1160,7 @@ class NovelReaderActivity :
                                 // chrome) so the panel covers the screen and its glass shows the page.
                                 ComposeNovelReaderOptionsSheet(
                                     settings = novelSettings,
+                                    ambience = ambience,
                                     onDismiss = callbacks.onDismissSettings,
                                     onSettingsChanged = callbacks.onSettingsChanged,
                                     onToggleTranslation = callbacks.onToggleTranslation,
@@ -1092,6 +1173,8 @@ class NovelReaderActivity :
                                     autoScrollActive = state.autoScroll.active,
                                     onTts = callbacks.onTts,
                                     onClearTranslationCache = callbacks.onClearTranslationCache,
+                                    onOpenSettings = ::openNovelReaderSettings,
+                                    onImportLocalFont = ::pickLocalNovelFont,
                                     onEditTranslation = ::openTranslationEditor,
                                     onEditGlossary = ::openGlossaryEditor,
                                     eInkMode = isEInkModeEnabled,
@@ -1210,6 +1293,20 @@ class NovelReaderActivity :
                             )
                         }
                         NovelTranslationEditors()
+                        pendingRemoteTranslationConsent?.let { pending ->
+                            RemoteTranslationConsentDialog(
+                                request = pending.request,
+                                onConfirm = {
+                                    settings.recordRemoteTranslationConsent(pending.request.consentKey)
+                                    pendingRemoteTranslationConsent = null
+                                    pending.onConfirm()
+                                },
+                                onDismiss = {
+                                    pendingRemoteTranslationConsent = null
+                                    pending.onDismiss()
+                                },
+                            )
+                        }
                         novelAiAskTarget?.let { target ->
                             AlertDialog(
                                 onDismissRequest = ::dismissNovelAiAsk,
@@ -1327,6 +1424,7 @@ class NovelReaderActivity :
         }
     }
     private fun openInlineImage(image: NovelInlineImageRequest) {
+        if (!::manga.isInitialized) return
         val router = AppRouter(this)
         val canUseStandardViewer = image.epubFilePath.isNullOrBlank() &&
             image.headers.isEmpty() &&
@@ -1350,10 +1448,12 @@ class NovelReaderActivity :
     }
 
     override fun getParentActivityIntent(): Intent? {
+        if (!::manga.isInitialized) return super.getParentActivityIntent()
         return AppRouter.detailsIntent(this, manga)
     }
 
     override fun switchPageBy(delta: Int) {
+        if (!isContentInitialized) return
         if (readerSettings.readingMode == ReadingMode.SCROLL) {
             if (delta > 0 && ::scrollTimer.isInitialized && scrollTimer.isActive.value) {
                 if (currentChapterIndex + 1 in chapters.indices) {
@@ -1387,6 +1487,7 @@ class NovelReaderActivity :
     }
 
     override fun switchChapterBy(delta: Int) {
+        if (!isContentInitialized) return
         val targetIndex = currentChapterIndex + delta
         if (targetIndex in chapters.indices) {
             val previousState = currentReaderState()
@@ -1536,6 +1637,7 @@ class NovelReaderActivity :
     }
 
     private fun toggleTranslation() {
+        if (!isContentInitialized) return
         val enabled = !readerSettings.isTranslationEnabled
         if (enabled && !hasTranslationConfig()) {
             // 没配引擎时不要先把开关翻成"开"：否则状态说在翻译、屏幕上却什么都没变。
@@ -1545,17 +1647,23 @@ class NovelReaderActivity :
             )
             return
         }
-        readerSettings = readerSettings.copy(isTranslationEnabled = enabled)
-        readerSettings.save(this)
-        composeReaderViewModel.publishSettings(readerSettings)
         if (enabled) {
-            startTranslation()
+            runWithRemoteTranslationConsent {
+                readerSettings = readerSettings.copy(isTranslationEnabled = true)
+                readerSettings.save(this)
+                composeReaderViewModel.publishSettings(readerSettings)
+                startTranslationInternal()
+            }
         } else {
+            readerSettings = readerSettings.copy(isTranslationEnabled = false)
+            readerSettings.save(this)
+            composeReaderViewModel.publishSettings(readerSettings)
             clearTranslation()
         }
     }
 
     private fun toggleReplaceRules() {
+        if (!::manga.isInitialized) return
         replaceRulesEnabled = !replaceRulesEnabled
         novelBookPreferences.setReplaceRulesEnabled(manga, replaceRulesEnabled)
         composeReaderViewModel.publishReplaceRulesEnabled(replaceRulesEnabled)
@@ -1573,8 +1681,10 @@ class NovelReaderActivity :
     }
 
     private fun observeReplaceRules() {
-        replaceRuleRepository.observeAll()
+        replaceRulesObservationJob?.cancel()
+        replaceRulesObservationJob = replaceRuleRepository.observeAll()
             .onEach { rules ->
+                if (!::manga.isInitialized) return@onEach
                 composeReaderViewModel.publishReplaceRules(
                     rules = replaceRuleRepository.filterRulesForBook(
                         rules = rules,
@@ -1589,6 +1699,7 @@ class NovelReaderActivity :
     }
 
     private fun toggleReplaceRule(rule: ReplaceRule, enabled: Boolean) {
+        if (!::manga.isInitialized) return
         lifecycleScope.launch {
             novelBookPreferences.setReplaceRuleEnabled(manga, rule.id, enabled)
             disabledReplaceRuleIds = novelBookPreferences.getDisabledReplaceRuleIds(manga)
@@ -1606,6 +1717,77 @@ class NovelReaderActivity :
     }
 
     private fun startTranslation() {
+        if (!isContentInitialized) return
+        val content = getCurrentChapterContent()
+        if (content.isNullOrBlank()) {
+            showReaderMessage(getString(R.string.novel_reader_translation_no_content), 2000L)
+            return
+        }
+        if (!hasTranslationConfig()) {
+            showReaderMessage(
+                getString(R.string.novel_reader_translation_not_configured),
+                3000L,
+            )
+            return
+        }
+        runWithRemoteTranslationConsent(
+            onDismiss = ::disableNovelTranslationAfterConsentCancelled,
+        ) {
+            startTranslationInternal()
+        }
+    }
+
+    private fun checkActiveNovelTranslationConsentIfNeeded() {
+        if (!isContentInitialized || !readerSettings.isTranslationEnabled || pendingRemoteTranslationConsent != null) {
+            return
+        }
+        val decision = settings.evaluateRemoteTranslationConsent(
+            isNovel = true,
+            customProviderLabel = getString(R.string.ai_api_provider_custom),
+        )
+        if (decision is RemoteTranslationConsentDecision.RequiresConsent) {
+            translationJob?.cancel()
+            pendingRemoteTranslationConsent = PendingRemoteTranslationConsent(
+                request = decision.request,
+                onConfirm = { startTranslationInternal() },
+                onDismiss = ::disableNovelTranslationAfterConsentCancelled,
+            )
+        }
+    }
+
+    private fun disableNovelTranslationAfterConsentCancelled() {
+        if (readerSettings.isTranslationEnabled) {
+            readerSettings = readerSettings.copy(isTranslationEnabled = false)
+            readerSettings.save(this)
+            composeReaderViewModel.publishSettings(readerSettings)
+        }
+        clearTranslation()
+    }
+
+    private fun runWithRemoteTranslationConsent(
+        onDismiss: () -> Unit = {},
+        onAllowed: () -> Unit,
+    ) {
+        when (
+            val decision = settings.evaluateRemoteTranslationConsent(
+                isNovel = true,
+                customProviderLabel = getString(R.string.ai_api_provider_custom),
+            )
+        ) {
+            RemoteTranslationConsentDecision.Allowed -> onAllowed()
+            is RemoteTranslationConsentDecision.RequiresConsent -> {
+                translationJob?.cancel()
+                pendingRemoteTranslationConsent = PendingRemoteTranslationConsent(
+                    request = decision.request,
+                    onConfirm = onAllowed,
+                    onDismiss = onDismiss,
+                )
+            }
+        }
+    }
+
+    private fun startTranslationInternal() {
+        if (!isContentInitialized) return
         translationJob?.cancel()
         val content = getCurrentChapterContent()
         android.util.Log.d("NovelReaderActivity", "startTranslation: content length=${content?.length ?: 0}")
@@ -1646,6 +1828,8 @@ class NovelReaderActivity :
                     targetLang = targetLang,
                     displayMode = displayMode,
                     bookKey = "${manga.source.name}:${manga.id}",
+                    style = readerSettings.translationStyle,
+                    customPrompt = readerSettings.translationCustomPrompt,
                 ).collect { translation ->
                     android.util.Log.d("NovelReaderActivity", "Translation progress: complete=${translation.isComplete}, translations=${translation.translations.size}")
                     machineTranslations.put(chapterIndex, translation)
@@ -1737,6 +1921,7 @@ class NovelReaderActivity :
     private fun translationBookKey() = "${manga.source.name}:${manga.id}"
 
     private fun translationCorrectionScope(chapterIndex: Int): String? {
+        if (!::manga.isInitialized) return null
         val chapter = chapters.getOrNull(chapterIndex) ?: return null
         return "${translationBookKey()}:${chapter.id}:${settings.readerTranslationTargetLanguage}"
     }
@@ -1748,6 +1933,7 @@ class NovelReaderActivity :
     }
 
     private fun openTranslationEditor() {
+        if (!isContentInitialized) return
         val chapterIndex = currentChapterIndex
         if (machineTranslations[chapterIndex]?.isComplete == true) {
             translationEditor = chapterIndex
@@ -1757,10 +1943,11 @@ class NovelReaderActivity :
     }
 
     private fun openGlossaryEditor() {
+        if (!::manga.isInitialized) return
         val bookKey = translationBookKey()
         lifecycleScope.launch {
             runCatchingCancellable { translationDictionary.get(bookKey) }.onSuccess { dictionary ->
-                if (bookKey == translationBookKey()) {
+                if (::manga.isInitialized && bookKey == translationBookKey()) {
                     glossaryDraft = dictionary.pairs.filterNot(DictPair::excluded)
                         .joinToString("\n") { "${it.original} = ${it.translation}" }
                 }
@@ -1769,13 +1956,14 @@ class NovelReaderActivity :
     }
 
     private fun saveGlossary(pairs: List<DictPair>) {
+        if (!::manga.isInitialized) return
         val bookKey = translationBookKey()
         glossarySaving = true
         lifecycleScope.launch {
             try {
                 runCatchingCancellable { translationDictionary.replace(bookKey, pairs) }.onSuccess {
                     glossaryDraft = null
-                    if (readerSettings.isTranslationEnabled && bookKey == translationBookKey()) startTranslation()
+                    if (readerSettings.isTranslationEnabled && ::manga.isInitialized && bookKey == translationBookKey()) startTranslation()
                 }.onFailure { showReaderMessage(getString(R.string.error), 2400L) }
             } finally {
                 glossarySaving = false
@@ -1971,8 +2159,16 @@ class NovelReaderActivity :
                 clearNovelTextSelection(selection)
             }
             NovelTextSelectionAction.LISTEN -> {
-                val startOffset = selection.renderedRange?.first
-                    ?: selection.chapterText.indexOf(selection.text).coerceAtLeast(0)
+                val isPaged = readerSettings.readingMode != org.skepsun.kototoro.reader.novel.ReadingMode.SCROLL
+                val startOffset = if (isPaged) {
+                    selection.renderedRange?.first
+                        ?: resolveNovelSelectionRange(selection)?.first
+                        ?: selection.chapterText.indexOf(selection.text).coerceAtLeast(0)
+                } else {
+                    resolveNovelSelectionRange(selection)?.first
+                        ?: selection.renderedRange?.first
+                        ?: selection.chapterText.indexOf(selection.text).coerceAtLeast(0)
+                }
                 startTtsFromOffset(selection.text, selection.chapterId, startOffset)
                 clearNovelTextSelection(selection)
             }
@@ -2047,6 +2243,7 @@ class NovelReaderActivity :
     }
 
     private fun toggleNovelMarking(selection: NovelTextSelection) {
+        if (!::manga.isInitialized) return
         val range = resolveNovelSelectionRange(selection)
         if (range == null) {
             showReaderMessage(R.string.novel_selection_position_unavailable)
@@ -2072,6 +2269,7 @@ class NovelReaderActivity :
     }
 
     private fun saveNovelSelectionNote(selection: NovelTextSelection, note: String) {
+        if (!::manga.isInitialized) return
         val range = resolveNovelSelectionRange(selection) ?: return
         lifecycleScope.launch {
             novelMarkingRepository.addNote(
@@ -2117,6 +2315,7 @@ class NovelReaderActivity :
     }
 
     private fun toggleNovelSelectionBookmark(selection: NovelTextSelection) {
+        if (!::manga.isInitialized) return
         val chapter = chapters.firstOrNull { it.id == selection.chapterId }
         if (chapter == null || resolveNovelSelectionRange(selection) == null) {
             showReaderMessage(R.string.novel_selection_position_unavailable)
@@ -2190,6 +2389,7 @@ class NovelReaderActivity :
     }
 
     private fun showNovelExcerpt(text: String, note: String?, chapterIndex: Int) {
+        if (!::manga.isInitialized) return
         novelExcerpt = NovelExcerptData(
             selectedText = text,
             bookTitle = manga.title,
@@ -2220,6 +2420,7 @@ class NovelReaderActivity :
     }
 
     private fun showNovelAiAsk(selection: NovelTextSelection) {
+        if (!::manga.isInitialized) return
         val range = resolveNovelSelectionRange(selection)
         showNovelAiAsk(
             NovelAiAskTarget(
@@ -2232,6 +2433,7 @@ class NovelReaderActivity :
     }
 
     private fun showNovelAiAsk(marking: NovelMarkingEntity) {
+        if (!::manga.isInitialized) return
         marking.toNovelSelection()?.let {
             showNovelAiAsk(it)
             return
@@ -2277,6 +2479,22 @@ class NovelReaderActivity :
             showReaderMessage(getString(R.string.novel_ai_ask_not_configured), 2500L)
             return
         }
+        when (
+            val decision = settings.evaluateRemoteAskBookConsent(
+                customProviderLabel = getString(R.string.ai_api_provider_custom),
+            )
+        ) {
+            RemoteTranslationConsentDecision.Allowed -> askNovelAiInternal(target, question)
+            is RemoteTranslationConsentDecision.RequiresConsent -> {
+                pendingRemoteTranslationConsent = PendingRemoteTranslationConsent(
+                    request = decision.request,
+                    onConfirm = { askNovelAiInternal(target, question) },
+                )
+            }
+        }
+    }
+
+    private fun askNovelAiInternal(target: NovelAiAskTarget, question: String) {
         novelAiJob?.cancel()
         val requestId = ++novelAiRequestId
         novelAiAskLoading = true
@@ -2319,27 +2537,68 @@ class NovelReaderActivity :
             return
         }
         val composeState = composeReaderViewModel.uiState.value
+        val isScrollMode = readerSettings.readingMode == org.skepsun.kototoro.reader.novel.ReadingMode.SCROLL
+        val (tokens, startIndex) = if (!isScrollMode &&
+            chapterId == composeState.chapterId &&
+            composeState.currentPageText.isNotBlank()
+        ) {
+            val pageText = composeState.currentPageText
+            val pageStart = composeState.currentPageStart
+            val localExpected = (startOffset - pageStart).takeIf { it in 0 until pageText.length }
+            val localMatch = if (text.isNotBlank()) {
+                org.skepsun.kototoro.reader.novel.findNovelTextRangeNear(pageText, text, localExpected)
+            } else {
+                null
+            }
+            val localOffset = localMatch?.first ?: localExpected
+            if (localOffset != null) {
+                val pageTokens = org.skepsun.kototoro.reader.novel.tts.Tokenizer.tokenize(pageText).map {
+                    if (pageStart > 0) {
+                        it.copy(range = IntRange(it.range.first + pageStart, it.range.last + pageStart))
+                    } else {
+                        it
+                    }
+                }
+                val absoluteOffset = pageStart + localOffset
+                val index = pageTokens.indexOfFirst { it.range.last >= absoluteOffset }.coerceAtLeast(0)
+                pageTokens to index
+            } else {
+                tokenizeChapterFromOffset(composeState, chapterId, text, startOffset)
+            }
+        } else {
+            tokenizeChapterFromOffset(composeState, chapterId, text, startOffset)
+        }
+
+        if (tokens.isEmpty()) return
+        ttsPlaybackChapterId = chapterId
+        composeReaderViewModel.showTtsControls()
+        composeReaderViewModel.publishTtsHighlight(tokens.getOrNull(startIndex)?.range, chapterId)
+        runCatching {
+            val intent = Intent(this, org.skepsun.kototoro.reader.novel.tts.TtsService::class.java)
+            androidx.core.content.ContextCompat.startForegroundService(this, intent)
+            ambience?.interrupt()
+            service.startTts(tokens, startIndex)
+        }.onFailure {
+            android.util.Log.e("NovelReaderActivity", "Failed to start selected text TTS", it)
+            showReaderMessage(getString(R.string.novel_reader_tts_start_failed, it.message ?: ""), 2000L)
+        }
+    }
+
+    private fun tokenizeChapterFromOffset(
+        composeState: org.skepsun.kototoro.reader.novel.compose.NovelComposeReaderUiState,
+        chapterId: Long,
+        text: String,
+        startOffset: Int,
+    ): Pair<List<org.skepsun.kototoro.reader.novel.tts.model.Token>, Int> {
         val chapterText = composeState.continuousChapters
             .firstOrNull { it.chapterId == chapterId }?.content
             ?: composeState.content.takeIf { composeState.chapterId == chapterId }
-
-        val (tokens, startIndex) = if (!chapterText.isNullOrBlank()) {
+        return if (!chapterText.isNullOrBlank()) {
             val allTokens = org.skepsun.kototoro.reader.novel.tts.Tokenizer.tokenize(chapterText)
             val index = allTokens.indexOfFirst { it.range.last >= startOffset }.coerceAtLeast(0)
             allTokens to index
         } else {
             org.skepsun.kototoro.reader.novel.tts.Tokenizer.tokenize(text) to 0
-        }
-
-        if (tokens.isEmpty()) return
-        composeReaderViewModel.showTtsControls()
-        runCatching {
-            val intent = Intent(this, org.skepsun.kototoro.reader.novel.tts.TtsService::class.java)
-            androidx.core.content.ContextCompat.startForegroundService(this, intent)
-            service.startTts(tokens, startIndex)
-        }.onFailure {
-            android.util.Log.e("NovelReaderActivity", "Failed to start selected text TTS", it)
-            showReaderMessage(getString(R.string.novel_reader_tts_start_failed, it.message ?: ""), 2000L)
         }
     }
 
@@ -2433,6 +2692,7 @@ class NovelReaderActivity :
     }
 
     override fun onBookmarkClick() {
+        if (!::manga.isInitialized) return
         val chapter = chapters.getOrNull(currentChapterIndex)
         if (chapter == null) {
             showReaderMessage(getString(R.string.novel_cannot_add_bookmark), 1500L)
@@ -2498,16 +2758,17 @@ class NovelReaderActivity :
         val isSystem = prefs.getString("tts_engine_type", "SYSTEM") == "SYSTEM"
 
         if (isSystem) {
-            var localTts: android.speech.tts.TextToSpeech? = null
-            localTts = android.speech.tts.TextToSpeech(this) { status ->
-                if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+            // Falls back to each installed engine when no default engine is set (see openSystemTextToSpeech).
+            org.skepsun.kototoro.reader.novel.tts.engine.openSystemTextToSpeech(this) { localTts ->
+                if (localTts != null) {
                     val voices = try { localTts?.voices?.toList() ?: emptyList() } catch (e: Exception) { emptyList() }
 
                     runOnUiThread {
                         if (voices.isNotEmpty()) {
-                            val sortedVoices = voices.sortedBy { it.locale.displayName }
-                            val entries = sortedVoices.map { "${it.locale.displayName} (${it.name})" }
-                            val values = sortedVoices.map { it.name }
+                            val sortedVoices = voices.sortedSystemVoices()
+                            val entries = listOf(getString(R.string.tts_system_voice_default)) +
+                                sortedVoices.map { it.systemVoiceLabel(this@NovelReaderActivity) }
+                            val values = listOf("default") + sortedVoices.map { it.name }
 
                             val currentVoice = prefs.getString("tts_system_voice", "default") ?: "default"
                             val checkedItem = values.indexOf(currentVoice).takeIf { it >= 0 } ?: 0
@@ -2519,15 +2780,15 @@ class NovelReaderActivity :
                                 onSelected = { which ->
                                     prefs.edit().putString("tts_system_voice", values[which]).apply()
                                     dismissTtsVoiceDialog()
-                                    ttsService?.reloadEngine()
                                 },
                                 onDismiss = ::dismissTtsVoiceDialog,
                             ).withCleanup { localTts?.shutdown() }
                         } else {
                             val locales = try { localTts?.availableLanguages?.toList()?.sortedBy { it.displayName } } catch (e:Exception) { null } ?: emptyList()
                             if (locales.isNotEmpty()) {
-                                    val entries = locales.map { it.displayName }
-                                    val values = locales.map { it.toLanguageTag() }
+                                    val entries = listOf(getString(R.string.tts_system_voice_default)) +
+                                        locales.map { it.displayName }
+                                    val values = listOf("default") + locales.map { it.toLanguageTag() }
                                     val currentVoice = prefs.getString("tts_system_voice", "default") ?: "default"
                                     val checkedItem = values.indexOf(currentVoice).takeIf { it >= 0 } ?: 0
 
@@ -2538,7 +2799,6 @@ class NovelReaderActivity :
                                         onSelected = { which ->
                                             prefs.edit().putString("tts_system_voice", values[which]).apply()
                                             dismissTtsVoiceDialog()
-                                            ttsService?.reloadEngine()
                                         },
                                         onDismiss = ::dismissTtsVoiceDialog,
                                     ).withCleanup { localTts?.shutdown() }
@@ -2549,7 +2809,7 @@ class NovelReaderActivity :
                         }
                     }
                 } else {
-                    localTts?.shutdown()
+                    runOnUiThread { showReaderMessage(getString(R.string.novel_reader_tts_no_system_voice), 2000L) }
                 }
             }
         } else {
@@ -2573,7 +2833,6 @@ class NovelReaderActivity :
                     onSelected = { which ->
                         prefs.edit().putString("tts_legado_voice", values[which]).apply()
                         dismissTtsVoiceDialog()
-                        ttsService?.reloadEngine()
                     },
                     onDismiss = ::dismissTtsVoiceDialog,
                     onManage = {
@@ -2603,14 +2862,27 @@ class NovelReaderActivity :
     }
 
     private fun onTtsClick() {
+        if (!isContentInitialized) return
         if (::scrollTimer.isInitialized && scrollTimer.isActive.value) {
             setAutoScrollActive(false)
         }
         composeReaderViewModel.showTtsControls()
         val state = ttsService?.getState()?.value
-        if (state == org.skepsun.kototoro.reader.novel.tts.TtsState.IDLE) {
+        if (state == null ||
+            state == org.skepsun.kototoro.reader.novel.tts.TtsState.IDLE ||
+            state == org.skepsun.kototoro.reader.novel.tts.TtsState.COMPLETED ||
+            state == org.skepsun.kototoro.reader.novel.tts.TtsState.ERROR
+        ) {
             onTtsPlayPauseClicked()
         }
+    }
+
+    private var returningFromNovelSettings = false
+
+    private fun openNovelReaderSettings() {
+        returningFromNovelSettings = true
+        startActivity(org.skepsun.kototoro.core.nav.AppRouter.readerSettingsIntent(this)
+            .putExtra("open_novel_reader_settings", true))
     }
 
     private fun onClearTranslationCacheClick() {
@@ -2621,36 +2893,39 @@ class NovelReaderActivity :
     private fun startTtsFromCurrentPage() {
         if (ttsService == null) return
 
-        var startIndex = 0
-
-        // Safety: Extract text based on current reading mode
         val isScrollMode = readerSettings.readingMode == org.skepsun.kototoro.reader.novel.ReadingMode.SCROLL
-        val text = if (!isScrollMode) {
-            composeReaderViewModel.uiState.value.currentPageText
-        } else {
+        if (isScrollMode) {
             val composeState = composeReaderViewModel.uiState.value
-            ttsScrollModeChapterIndex = composeState.chapterIndex
-            composeState.content
+            val anchor = composeReaderViewModel.resolveVisibleTtsAnchor()
+            val targetChapterId = anchor?.chapterId ?: composeState.chapterId
+            val targetChapterIndex = anchor?.chapterIndex ?: composeState.chapterIndex
+            val targetOffset = anchor?.sourceOffset ?: 0
+            ttsScrollModeChapterIndex = targetChapterIndex
+            startTtsFromOffset("", targetChapterId, targetOffset)
+            return
         }
 
+        val composeState = composeReaderViewModel.uiState.value
+        val text = composeState.currentPageText
         if (text.isBlank()) return
         var tokens = org.skepsun.kototoro.reader.novel.tts.Tokenizer.tokenize(text)
         if (tokens.isEmpty()) return
 
         // Paged Mode relative token calibration
-        if (!isScrollMode) {
-            val pageStart = composeReaderViewModel.uiState.value.currentPageStart
-            if (pageStart > 0) {
-                tokens = tokens.map {
-                    it.copy(range = IntRange(it.range.first + pageStart, it.range.last + pageStart))
-                }
+        val pageStart = composeState.currentPageStart
+        if (pageStart > 0) {
+            tokens = tokens.map {
+                it.copy(range = IntRange(it.range.first + pageStart, it.range.last + pageStart))
             }
         }
 
+        ttsPlaybackChapterId = composeState.chapterId
+        composeReaderViewModel.publishTtsHighlight(tokens.firstOrNull()?.range, composeState.chapterId)
         try {
             val intent = android.content.Intent(this, org.skepsun.kototoro.reader.novel.tts.TtsService::class.java)
             androidx.core.content.ContextCompat.startForegroundService(this, intent)
-            ttsService?.startTts(tokens, startIndex)
+            ambience?.interrupt()
+            ttsService?.startTts(tokens, 0)
         } catch (e: Exception) {
             // On Android 12+, ForegroundServiceStartNotAllowedException can be thrown.
             // Also catches SecurityException and IllegalStateException.
@@ -2660,7 +2935,7 @@ class NovelReaderActivity :
     }
 
     private fun onTtsPlayPauseClicked() {
-        if (ttsService == null) return
+        if (!isContentInitialized || ttsService == null) return
         val state = ttsService?.getState()?.value
 
         if (state == org.skepsun.kototoro.reader.novel.tts.TtsState.PLAYING) {
@@ -2668,6 +2943,7 @@ class NovelReaderActivity :
         } else if (state == org.skepsun.kototoro.reader.novel.tts.TtsState.PAUSED) {
             val intent = android.content.Intent(this, org.skepsun.kototoro.reader.novel.tts.TtsService::class.java)
             androidx.core.content.ContextCompat.startForegroundService(this, intent)
+            ambience?.interrupt()
             ttsService?.resume()
         } else {
             startTtsFromCurrentPage()
@@ -2687,6 +2963,7 @@ class NovelReaderActivity :
      * 当前页朗读完成后自动翻页并继续朗读
      */
     private fun handleTtsPageCompleted() {
+        if (!isContentInitialized) return
         // Re-entrant guard: if already handling a completion, skip
         if (isHandlingTtsCompletion) return
         isHandlingTtsCompletion = true
@@ -2694,7 +2971,31 @@ class NovelReaderActivity :
         try {
             val isScrollMode = readerSettings.readingMode == org.skepsun.kototoro.reader.novel.ReadingMode.SCROLL
             if (isScrollMode) {
-                // 滚动模式暂不支持自动翻页朗读
+                val composeState = composeReaderViewModel.uiState.value
+                val finishedChapterId = ttsPlaybackChapterId ?: composeState.chapterId
+                val finishedIndex = chapters.indexOfFirst { it.id == finishedChapterId }
+                    .takeIf { it >= 0 } ?: currentChapterIndex
+                val nextIndex = finishedIndex + 1
+                if (nextIndex in chapters.indices) {
+                    val nextChapterId = chapters[nextIndex].id
+                    val preloadedNext = composeState.continuousChapters.firstOrNull { it.chapterId == nextChapterId }
+                    if (preloadedNext != null && preloadedNext.content.isNotBlank()) {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            isHandlingTtsCompletion = false
+                            if (composeReaderViewModel.uiState.value.ttsControlsVisible) {
+                                startTtsFromOffset(preloadedNext.content, preloadedNext.chapterId, 0)
+                            }
+                        }
+                        return
+                    } else {
+                        currentChapterIndex = nextIndex
+                        currentPageIndex = 0
+                        pendingTtsAutoStart = true
+                        loadChapter(currentChapterIndex)
+                    }
+                } else {
+                    ttsService?.stopTts()
+                }
                 return
             }
 
@@ -2738,7 +3039,7 @@ class NovelReaderActivity :
     override fun onSavePageClick() {}
 
     override fun onScrollTimerClick(isLongClick: Boolean) {
-        if (!::scrollTimer.isInitialized) return
+        if (!isContentInitialized || !::scrollTimer.isInitialized) return
         if (isLongClick) {
             setAutoScrollActive(!scrollTimer.isActive.value)
         } else {
@@ -2755,6 +3056,7 @@ class NovelReaderActivity :
 
     private fun setAutoScrollActive(active: Boolean) {
         if (!::scrollTimer.isInitialized) return
+        if (active && !isContentInitialized) return
         if (active && ttsService?.getState()?.value != null &&
             ttsService?.getState()?.value != org.skepsun.kototoro.reader.novel.tts.TtsState.IDLE
         ) {
@@ -2779,6 +3081,7 @@ class NovelReaderActivity :
     override fun toggleScreenOrientation() {}
 
     override fun switchPageTo(index: Int) {
+        if (!isContentInitialized) return
         if (readerSettings.readingMode == ReadingMode.SCROLL) {
             composeReaderViewModel.requestScrollToBlock(index)
         } else {
@@ -2806,7 +3109,10 @@ class NovelReaderActivity :
      *
      * 修复：改进章节ID查找逻辑，支持数据库映射的章节ID
      */
-    private suspend fun restoreReadingProgress(originalChapters: List<ContentChapter>) {
+    private suspend fun restoreReadingProgress(
+        originalChapters: List<ContentChapter>,
+        firstChapterByVolume: Map<Long, Long>,
+    ) {
         android.util.Log.d("NovelReaderActivity", "=== restoreReadingProgress() ===")
 
         // Get ReaderState from Intent
@@ -2832,6 +3138,9 @@ class NovelReaderActivity :
                 return targetIndex
             }
 
+            firstChapterByVolume[chapterId]?.let { firstId ->
+                return chapters.indexOfFirst { it.id == firstId }
+            }
             android.util.Log.d("NovelReaderActivity", "Chapter not found in expanded list, checking database mappings")
             val mapping = try {
                 epubChapterMappingDao.getById(chapterId)
@@ -2908,9 +3217,9 @@ class NovelReaderActivity :
 
             var onlineChapter = originalContent?.chapters?.find { it.id == preferredCandidate.chapterId }
             if (onlineChapter == null && originalContent != null) {
-                runCatching {
+                runCatchingCancellable {
                     val onlineRepo = mangaRepositoryFactory.create(originalContent!!.source)
-                    val details = runBlocking { onlineRepo.getDetails(originalContent!!) }
+                    val details = withContext(Dispatchers.IO) { onlineRepo.getDetails(originalContent!!) }
                     originalContent = details
                     onlineChapter = details.chapters?.find { it.id == preferredCandidate.chapterId }
                 }.onFailure {
@@ -2969,6 +3278,9 @@ class NovelReaderActivity :
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!isContentInitialized || chapters.isEmpty()) {
+            return
+        }
         val markingId = intent.getLongExtra(EXTRA_MARKING_ID, -1L).takeIf { it > 0 }
         val startOffset = intent.getIntExtra(EXTRA_START_OFFSET, -1).takeIf { it >= 0 }
         val endOffset = intent.getIntExtra(EXTRA_END_OFFSET, -1).takeIf { it >= 0 }
@@ -3013,6 +3325,7 @@ class NovelReaderActivity :
     }
 
     private fun loadChapters() {
+        if (!isContentInitialized) return
         android.util.Log.d("NovelReaderActivity", "=== loadChapters() called ===")
         android.util.Log.d("NovelReaderActivity", "Current manga.chapters: ${manga.chapters?.size ?: 0} chapters")
         android.util.Log.d("NovelReaderActivity", "Content is local: ${manga.isLocal}")
@@ -3081,7 +3394,17 @@ class NovelReaderActivity :
                         url.contains(".epub") || url.contains("epub://")
                     }
                 }
-                if (hasLikelyEbook) {
+                // Kotatsu 仅在页面 preview 中标记 EPUB，卷地址可能只是站内路径。
+                val downloaded = if (originalChapters.any { it.source is KotatsuParserSource } &&
+                    originalChapters.none { it.url.contains("#chapter/") || it.url.startsWith("epub://") }
+                ) {
+                    epubChapterMappingDao.findByContentId(manga.id)
+                } else {
+                    emptyList()
+                }
+                if (downloaded.isNotEmpty()) {
+                    chapters = originalChapters.expandDownloadedEpubChapters(downloaded)
+                } else if (hasLikelyEbook) {
                     android.util.Log.d("NovelReaderActivity", "Expanding ebook chapters...")
                     chapters = expandEpubChapters(originalChapters)
                     android.util.Log.d("NovelReaderActivity", "After expansion: ${chapters.size} chapters")
@@ -3092,7 +3415,10 @@ class NovelReaderActivity :
 
                 // Restore reading progress (Requirements 7.5, 7.6)
                 // Priority: Intent parameters > History > First chapter
-                restoreReadingProgress(originalChapters)
+                restoreReadingProgress(
+                    originalChapters,
+                    downloaded.filter { it.chapterIndex == 0 }.associate { it.parentChapterId to it.internalChapterId },
+                )
                 displayChapters = processChapterTitles(chapters)
 
                 if (chapters.isEmpty()) {
@@ -3110,6 +3436,7 @@ class NovelReaderActivity :
     }
 
     private fun loadChapter(index: Int) {
+        if (!isContentInitialized) return
         android.util.Log.d("NovelReaderActivity", "=== loadChapter($index) called ===")
         android.util.Log.d("NovelReaderActivity", "Total chapters available: ${chapters.size}")
 
@@ -3209,7 +3536,8 @@ class NovelReaderActivity :
                 if (!isLegadoSource) {
                     // Non-Legado sources: check for EPUB type
                     val pages = chapterRepo.getPages(chapter)
-                    prefetchedPages = pages
+                    // Kotatsu may return a chapter URL here. Let getChapterContent resolve it after ebook detection.
+                    if (chapterRepo !is KotatsuParserRepository) prefetchedPages = pages
 
                     android.util.Log.d("NovelReaderActivity", "Got ${pages.size} pages, first page preview: ${pages.firstOrNull()?.preview}, url: ${pages.firstOrNull()?.url?.take(100)}")
 
@@ -3477,6 +3805,7 @@ class NovelReaderActivity :
             composeReaderViewModel.uiState.value.bookmarkRequest?.bookmark?.chapterId == chapter.id
         if (!hasPendingMarkingInChapter) restoreComposePosition(chapter)
         resolveComposeImageContext(chapterIndex, chapter)
+        loadOnlineBookStyles(chapter)
         finishComposeChapterRender(chapter)
     }
 
@@ -3555,9 +3884,39 @@ class NovelReaderActivity :
         }
     }
 
+    private val bookStyleSources = HashMap<Long, Pair<java.io.File, String>>()
+
+    /** Online chapters shown in this session, so turning book layout on later can still style them. */
+    private val onlineBookStyleChapters = LinkedHashMap<Long, ContentChapter>()
+
+    /**
+     * An online chapter's own styling (bold, italics, headings, alignment as the source's HTML marks them), when book
+     * layout is on. EPUB chapters read theirs from the archive in [loadBookStyles]; a chapter without styled HTML in
+     * the novel cache (unstyled, or cached before the HTML was kept) simply stays plain.
+     */
+    private fun loadOnlineBookStyles(chapter: ContentChapter) {
+        if (bookStyleSources.containsKey(chapter.id)) return
+        onlineBookStyleChapters.remove(chapter.id)
+        onlineBookStyleChapters[chapter.id] = chapter
+        while (onlineBookStyleChapters.size > MAX_ONLINE_BOOK_STYLE_CHAPTERS) {
+            onlineBookStyleChapters.remove(onlineBookStyleChapters.keys.first())
+        }
+        if (!readerSettings.useBookStyles) return
+        if (composeReaderViewModel.uiState.value.bookStyles.containsKey(chapter.id)) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val styles = novelContentLoader.loadChapterStyles(chapter) ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (!bookStyleSources.containsKey(chapter.id)) composeReaderViewModel.publishBookStyles(chapter.id, styles)
+            }
+        }
+    }
+
     /** Reads an EPUB chapter's own styles (its style sheets) for the reader, when book layout is on. */
     private fun loadBookStyles(chapterId: Long, epubFile: java.io.File?, chapterHref: String?) {
-        if (epubFile == null || chapterHref == null || !readerSettings.useBookStyles) return
+        if (epubFile == null || chapterHref == null) return
+        // Remember the source so turning book layout on later can still read the styles of loaded chapters.
+        bookStyleSources[chapterId] = epubFile to chapterHref
+        if (!readerSettings.useBookStyles) return
         if (composeReaderViewModel.uiState.value.bookStyles.containsKey(chapterId)) return
         lifecycleScope.launch(Dispatchers.IO) {
             val styles = org.skepsun.kototoro.local.epub.EpubChapterStyles.load(epubFile, chapterHref) ?: return@launch
@@ -3887,6 +4246,7 @@ class NovelReaderActivity :
     }
 
     private fun updateNavigationButtons() {
+        if (!::manga.isInitialized) return
         composeReaderViewModel.publishChrome(workTitle = manga.title)
     }
 
@@ -3895,7 +4255,7 @@ class NovelReaderActivity :
         isUiVisible = visible
         composeReaderViewModel.publishChrome(
             controlsVisible = visible,
-            workTitle = manga.title,
+            workTitle = currentWorkTitle(),
         )
         systemUiController.setSystemUiVisible(!readerSettings.enableFullscreen || visible)
         updateSystemBarsColors()
@@ -3980,21 +4340,24 @@ class NovelReaderActivity :
 
         val nowDual = readerSettings.enableDualPage
         // 若从单页->双页，保证旧页首字符出现；双页->单页，保证旧页尾字符出现
-        if (wasDual != nowDual) {
-            if (!wasDual && nowDual) {
-                composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
-            } else if (wasDual && !nowDual) {
-                composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
+        if (chapters.isNotEmpty()) {
+            if (wasDual != nowDual) {
+                if (!wasDual && nowDual) {
+                    composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
+                } else if (wasDual && !nowDual) {
+                    composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
+                } else {
+                    composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
+                }
             } else {
                 composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
             }
-        } else {
-            composeReaderViewModel.requestPage(position?.page ?: currentPageIndex)
         }
         android.util.Log.d("NovelReaderActivity", "Configuration changed, saved ratio: $ratio, start=$currentStart, end=$currentEnd, wasDual=$wasDual, nowDual=$nowDual")
     }
 
     companion object {
+        private const val MAX_ONLINE_BOOK_STYLE_CHAPTERS = 16
         const val EXTRA_MARKING_ID = "org.skepsun.kototoro.marking_id"
         const val EXTRA_START_OFFSET = "org.skepsun.kototoro.start_offset"
         const val EXTRA_END_OFFSET = "org.skepsun.kototoro.end_offset"
@@ -4011,6 +4374,7 @@ class NovelReaderActivity :
      * 显示章节选择器
      */
     private fun showChaptersSheet() {
+        if (!isContentInitialized) return
         android.util.Log.d("NovelReaderActivity", "showChaptersSheet: chapters.size=${chapters.size}, currentChapterIndex=$currentChapterIndex")
         if (chapters.isEmpty()) {
             showReaderMessage(getString(R.string.novel_reader_no_chapters), 1500L)
@@ -4041,13 +4405,14 @@ class NovelReaderActivity :
         isUiVisible = visible
         composeReaderViewModel.publishChrome(
             controlsVisible = visible,
-            workTitle = manga.title,
+            workTitle = currentWorkTitle(),
         )
         systemUiController.setSystemUiVisible(!readerSettings.enableFullscreen || visible)
         updateSystemBarsColors()
     }
 
     private fun onChapterSelected(index: Int) {
+        if (!isContentInitialized) return
         android.util.Log.d("NovelReaderActivity", "onChapterSelected: index=$index, currentChapterIndex=$currentChapterIndex, chapters.size=${chapters.size}")
         if (index != currentChapterIndex && index in chapters.indices) {
             composeReaderViewModel.cancelBookmarkRequest()
@@ -4151,6 +4516,7 @@ class NovelReaderActivity :
     }
 
     private fun updateReadingStatus(page: Int, total: Int) {
+        if (!::manga.isInitialized) return
         val chapter = chapters.getOrNull(currentChapterIndex) ?: return
         val uiState = org.skepsun.kototoro.reader.ui.pager.ReaderUiState(
             mangaName = manga.title,
@@ -4175,6 +4541,7 @@ class NovelReaderActivity :
         total: Int,
         propagateFailure: Boolean = false,
     ): Job? {
+        if (!isContentInitialized) return null
         val chapter = chapters.getOrNull(currentChapterIndex) ?: return null
 
         return lifecycleScope.launch(CoroutineExceptionHandler { _, error ->
@@ -4258,6 +4625,7 @@ class NovelReaderActivity :
 
     private suspend fun flushForSpaceSwitch() {
         ttsService?.stopTts()
+        if (!isContentInitialized) return
         val position = composeReaderViewModel.uiState.value.position
         val page = position?.page ?: currentPageIndex
         val total = position?.pageCount ?: 0
@@ -4301,7 +4669,9 @@ class NovelReaderActivity :
     private fun finishReadingSession(
         allowShort: Boolean = false,
         continueFromEnd: Boolean = true,
+        saveScope: CoroutineScope = lifecycleScope,
     ): Job? {
+        if (!::manga.isInitialized) return null
         val mangaWithChapters = manga.copy(chapters = chapters)
         if (readingRecordRepository.shouldSkip(mangaWithChapters)) return null
         val startState = sessionStartState ?: currentReaderState() ?: return null
@@ -4319,12 +4689,14 @@ class NovelReaderActivity :
             sessionStartState = null
             sessionStartPercent = 0f
         }
-        return lifecycleScope.launch(
+        // Capture only the repository and the completed session, not this Activity.
+        val records = readingRecordRepository
+        return saveScope.launch(
             Dispatchers.Default + CoroutineExceptionHandler { _, error ->
                 android.util.Log.e("NovelReaderActivity", "Reading record save failed", error)
             },
         ) {
-            readingRecordRepository.recordSession(
+            records.recordSession(
                 manga = mangaWithChapters,
                 startAt = startAt,
                 endAt = endAt,
@@ -4343,6 +4715,7 @@ class NovelReaderActivity :
         source: String,
         force: Boolean = false,
     ) {
+        if (!::manga.isInitialized) return
         val mangaWithChapters = manga.copy(chapters = chapters)
         if (readingRecordRepository.shouldSkip(mangaWithChapters)) return
         if (fromState == toState || (!force && !isExplicitJump(fromState, toState))) return
@@ -4446,6 +4819,10 @@ class NovelReaderActivity :
             val previousSettings = readerSettings
             val previousDisplayMode = previousSettings.translationDisplayMode
             readerSettings = settings
+            if (settings.useBookStyles && !previousSettings.useBookStyles) {
+                bookStyleSources.forEach { (id, source) -> loadBookStyles(id, source.first, source.second) }
+                onlineBookStyleChapters.values.toList().forEach(::loadOnlineBookStyles)
+            }
             if (previousSettings != settings) {
                 resetEInkRefreshContext(clearIdentity = true)
             }
@@ -4464,8 +4841,13 @@ class NovelReaderActivity :
                     updateReadingStatusVisibility()
 
                     // 若翻译展示模式变更且翻译已启用，重启翻译使新模式立即生效
-                    if (settings.isTranslationEnabled &&
-                        settings.translationDisplayMode != previousDisplayMode) {
+                    // 翻译风格/自定义提示词变更同理：新风格的译文另有缓存键，重启即按新风格翻译
+                    if (settings.isTranslationEnabled && (
+                            settings.translationDisplayMode != previousDisplayMode ||
+                                settings.translationStyle != previousSettings.translationStyle ||
+                                settings.translationCustomPrompt != previousSettings.translationCustomPrompt
+                            )
+                    ) {
                         startTranslation()
                     }
                 } catch (e: Exception) {
@@ -4505,13 +4887,14 @@ class NovelReaderActivity :
 
     private fun applyReadingModeToggles() {
 
-        if (composeReaderViewModel.uiState.value.content.isBlank()) {
+        if (isContentInitialized && composeReaderViewModel.uiState.value.content.isBlank()) {
             // Need to reload content into the new view if it was empty
             loadChapter(currentChapterIndex)
         }
     }
 
     private fun preloadContinuousBoundary(index: Int, isPrevious: Boolean) {
+        if (!isContentInitialized) return
         val chapter = chapters.getOrNull(index) ?: return
 
         if (isPrevious) isLoadingPrevious = true else isLoadingNext = true
@@ -4554,6 +4937,7 @@ class NovelReaderActivity :
                     withContext(Dispatchers.Main) {
                         val data = NovelChapterData(index, content, null, null)
                         publishComposeBoundary(data)
+                        loadOnlineBookStyles(chapter)
                         if (isPrevious) isLoadingPrevious = false else isLoadingNext = false
                     }
                     return@launch
@@ -4577,6 +4961,7 @@ class NovelReaderActivity :
                 withContext(Dispatchers.Main) {
                     val data = NovelChapterData(index, fullText, null, null)
                     publishComposeBoundary(data)
+                    loadOnlineBookStyles(chapter)
                     if (isPrevious) isLoadingPrevious = false else isLoadingNext = false
                 }
             } catch (e: CancellationException) {
@@ -4632,15 +5017,21 @@ class NovelReaderActivity :
     }
 
     private fun onComposeVisibleChapterChanged(index: Int) {
+        if (!isContentInitialized) return
         if (composeReaderViewModel.uiState.value.bookmarkRequest != null) return
         if (index !in chapters.indices || index == currentChapterIndex) return
         currentChapterIndex = index
         updateNavigationButtons()
         updateNovelDiscordRpc()
         updateHistory(0, 1)
+        // 翻页/滚动跨入相邻章时不会走 loadChapter，这里补上新章的翻译。
+        if (readerSettings.isTranslationEnabled && machineTranslations[index]?.isComplete != true) {
+            startTranslation()
+        }
     }
 
     private fun onComposeVisibleProgress(chapterIndex: Int, blockIndex: Int, blockCount: Int) {
+        if (!isContentInitialized) return
         if (composeReaderViewModel.uiState.value.bookmarkRequest != null) return
         if (chapterIndex !in chapters.indices || blockCount <= 0) return
         val chapterProgress = ((blockIndex + 0.5f) / blockCount).coerceIn(0f, 1f)

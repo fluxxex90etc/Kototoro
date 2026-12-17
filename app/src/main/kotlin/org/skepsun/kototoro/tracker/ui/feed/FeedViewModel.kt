@@ -55,11 +55,13 @@ import org.skepsun.kototoro.list.ui.RetainedPagingSnapshot
 import org.skepsun.kototoro.list.ui.RetainedPagingSnapshotHost
 import org.skepsun.kototoro.list.ui.RetainedPagingSnapshotStore
 import org.skepsun.kototoro.favourites.domain.FavouritesRepository
+import org.skepsun.kototoro.tracker.domain.feed.withoutDismissedEntries
 import org.skepsun.kototoro.tracker.domain.TrackingRepository
 import org.skepsun.kototoro.tracker.domain.UpdatesListQuickFilter
 import org.skepsun.kototoro.tracker.domain.model.ContentTracking
 import org.skepsun.kototoro.tracker.domain.model.TrackingLogItem
 import org.skepsun.kototoro.tracker.ui.feed.model.FeedItem
+import org.skepsun.kototoro.tracker.ui.feed.model.selectedFeedLogIds
 import org.skepsun.kototoro.tracker.ui.feed.model.UpdatedContentHeader
 import org.skepsun.kototoro.tracker.ui.feed.model.UpdatedContentHeaderItem
 import org.skepsun.kototoro.tracker.work.TrackWorker
@@ -318,7 +320,12 @@ class FeedViewModel @Inject constructor(
     fun clearLibraryQuery() = librarySearchQueries.clear(LibrarySearchScope.FEED)
 
     val content: StateFlow<List<ListModel>> = combine(
-        feedSnapshotStore.observe(),
+        combine(
+            feedSnapshotStore.observe(),
+            settings.observeAsFlow(AppSettings.KEY_DISMISSED_FEED_ENTRIES) { dismissedFeedEntries },
+        ) { snapshot, dismissed ->
+            snapshot.withoutDismissedEntries(dismissed)
+        },
         feedLimitFlow,
         quickFilter.appliedOptions,
         feedScope,
@@ -439,10 +446,7 @@ class FeedViewModel @Inject constructor(
 
     fun clearFeed(clearCounters: Boolean) {
         launchLoadingJob(Dispatchers.Default) {
-            repository.clearLogs()
-            if (clearCounters) {
-                repository.clearCounters()
-            }
+            repository.clearFeed(clearCounters)
             onActionDone.call(ReversibleAction(R.string.updates_feed_cleared, null))
         }
     }
@@ -473,17 +477,10 @@ class FeedViewModel @Inject constructor(
         }
     }
 
-    fun markAsRead(ids: Collection<Long>) {
-        if (ids.isEmpty()) {
-            return
-        }
+    fun markSelectedAsRead(items: Collection<FeedItem>) {
+        val logIds = items.selectedFeedLogIds()
         launchJob(Dispatchers.Default) {
-            val snapshot = repositoryIdsForGroupedItems(ids)
-            for (id in snapshot) {
-                if (id > 0L) {
-                    repository.markAsRead(id)
-                }
-            }
+            logIds.forEach { repository.markAsRead(it) }
         }
     }
 
@@ -493,9 +490,6 @@ class FeedViewModel @Inject constructor(
             repository.markAllUpdatesAsRead()
         }
     }
-
-    private fun repositoryIdsForGroupedItems(ids: Collection<Long>): List<Long> =
-        ids.flatMap { id -> (content.value.filterIsInstance<FeedItem>().firstOrNull { it.id == id })?.logIds ?: listOf(id) }
 
     fun selectCategory(categoryId: Long) {
         selectedCategoryId.value = categoryId
