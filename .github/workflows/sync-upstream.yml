@@ -92,6 +92,25 @@ jobs:
           # Drop the one-shot fix payload from the final tree.
           git rm -r --quiet merge-fix
 
+          # GITHUB_TOKEN may not push workflow-file changes, and upstream
+          # added/changed workflows (e.g. i18n-resources.yml). Restore
+          # devel's own .github/workflows exactly as before the merge
+          # (HEAD is still pre-merge here) and drop upstream-added ones.
+          git checkout HEAD -- .github/workflows/
+          git ls-files .github/workflows/ | while IFS= read -r f; do
+            if ! git cat-file -e "HEAD:$f" 2>/dev/null; then
+              git rm --quiet "$f"
+            fi
+          done
+          git add .github/workflows/
+          wf_changes=$(git diff --cached --name-only HEAD -- .github/workflows/ | wc -l)
+          if [ "$wf_changes" -ne 0 ]; then
+            echo "::error::Workflow files still differ from HEAD; push would be rejected."
+            git diff --cached --name-only HEAD -- .github/workflows/
+            exit 1
+          fi
+          echo "Workflow files match pre-merge devel; push is allowed."
+
           git commit -m "Merge upstream Kototoro $UPSTREAM_TAG into Shiawase"
           git log --oneline -3
 
