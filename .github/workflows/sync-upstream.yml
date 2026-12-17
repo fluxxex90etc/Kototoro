@@ -1,0 +1,99 @@
+# One-shot sync: merge upstream Kototoro v2.6.11 into Shiawase (devel).
+#
+# Prepared 2026-12-17. The merge was already done and verified locally;
+# exactly two files conflict, and their pre-resolved versions live in
+# merge-fix/ at their repo-relative paths. This workflow replays that
+# merge on the server, fails loudly if the conflict set differs from
+# the expected list, then commits and pushes to devel.
+#
+# After a successful run, merge-fix/ is removed in the merge commit.
+# Do not dispatch again for v2.6.11: the conflict-set check will fail
+# (already up to date), which is intentional. For the next upstream
+# sync, update UPSTREAM_TAG, EXPECTED_CONFLICTS and merge-fix/ first.
+name: Sync upstream v2.6.11
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_TAG: v2.6.11
+  EXPECTED_CONFLICTS: |
+    app/src/main/kotlin/org/skepsun/kototoro/reader/ui/compose/ComposeWebtoonReader.kt
+    app/src/main/kotlin/org/skepsun/kototoro/scrobbling/discord/ui/DiscordRpc.kt
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out devel with full history
+        uses: actions/checkout@v4
+        with:
+          ref: devel
+          fetch-depth: 0
+
+      - name: Verify pre-resolved files are present
+        run: |
+          set -euo pipefail
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if [ ! -f "merge-fix/$f" ]; then
+              echo "::error::Missing pre-resolved file: merge-fix/$f"
+              exit 1
+            fi
+          done <<< "$EXPECTED_CONFLICTS"
+          echo "All pre-resolved files present."
+
+      - name: Fetch upstream tag
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/Kototoro-app/Kototoro.git
+          git fetch upstream "refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+          git log --oneline -1 "$UPSTREAM_TAG"
+
+      - name: Merge upstream into devel
+        run: |
+          set -uo pipefail
+          git config user.name "Yumi (Shiawase sync)"
+          git config user.email "yumi@shiawase.local"
+          git merge --no-commit "$UPSTREAM_TAG" || true
+
+          actual=$(git diff --name-only --diff-filter=U | sort)
+          expected=$(printf '%s\n' "$EXPECTED_CONFLICTS" | sed '/^$/d' | sort)
+          echo "--- conflicted files (actual) ---"
+          echo "$actual"
+          echo "--- conflicted files (expected) ---"
+          echo "$expected"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Conflict set differs from expected list. Aborting without commit/push."
+            git merge --abort || true
+            exit 1
+          fi
+
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            cp "merge-fix/$f" "$f"
+            git add "$f"
+          done <<< "$EXPECTED_CONFLICTS"
+
+          remaining=$(git diff --name-only --diff-filter=U | wc -l)
+          if [ "$remaining" -ne 0 ]; then
+            echo "::error::$remaining unmerged file(s) remain. Aborting."
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Drop the one-shot fix payload from the final tree.
+          git rm -r --quiet merge-fix
+
+          git commit -m "Merge upstream Kototoro $UPSTREAM_TAG into Shiawase"
+          git log --oneline -3
+
+      - name: Push to devel
+        run: git push origin devel
