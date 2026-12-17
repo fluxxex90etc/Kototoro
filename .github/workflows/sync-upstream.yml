@@ -99,7 +99,7 @@ jobs:
           git checkout HEAD -- .github/workflows/
           git ls-files .github/workflows/ | while IFS= read -r f; do
             if ! git cat-file -e "HEAD:$f" 2>/dev/null; then
-              git rm --quiet "$f"
+              git rm --quiet -f "$f"
             fi
           done
           git add .github/workflows/
