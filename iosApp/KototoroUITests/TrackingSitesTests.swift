@@ -1,6 +1,87 @@
 import XCTest
 
 final class TrackingSitesTests: XCTestCase {
+
+    @MainActor
+    func testExperimentalProgressSyncSettingStartsOffAndPersists() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.openSettings("settings.tracking.progressSync")
+        let toggle = app.switches["tracking.progressSync.enabled"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        defer {
+            if toggle.exists, toggle.value as? String == "1" { toggle.tap() }
+        }
+        XCTAssertEqual(toggle.value as? String, "0")
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "1")
+        app.terminate()
+        app.launch()
+        app.openSettings("settings.tracking.progressSync")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.value as? String, "1")
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "0")
+    }
+    @MainActor
+    func testSourceSuggestionManagementConfirmsOnlySelectedSources() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.mainTab("设置").tap()
+        let entry = app.buttons["settings.tracking.suggestions"]
+        for _ in 0..<6 where !entry.isHittable { app.swipeUp() }
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        let sources = app.buttons["tracking.suggestions.sources"]
+        XCTAssertTrue(sources.waitForExistence(timeout: 10))
+        sources.tap()
+        let selectAll = app.buttons["tracking.suggestions.sources.selectAll"]
+        XCTAssertTrue(selectAll.waitForExistence(timeout: 60), app.debugDescription)
+        let batch = app.buttons["tracking.suggestions.sources.batch"]
+        XCTAssertFalse(batch.isEnabled)
+        selectAll.tap()
+        XCTAssertTrue(batch.isEnabled)
+        batch.tap()
+        app.buttons["为来源关闭"].tap()
+        let confirm = app.alerts["批量设置自动推荐"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirm.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "其他来源不会改变")).firstMatch.exists)
+        confirm.buttons["取消"].tap()
+        selectAll.tap()
+        XCTAssertFalse(batch.isEnabled)
+    }
+
+    @MainActor
+    func testTurningOffAutomaticSuggestionsDoesNotHideManualSearch() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        app.mainTab("设置").tap()
+        let entry = app.buttons["settings.tracking.suggestions"]
+        for _ in 0..<6 where !entry.isHittable { app.swipeUp() }
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        let toggle = app.switches["tracking.suggestions.enabled"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        let wasEnabled = toggle.value as? String == "1"
+        if wasEnabled { toggle.tap() }
+        XCTAssertEqual(toggle.value as? String, "0")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let tracker = app.buttons["settings.tracking"]
+        if !tracker.isHittable { app.swipeDown() }
+        XCTAssertTrue(tracker.waitForExistence(timeout: 10))
+        tracker.tap()
+        XCTAssertTrue(app.textFields["tracking.query"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        if !entry.isHittable { app.swipeUp() }
+        entry.tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.value as? String, "0")
+        if wasEnabled { toggle.tap() }
+    }
+
     @MainActor
     func testBangumiCustomConnectionRejectsInsecureAddresses() {
         continueAfterFailure = false

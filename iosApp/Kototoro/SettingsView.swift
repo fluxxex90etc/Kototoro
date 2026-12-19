@@ -4,7 +4,7 @@ import SwiftUI
 /// The Settings tab: only entries, grouped by subject, as the system Settings app (and Android's settings root) do;
 /// every control lives on the page an entry opens.
 struct SettingsView: View {
-    @ObservedObject var library: LibraryModel
+    var library: LibraryModel
     let extensionUpdates: Int
     @AppStorage("community_enabled") private var communityEnabled = false
     @State private var showingCommunityIdentity = false
@@ -75,6 +75,14 @@ struct SettingsView: View {
                 #endif
                 NavigationLink { TrackingSitesView() } label: { SettingsEntry("追踪网站", symbol: "link", color: .red) }
                     .accessibilityIdentifier("settings.tracking")
+                NavigationLink { TrackerProgressSettingsPage() } label: {
+                    SettingsEntry("双向同步进度（实验）", symbol: "arrow.left.arrow.right", color: .red)
+                }
+                .accessibilityIdentifier("settings.tracking.progressSync")
+                NavigationLink { TrackingSuggestionSettingsView() } label: {
+                    SettingsEntry("自动推荐追踪关联", symbol: "sparkles", color: .red)
+                }
+                .accessibilityIdentifier("settings.tracking.suggestions")
                 if communityEnabled, library.library != nil {
                     Button { showingCommunityIdentity = true } label: {
                         SettingsEntry("社区身份", symbol: "person.fill", color: .indigo)
@@ -288,7 +296,7 @@ struct PrivacySettingsPage: View {
 
 /// Background update checks and the GitHub mirror.
 struct GeneralSettingsPage: View {
-    @ObservedObject var library: LibraryModel
+    var library: LibraryModel
     var body: some View {
         Form {
             Section {
@@ -313,7 +321,7 @@ struct GeneralSettingsPage: View {
 
 /// The app's version and what helps diagnose it.
 struct AboutSettingsPage: View {
-    @ObservedObject var library: LibraryModel
+    var library: LibraryModel
     @AppStorage(ReaderHitchMetrics.ratioKey) private var hitchRatio = -1.0
 
     var body: some View {
@@ -354,5 +362,22 @@ struct AboutSettingsPage: View {
             }
         }
         .navigationTitle("关于")
+    }
+}
+
+private struct TrackerProgressSettingsPage: View {
+    @AppStorage(IosTrackerProgressSettings.shared.enabledKey) private var enabled = false
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("双向同步进度", isOn: $enabled)
+                    .accessibilityIdentifier("tracking.progressSync.enabled")
+            } footer: {
+                Text("开启后，可在已绑定作品的追踪进度页面手动同步。不会开启后台同步，也不影响已有的自动上报。")
+            }
+        }
+        .navigationTitle("双向同步进度（实验）")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

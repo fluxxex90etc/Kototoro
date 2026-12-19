@@ -91,6 +91,7 @@ class IosTrackingSite internal constructor(private val value: PublicTrackingSite
     /** False on TMDB, whose account keeps only a watchlist and ratings: hide progress editing and sync there. */
     val supportsProgress: Boolean get() = value.supportsProgress
     val supportsNotes: Boolean get() = value.supportsAccount && id !in listOf(6, 7, 9)
+    val catalogTypes: List<String> = value.catalogTypes.map { it.name }
     fun supports(mediaKind: String): Boolean = value.supports(mediaKind)
 }
 
@@ -436,6 +437,11 @@ private fun TrackingArticleBody.usesSpoilerMarkup(): Boolean = when (format) {
 }
 
 object IosTrackingArticleMarkdown {
+    fun bangumiBlogBlocks(html: String): List<IosBangumiBlogBlock> =
+        org.skepsun.kototoro.tracking.discovery.parseBangumiBlogArticle(html).map {
+            IosBangumiBlogBlock(it.text, it.imageUrl)
+        }
+
     fun blocks(text: String): List<IosTrackingReviewBlock> = parseMarkdownBlocks(text).map { block ->
         when (block) {
             is MarkdownBlock.Heading -> IosTrackingReviewBlock("heading", block.text, block.level)
@@ -454,6 +460,8 @@ object IosTrackingArticleMarkdown {
         }
     }
 }
+
+class IosBangumiBlogBlock internal constructor(val text: String, val imageUrl: String?)
 
 class IosTrackingReviewBlock internal constructor(
     val kind: String,

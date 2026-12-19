@@ -1,5 +1,16 @@
 package org.skepsun.kototoro.settings.compose
 
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.skepsun.kototoro.scrobbling.common.ui.catalogLabel
+import org.skepsun.kototoro.scrobbling.common.ui.labelId
+import org.skepsun.kototoro.tracking.discovery.TrackingCatalogType
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -51,6 +62,9 @@ data class UserTrackingAccountItem(
 
 data class UsersSettingsUiState(
     val accounts: List<UserTrackingAccountItem>,
+    val autoSuggestions: Boolean,
+    val twoWayProgress: Boolean,
+    val autoSuggestionsForImageCollections: Boolean,
     val preferredTrackingSite: ScrobblerService,
     val preferredTrackingSiteOptions: List<SettingsChoiceOption<ScrobblerService>>,
 )
@@ -63,6 +77,10 @@ fun UsersSettingsScreen(
     pendingAuthService: ScrobblerService?,
     onDismissAuthPrompt: () -> Unit,
     onConfirmAuthPrompt: (ScrobblerService) -> Unit,
+    onTwoWayProgressChange: (Boolean) -> Unit,
+    onAutoSuggestionsChange: (Boolean) -> Unit,
+    onAutoSuggestionsForImageCollectionsChange: (Boolean) -> Unit,
+    onManageSources: () -> Unit,
     onPreferredTrackingSiteChange: (ScrobblerService) -> Unit,
     onTrackingServiceClick: (ScrobblerService) -> Unit,
     modifier: Modifier = Modifier,
@@ -75,6 +93,7 @@ fun UsersSettingsScreen(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
     ) { innerPadding ->
+        var type by rememberSaveable { mutableStateOf<TrackingCatalogType?>(null) }
         val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState(0, 0) }
         LazyColumn(
             state = listState,
@@ -102,9 +121,62 @@ fun UsersSettingsScreen(
                     }
                 }
             }
+            item(key = "tracking_suggestions") {
+                SettingsPreferenceGroup(title = stringResource(R.string.tracking_suggestion_settings)) {
+                    item {
+                        SettingsSwitchPreference(
+                            title = stringResource(R.string.tracking_suggestion_enabled),
+                            summary = stringResource(R.string.tracking_suggestion_hint),
+                            checked = state.autoSuggestions,
+                            onCheckedChange = onAutoSuggestionsChange,
+                        )
+                    }
+                    item {
+                        SettingsSwitchPreference(
+                            title = stringResource(R.string.tracking_suggestion_image_collections),
+                            summary = stringResource(R.string.tracking_suggestion_image_collections_hint),
+                            checked = state.autoSuggestionsForImageCollections,
+                            onCheckedChange = onAutoSuggestionsForImageCollectionsChange,
+                        )
+                    }
+                    item {
+                        SettingsActionPreference(
+                            title = stringResource(R.string.tracking_manage_sources),
+                            summary = stringResource(R.string.tracking_manage_sources_hint),
+                            onClick = onManageSources,
+                        )
+                    }
+                }
+            }
             item(key = "tracking_accounts") {
                 SettingsPreferenceGroup(title = trackingAccountsTitle) {
-                    state.accounts.forEach { account ->
+                    item {
+                        SettingsSwitchPreference(
+                            title = stringResource(R.string.tracker_two_way_progress_experimental),
+                            summary = stringResource(R.string.tracker_two_way_progress_experimental_summary),
+                            checked = state.twoWayProgress,
+                            onCheckedChange = onTwoWayProgressChange,
+                        )
+                    }
+                    item {
+                        val filterLabel = stringResource(R.string.tracking_catalog_filter)
+                        LazyRow(
+                            modifier = Modifier.semantics { contentDescription = filterLabel },
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(listOf(null) + TrackingCatalogType.entries) { choice ->
+                                FilterChip(
+                                    selected = type == choice,
+                                    onClick = { type = choice },
+                                    label = { Text(stringResource(choice?.labelId ?: R.string.all)) },
+                                )
+                            }
+                        }
+                    }
+                    state.accounts.filter { account ->
+                        type?.let { it in account.service.publicSite.catalogTypes } ?: true
+                    }.forEach { account ->
                         item {
                             UserTrackingAccountRow(
                                 item = account,
@@ -173,6 +245,18 @@ private fun UserTrackingAccountRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            Text(
+                text = item.service.catalogLabel(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!item.service.publicSite.supportsProgress) {
+                Text(
+                    text = stringResource(R.string.tracking_watchlist_only),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Text(
                 text = item.summary,
                 style = MaterialTheme.typography.bodyMedium,

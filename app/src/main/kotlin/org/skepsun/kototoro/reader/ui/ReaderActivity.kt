@@ -78,6 +78,7 @@ import org.skepsun.kototoro.core.prefs.observeAsState
 import org.skepsun.kototoro.core.prefs.SourceSettings
 import org.skepsun.kototoro.core.util.ext.findCloudFlareException
 import org.skepsun.kototoro.core.util.ext.getDisplayMessage
+import org.skepsun.kototoro.core.util.ext.getFileDisplayName
 import org.skepsun.kototoro.core.prefs.ReaderMode
 import org.skepsun.kototoro.core.ui.BaseComposeActivity
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
@@ -378,7 +379,6 @@ class ReaderActivity :
                             if (page != composeSliderValue) {
                                 window.decorView.performSegmentHapticFeedback()
                                 composeSliderValue = page
-                                composeReaderController.updateActions { copy(sliderValue = value) }
                             }
                         },
                         onSliderValueChangeFinished = { switchPageTo(composeSliderValue) },
@@ -802,20 +802,26 @@ class ReaderActivity :
             }
             val page = pages.singleOrNull()
             val copied = viewModel.lastCopiedPageTask
-            composeReaderController.showMessage(
-                text = getString(message),
-                actionLabel = page?.let { getString(R.string.share) },
-                onAction = page?.let { uri -> { ShareHelper(this).shareImage(uri) } },
-                // A page copied as is can still be cropped and saved again.
-                secondaryActionLabel = copied?.let { getString(R.string.crop_and_replace_page) },
-                onSecondaryAction = copied?.let { (task, saved) ->
-                    {
-                        confirmCropAndSave(R.string.crop_and_replace_page, R.string.crop_and_replace_page_message) {
-                            viewModel.cropAndSavePage(pageSaveHelper, task, saved)
+            lifecycleScope.launch {
+                val savedName = page?.let {
+                    withContext(Dispatchers.IO) { contentResolver.getFileDisplayName(it) }
+                }
+                composeReaderController.showMessage(
+                    text = getString(message),
+                    savedFileName = savedName?.takeIf { it.isNotBlank() },
+                    actionLabel = page?.let { getString(R.string.share) },
+                    onAction = page?.let { uri -> { ShareHelper(this@ReaderActivity).shareImage(uri) } },
+                    // A page copied as is can still be cropped and saved again.
+                    secondaryActionLabel = copied?.let { getString(R.string.crop_and_replace_page) },
+                    onSecondaryAction = copied?.let { (task, saved) ->
+                        {
+                            confirmCropAndSave(R.string.crop_and_replace_page, R.string.crop_and_replace_page_message) {
+                                viewModel.cropAndSavePage(pageSaveHelper, task, saved)
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
         viewModel.uiState.zipWithPrevious().observe(this, this::onUiStateChanged)
         combine(
@@ -1550,6 +1556,7 @@ class ReaderActivity :
 
     private fun onUiStateChanged(pair: Pair<ReaderUiState?, ReaderUiState?>) {
         val (previous: ReaderUiState?, uiState: ReaderUiState?) = pair
+        composeSliderValue = uiState?.currentPage ?: 0
         title = uiState?.mangaName ?: getString(R.string.loading_)
         updateReaderInfoBar(uiState)
         updateTranslationToggleButton()

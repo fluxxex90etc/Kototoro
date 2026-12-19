@@ -311,6 +311,7 @@ private fun DetailsScreenContent(
     val initialInfoCardTopPx by detailsScreenState.initialInfoCardTopPx
     val initialInfoCardMidPx by detailsScreenState.initialInfoCardMidPx
     val interfaceStyleTokens = LocalInterfaceStyleTokens.current
+    var showSuggestionResults by rememberSaveable { mutableStateOf(false) }
     var trackingPanelServiceId by rememberSaveable { mutableStateOf<Int?>(null) }
     val trackingEditBusy by viewModel.trackingEditBusy.collectAsStateWithLifecycle()
     val detailsPrimaryUiState by viewModel.detailsPrimaryUiState.collectAsStateWithLifecycle()
@@ -327,6 +328,9 @@ private fun DetailsScreenContent(
     val metadataSearchUiState by viewModel.metadataSearchUiState.collectAsStateWithLifecycle()
     val readingSearchUiState by viewModel.readingSearchUiState.collectAsStateWithLifecycle()
     val mangaDetails = detailsPrimaryUiState.mangaDetails
+    val currentCoverOptions by viewModel.detailsCoverOptions.collectAsStateWithLifecycle()
+    val coverOptions = currentCoverOptions?.takeIf { it.workId == mangaDetails?.id }
+    var coverChooserWorkId by rememberSaveable { mutableStateOf<Long?>(null) }
     val remoteContent = detailsPrimaryUiState.remoteContent
     val favouriteCategories = detailsPrimaryUiState.favouriteCategories
     val historyInfo = detailsPrimaryUiState.historyInfo
@@ -838,8 +842,14 @@ private fun DetailsScreenContent(
             }
         }
     }
-    val normalizedPrimaryCoverUrl = mangaDetails?.coverUrl?.takeIfUsableImageUri()
-    val normalizedFallbackCoverUrl = content?.coverUrl?.takeIfUsableImageUri()
+    val chosenCover = coverOptions?.selectedImage
+    val normalizedPrimaryCoverUrl = chosenCover?.primary ?: mangaDetails?.coverUrl?.takeIfUsableImageUri()
+    val normalizedFallbackCoverUrl = if (chosenCover != null) {
+        chosenCover.fallback
+    } else {
+        content?.coverUrl?.takeIfUsableImageUri()
+    }
+    val headerCoverUrl = normalizedPrimaryCoverUrl ?: normalizedFallbackCoverUrl
     var hasPanoramaLoadFailed by remember(normalizedPrimaryCoverUrl) { mutableStateOf(false) }
     val currentPanoramaCoverUrl = if (hasPanoramaLoadFailed && normalizedFallbackCoverUrl != null) {
         normalizedFallbackCoverUrl
@@ -966,6 +976,11 @@ private fun DetailsScreenContent(
         }
         when (action) {
             is DetailsAction.ManageTrackingBinding -> {
+                if (action.showSuggestions) {
+                    viewModel.updateMetadataSearchQuery(content?.title.orEmpty())
+                    viewModel.setMetadataSearchService(action.service)
+                }
+                showSuggestionResults = action.showSuggestions
                 trackingPanelServiceId = action.service.id
                 detailsScreenState.setShowMetadataSourceDialog(true)
             }
@@ -1473,6 +1488,9 @@ private fun DetailsScreenContent(
                                         isReadingRecordAvailable = isWorkActionEnabled,
                                         isDeleteLocalAvailable = isWorkActionEnabled && content?.source == LocalMangaSource,
                                         isEditOverrideAvailable = isWorkActionEnabled && content != null,
+                                        onChooseCover = coverOptions?.takeIf { isWorkActionEnabled && it.canChoose }?.let {
+                                            { coverChooserWorkId = it.workId }
+                                        },
                                         isShortcutSupported = isWorkActionEnabled && isShortcutSupported && content != null,
                                         isNsfw = content?.isNsfw() == true,
                                         novelAutoDownloadEnabled = novelAutoDownloadPolicies[autoDownloadNovel?.id] == true,
@@ -1625,9 +1643,8 @@ private fun DetailsScreenContent(
                                         settings = settings,
                                         collapseProgressProvider = remember { { 0f } },
                                         coverVisualAlphaProvider = remember { { 1f } },
-                                        coverUrl = mangaDetails?.coverUrl?.takeIfUsableImageUri()
-                                            ?: content?.coverUrl?.takeIfUsableImageUri(),
-                                        fallbackCoverUrl = content?.coverUrl?.takeIfUsableImageUri(),
+                                        coverUrl = headerCoverUrl,
+                                        fallbackCoverUrl = normalizedFallbackCoverUrl,
                                         content = content,
                                         isTemporaryReadOnly = isTemporaryReadOnly,
                                         isWorkDetails = isWorkDetails,
@@ -1852,9 +1869,8 @@ private fun DetailsScreenContent(
                                 settings = settings,
                                 collapseProgressProvider = compactCollapseProgressProvider,
                                 coverVisualAlphaProvider = headerCoverVisualAlphaProvider,
-                                coverUrl = mangaDetails?.coverUrl?.takeIfUsableImageUri()
-                                    ?: content?.coverUrl?.takeIfUsableImageUri(),
-                                fallbackCoverUrl = content?.coverUrl?.takeIfUsableImageUri(),
+                                coverUrl = headerCoverUrl,
+                                fallbackCoverUrl = normalizedFallbackCoverUrl,
                                 content = content,
                                 isTemporaryReadOnly = isTemporaryReadOnly,
                                 isWorkDetails = isWorkDetails,
@@ -2196,6 +2212,22 @@ private fun DetailsScreenContent(
                 )
             }
 
+            if (isWorkActionEnabled && coverOptions != null && coverOptions.workId == coverChooserWorkId) {
+                DetailsCoverChooser(
+                    options = coverOptions,
+                    content = content,
+                    metadataService = selectedMetadataOption?.trackingService,
+                    onDismiss = { coverChooserWorkId = null },
+                    onConfirm = { choice ->
+                        coverChooserWorkId = null
+                        viewModel.chooseDetailsCover(coverOptions.workId, choice)
+                    },
+                    onEdit = {
+                        coverChooserWorkId = null
+                        handleActionClick(DetailsAction.EditOverride)
+                    },
+                )
+            }
             if (showFavoriteDialog && isWorkActionEnabled && content != null) {
             val allCategories by viewModel.allCategories.collectAsStateWithLifecycle()
             val hasHiddenCategories by viewModel.hasHiddenCategories.collectAsStateWithLifecycle()
@@ -2267,7 +2299,15 @@ private fun DetailsScreenContent(
             }
 
             if (showMetadataSourceDialog) {
+                val suggestions by viewModel.trackingSuggestions.collectAsStateWithLifecycle()
+                val aniListTarget by viewModel.trackerProgressTargets.collectAsStateWithLifecycle()
+                val aniListFeedback by viewModel.aniListSyncFeedback.collectAsStateWithLifecycle()
+                val aniListImported by viewModel.trackerImportedCompletion.collectAsStateWithLifecycle()
                 MetadataSourceSheet(
+                    suggestedSections = if (showSuggestionResults && suggestions.best?.localContent?.id == content?.id) {
+                        suggestions.sections
+                    } else emptyList(),
+                    onBindSuggestion = viewModel::bindSuggestedResult,
                     initialServiceId = trackingPanelServiceId,
                     currentOptions = metadataSourceOptions,
                     selectedOption = metadataSourceOptions.firstOrNull { it.isSelected },
@@ -2288,7 +2328,11 @@ private fun DetailsScreenContent(
                         stringResource(R.string.status_on_hold),
                         stringResource(R.string.status_dropped),
                     ),
-                    onDismissRequest = { detailsScreenState.setShowMetadataSourceDialog(false) },
+                    onDismissRequest = {
+                        viewModel.dismissAniListSyncFeedback()
+                        showSuggestionResults = false
+                        detailsScreenState.setShowMetadataSourceDialog(false)
+                    },
                     onSelectOption = viewModel::selectMetadataSource,
                     onRemoveOption = viewModel::removeMetadataSourceBinding,
                     onSearchQueryChange = viewModel::updateMetadataSearchQuery,
@@ -2302,6 +2346,11 @@ private fun DetailsScreenContent(
                         onActionClick(DetailsAction.OpenTrackingDetails(item.service, item.remoteId, item.url))
                     },
                     onSaveTracking = viewModel::saveTrackingProgress,
+                    trackerProgressTargets = aniListTarget,
+                    aniListProgressFeedback = aniListFeedback,
+                    trackerImportedCompletion = aniListImported,
+                    onSyncAniList = viewModel::syncAniListProgress,
+                    onDismissAniListProgress = viewModel::dismissAniListSyncFeedback,
                 )
             }
 

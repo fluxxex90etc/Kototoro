@@ -56,6 +56,7 @@ final class VideoPlayerModel: ObservableObject {
     let chapters: [IosSourceChapter]
     let lines: [String?]
     private var request: UUID?
+    private var streamLeases: VideoSourceLeases?
     private var timeObserver: Any?
     private var observers: [AnyCancellable] = []
     /// Lock screen, Control Center and headphone controls; the custom player does not get them from AVKit.
@@ -109,16 +110,22 @@ final class VideoPlayerModel: ObservableObject {
                 return
             }
             let pages = try await runtime.pages(chapter: selected)
+            let leases = try await VideoSourceLeases.activate(pages: pages, runtime: runtime)
             try Task.checkCancellation()
             guard self.request == request else { return }
             guard !pages.isEmpty else {
                 throw NSError(domain: "org.skepsun.kototoro.video", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: String(localized: "此剧集没有可播放的地址")])
             }
+            let saved = position == 0 ? try await library?.position(content: content) : nil
+            try Task.checkCancellation()
+            guard self.request == request else { return }
+            // Retire an older player before replacing its lease. A late resolver must never attach after stop().
+            let resume = position
+            stop(keepStreams: true)
+            position = saved?.chapterId == selected.id ? Double(saved?.scroll ?? 0) : resume
+            streamLeases = leases
             streams = pages
-            if position == 0, let saved = try await library?.position(content: content), saved.chapterId == selected.id {
-                position = Double(saved.scroll)
-            }
             select(stream: 0)
         } catch {
             if !Task.isCancelled, self.request == request { self.error = error.localizedDescription }
@@ -128,7 +135,9 @@ final class VideoPlayerModel: ObservableObject {
     /// Play the downloaded episode: its own subtitles, and no headers because nothing leaves the device.
     private func play(_ offline: VideoDownloads.Offline, from start: Double) {
         error = nil
+        stop(keepStreams: true)
         isOffline = true
+        streamLeases = nil
         streams = []
         streamIndex = 0
         externalSubtitles = offline.subtitles
@@ -166,16 +175,19 @@ final class VideoPlayerModel: ObservableObject {
         activity.setActive(false)
         isOffline = false
         Task { await activity.flush() }
-        if !keepStreams {
-            streams = []
-            streamIndex = 0
-        }
+        if !keepStreams { request = nil; isLoading = false }
         if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         clearExternalSubtitle()
         observers.removeAll()
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
         player = nil
+        if !keepStreams {
+            streams = []
+            streamIndex = 0
+            streamLeases = nil
+        }
         clearNowPlaying()
         position = 0
         duration = 0
@@ -244,7 +256,9 @@ final class VideoPlayerModel: ObservableObject {
         failedExternal.remove(index)
         let track = externalSubtitles[index]
         let streamHeaders = streams.indices.contains(streamIndex) ? streams[streamIndex].headers : [:]
-        subtitleTask = Task { [weak self] in
+        subtitleTask = Task { [weak self, leases = streamLeases] in
+            // Subtitle URLs can use the same proxy; canceling does not release it until this task unwinds.
+            defer { withExtendedLifetime(leases) {} }
             do {
                 let text = try await SubtitleFile.download(track, streamHeaders: streamHeaders)
                 let parsed = IosSubtitles.companion.parse(text: text, name: track.url)
@@ -457,7 +471,7 @@ final class VideoPlayerModel: ObservableObject {
 /// seconds of playback, always shown while paused. PiP and AirPlay use the system controllers.
 struct VideoPlayerView: View {
     private let controlDiameter: CGFloat = 44
-    @EnvironmentObject private var library: LibraryModel
+    @Environment(LibraryModel.self) private var library
     @EnvironmentObject private var downloads: ReaderDownloadQueue
     @StateObject private var model: VideoPlayerModel
     @Environment(\.dismiss) private var dismiss
@@ -468,7 +482,10 @@ struct VideoPlayerView: View {
     @State private var scrubbing: Double?
     @State private var fill = false
     @State private var pip = PictureInPicture()
+    @State private var screenRotation = PlayerScreenRotation()
     @State private var showingEpisodes = false
+    @State private var streamPicker: VideoStreamPickerRequest?
+    @State private var highlightedStream = 0
     @State private var downloadError: String?
     @State private var noting = false
     @State private var noteText = ""
@@ -522,6 +539,7 @@ struct VideoPlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 .accessibilityIdentifier("player.position")
         }
+        .background(PlayerRotationWindowProbe(rotation: screenRotation).allowsHitTesting(false))
         .statusBarHidden(!controlsVisible)
         .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
         .task { model.library = library.library; await model.load() }
@@ -532,6 +550,20 @@ struct VideoPlayerView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(item: $streamPicker, onDismiss: { setControls(true) }) { request in
+            VideoStreamPickerView(options: request.options, selection: $highlightedStream) { option in
+                guard model.chapter.id == request.chapterID,
+                      model.streams.indices.contains(option.index),
+                      model.streams[option.index].url == option.url else { return }
+                if model.streamIndex != option.index { model.select(stream: option.index) }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationCompactAdaptation(.sheet)
+            .presentationContentInteraction(.scrolls)
+        }
+        .onChange(of: model.streamIndex) { _, index in highlightedStream = index }
+        .onChange(of: model.chapter.id) { _, _ in streamPicker = nil }
         .alert("无法下载", isPresented: Binding(get: { downloadError != nil },
                                             set: { if !$0 { downloadError = nil } })) {
             Button("好") { downloadError = nil }
@@ -545,6 +577,7 @@ struct VideoPlayerView: View {
             Button("好") { noteMessage = nil }
         }
         .onDisappear {
+            screenRotation.restore()
             Task {
                 await model.persist()
                 await model.finishReadingActivity()
@@ -638,12 +671,8 @@ struct VideoPlayerView: View {
                         .accessibilityIdentifier("player.pip")
                 }
                 if model.streams.count > 1 {
-                    Menu {
-                        Picker("线路", selection: Binding(get: { model.streamIndex }, set: { model.select(stream: $0) })) {
-                            ForEach(Array(model.streams.enumerated()), id: \.offset) { index, stream in
-                                Text(Self.streamName(stream, index)).tag(index)
-                            }
-                        }
+                    Button {
+                        showStreamPicker()
                     } label: {
                         Label("线路", systemImage: "antenna.radiowaves.left.and.right").labelStyle(.iconOnly)
                             .font(.title3).frame(width: controlDiameter, height: controlDiameter)
@@ -775,7 +804,7 @@ struct VideoPlayerView: View {
                     .labelStyle(.iconOnly).font(.title3)
                     .frame(width: controlDiameter, height: controlDiameter)
                     .contentShape(Rectangle())
-                    Button("旋转屏幕", systemImage: "rotate.right") { Self.rotateScreen() }
+                    Button("旋转屏幕", systemImage: "rotate.right") { screenRotation.toggle() }
                         .labelStyle(.iconOnly).font(.title3)
                         .frame(width: controlDiameter, height: controlDiameter)
                         .contentShape(Rectangle())
@@ -807,9 +836,10 @@ struct VideoPlayerView: View {
         return Button {
             Task {
                 do {
+                    let stream = model.streams.indices.contains(model.streamIndex) ? model.streams[model.streamIndex] : nil
                     try await downloads.enqueue(content: model.content, chapters: [model.chapter],
-                                          streamURL: model.streams.indices.contains(model.streamIndex)
-                                              ? model.streams[model.streamIndex].url : nil)
+                                                streamURL: stream?.playbackLeaseId == nil ? stream?.url : nil,
+                                                leasedStream: stream.flatMap(VideoDownloadSelection.init(leased:)))
                     setControls(true)
                 } catch { downloadError = error.localizedDescription }
             }
@@ -842,6 +872,17 @@ struct VideoPlayerView: View {
 
     // MARK: Visibility
 
+    private func showStreamPicker() {
+        hideTask?.cancel()
+        highlightedStream = model.streamIndex
+        // Freeze episode rows for this presentation. Playback and automatic fallback may update the checkmark,
+        // but periodic playhead updates must not replace the list or its scroll state.
+        streamPicker = VideoStreamPickerRequest(chapterID: model.chapter.id, options:
+            model.streams.enumerated().map { index, stream in
+                VideoStreamPickerRequest.Option(index: index, title: Self.streamName(stream, index), url: stream.url)
+            })
+    }
+
     private func setControls(_ visible: Bool) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { controlsVisible = visible }
         if visible { scheduleHide() } else { hideTask?.cancel() }
@@ -850,20 +891,13 @@ struct VideoPlayerView: View {
     /// Controls fade out after a few seconds of playback; paused playback keeps them on screen.
     private func scheduleHide() {
         hideTask?.cancel()
+        guard streamPicker == nil, !showingEpisodes else { return }
         hideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(3.5))
-            guard !Task.isCancelled, model.isPlaying, scrubbing == nil, !showingEpisodes else { return }
+            guard !Task.isCancelled, model.isPlaying, scrubbing == nil,
+                  streamPicker == nil, !showingEpisodes else { return }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) { controlsVisible = false }
         }
-    }
-
-    /// Flips between portrait and landscape even when the system rotation lock is on.
-    static func rotateScreen() {
-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive }) else { return }
-        let target: UIInterfaceOrientationMask = scene.effectiveGeometry.interfaceOrientation.isLandscape
-            ? .portrait : .landscape
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
     }
 
     static func time(_ seconds: Double) -> String {
@@ -878,7 +912,57 @@ struct VideoPlayerView: View {
     }
 }
 
-/// Episode groups use chapter metadata; the player's stream menu handles the selected episode's hosters/qualities.
+private struct VideoStreamPickerRequest: Identifiable {
+    struct Option: Identifiable {
+        var id: Int { index }
+        let index: Int
+        let title: String
+        let url: String
+    }
+
+    let id = UUID()
+    let chapterID: String
+    let options: [Option]
+}
+
+private struct VideoStreamPickerView: View {
+    let options: [VideoStreamPickerRequest.Option]
+    @Binding var selection: Int
+    let choose: (VideoStreamPickerRequest.Option) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(options) { option in
+                Button {
+                    choose(option)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(option.title).foregroundStyle(.primary)
+                        Spacer(minLength: 0)
+                        if option.index == selection {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(Color.accentColor)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("player.stream.\(option.index)")
+                .accessibilityAddTraits(option.index == selection ? .isSelected : [])
+            }
+            .accessibilityIdentifier("player.streamPicker")
+            .navigationTitle("线路")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
+}
+
+/// Episode groups use chapter metadata; the stream picker handles the selected episode's hosters/qualities.
 private struct VideoEpisodesView: View {
     @ObservedObject var model: VideoPlayerModel
     @Environment(\.dismiss) private var dismiss
@@ -1060,6 +1144,73 @@ final class PictureInPicture: NSObject, AVPictureInPictureControllerDelegate {
     }
 
     func start() { controller?.startPictureInPicture() }
+}
+
+/// A manual player rotation changes the entire window scene, not just the player.
+@MainActor
+private final class PlayerScreenRotation {
+    private weak var scene: UIWindowScene?
+    private var entryDirection: UIInterfaceOrientationMask?
+    private var requestedRotation = false
+
+    func attach(to windowScene: UIWindowScene) {
+        guard scene == nil || scene === windowScene else { return }
+        scene = windowScene
+        if entryDirection == nil {
+            entryDirection = Self.direction(for: windowScene.effectiveGeometry.interfaceOrientation)
+        }
+    }
+
+    func toggle() {
+        guard let scene else { return }
+        let current = scene.effectiveGeometry.interfaceOrientation
+        // The window can attach before its geometry is known. Do not rotate without a restorable direction.
+        if entryDirection == nil { entryDirection = Self.direction(for: current) }
+        guard entryDirection != nil else { return }
+        requestedRotation = true
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: current.isLandscape ? .portrait : .landscape))
+    }
+
+    func restore() {
+        guard let scene, let entryDirection, requestedRotation else { return }
+        requestedRotation = false
+        // Request it even if geometry still shows the original orientation: a rotate request may be in flight.
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: entryDirection))
+    }
+
+    private static func direction(for orientation: UIInterfaceOrientation) -> UIInterfaceOrientationMask? {
+        switch orientation {
+        case .portrait: .portrait
+        case .portraitUpsideDown: .portraitUpsideDown
+        case .landscapeLeft: .landscapeLeft
+        case .landscapeRight: .landscapeRight
+        default: nil
+        }
+    }
+}
+
+private struct PlayerRotationWindowProbe: UIViewRepresentable {
+    let rotation: PlayerScreenRotation
+
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.rotation = rotation
+        return view
+    }
+
+    func updateUIView(_ uiView: Probe, context: Context) {
+        uiView.rotation = rotation
+        if let scene = uiView.window?.windowScene { rotation.attach(to: scene) }
+    }
+
+    final class Probe: UIView {
+        weak var rotation: PlayerScreenRotation?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let scene = window?.windowScene { rotation?.attach(to: scene) }
+        }
+    }
 }
 
 /// AVPlayerLayer host: aspect fit, or fill when toggled.

@@ -333,6 +333,10 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
      * Keys of the Home quick access shortcuts the user hid (`HomeQuickActionId.key`). Empty by default, so every
      * shortcut shows; an unknown key is ignored.
      */
+    var homeShowRecentSearches: Boolean
+        get() = prefs.getBoolean(KEY_HOME_SHOW_RECENT_SEARCHES, true)
+        set(value) = prefs.edit { putBoolean(KEY_HOME_SHOW_RECENT_SEARCHES, value) }
+
     var homeHiddenQuickActions: Set<String>
         get() = prefs.getStringSet(KEY_HOME_HIDDEN_QUICK_ACTIONS, emptySet()).orEmpty().toSet()
         set(value) = prefs.edit { putStringSet(KEY_HOME_HIDDEN_QUICK_ACTIONS, value) }
@@ -1260,6 +1264,38 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     var trackerWebhookLastSentAt: Long
         get() = prefs.getLong(KEY_TRACKER_WEBHOOK_LAST_SENT, 0L)
         set(value) = prefs.edit { putLong(KEY_TRACKER_WEBHOOK_LAST_SENT, value) }
+
+    var trackerTwoWayProgressEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TRACKER_TWO_WAY_PROGRESS, false)
+        set(value) = prefs.edit { putBoolean(KEY_TRACKER_TWO_WAY_PROGRESS, value) }
+
+    var automaticTrackingSuggestions: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_TRACKING_SUGGESTIONS, true)
+        set(value) = prefs.edit { putBoolean(KEY_AUTO_TRACKING_SUGGESTIONS, value) }
+
+    var automaticTrackingSuggestionsForImageCollections: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_TRACKING_IMAGE_COLLECTIONS, false)
+        set(value) = prefs.edit { putBoolean(KEY_AUTO_TRACKING_IMAGE_COLLECTIONS, value) }
+
+    // Keys are exact extension/source identities. Existing opt-outs keep their serialized labels.
+    @Synchronized
+    internal fun trackingSuggestionSourcePolicies(): TrackingSuggestionSourcePolicies = TrackingSuggestionSourcePolicies(
+        excluded = runCatching {
+            val stored = org.json.JSONObject(prefs.getString(KEY_HIDDEN_TRACKING_SOURCES, "{}") ?: "{}")
+            stored.keys().asSequence().associateWith { stored.getString(it) }
+        }.getOrDefault(emptyMap()),
+        included = prefs.getStringSet(KEY_ENABLED_TRACKING_SOURCES, emptySet()).orEmpty().toSet(),
+    )
+
+    @Synchronized
+    fun setTrackingSuggestionSourcePolicies(sources: Map<String, String>, policy: TrackingSuggestionSourcePolicy) {
+        if (sources.isEmpty()) return
+        val policies = trackingSuggestionSourcePolicies().withSources(sources, policy)
+        prefs.edit {
+            putString(KEY_HIDDEN_TRACKING_SOURCES, org.json.JSONObject(policies.excluded).toString())
+            putStringSet(KEY_ENABLED_TRACKING_SOURCES, policies.included)
+        }
+    }
 
     var preferredTrackingSite: ScrobblerService
         get() = prefs.getEnumValue(KEY_PREFERRED_TRACKING_SITE, ScrobblerService.BANGUMI)
@@ -3474,6 +3510,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_HOME_SECTION_GRID_SIZE_UPDATES = "home_section_grid_size_updates"
         const val KEY_HOME_SECTION_GRID_SIZE_RECOMMENDATIONS = "home_section_grid_size_recommendations"
         const val KEY_HOME_SECTION_RAIL_ROWS_HISTORY = "home_section_rail_rows_history"
+        const val KEY_HOME_SHOW_RECENT_SEARCHES = "home_show_recent_searches"
         const val KEY_HOME_HIDDEN_QUICK_ACTIONS = "home_hidden_quick_actions"
         const val KEY_HOME_SECTION_RAIL_ROWS_UPDATES = "home_section_rail_rows_updates"
         const val KEY_HOME_SECTION_RAIL_ROWS_RECOMMENDATIONS = "home_section_rail_rows_recommendations"
@@ -3566,6 +3603,11 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_TRACKER_WEBHOOK_ENABLED = "tracker_webhook_enabled"
         const val KEY_TRACKER_WEBHOOK_URL = "tracker_webhook_url"
         const val KEY_TRACKER_WEBHOOK_LAST_SENT = "tracker_webhook_last_sent"
+        const val KEY_TRACKER_TWO_WAY_PROGRESS = "tracker_two_way_progress"
+        const val KEY_AUTO_TRACKING_SUGGESTIONS = "auto_tracking_suggestions"
+        const val KEY_AUTO_TRACKING_IMAGE_COLLECTIONS = "auto_tracking_image_collections"
+        const val KEY_ENABLED_TRACKING_SOURCES = "enabled_tracking_suggestion_sources"
+        const val KEY_HIDDEN_TRACKING_SOURCES = "hidden_tracking_suggestion_sources"
         const val KEY_PREFERRED_TRACKING_SITE = "preferred_tracking_site"
         const val KEY_TRACKER_NO_NSFW = "tracker_no_nsfw"
         const val KEY_TRACKER_SKIP_COMPLETED = "tracker_skip_completed"
@@ -4028,6 +4070,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         // Tier 2: the persisted search scope, owned by the search page and the search overlay only.
         const val KEY_SEARCH_SCOPE_SOURCE_TYPES = "search_scope_source_types"
         const val KEY_SEARCH_SCOPE_CONTENT_KINDS = "search_scope_content_kinds"
+        const val KEY_SEARCH_SCOPE_ALL_TVBOX_REPOS = "search_scope_all_tvbox_repositories"
         const val KEY_SEARCH_SCOPE_PINNED_ONLY = "search_scope_pinned_only"
         const val KEY_SEARCH_SCOPE_HIDE_EMPTY = "search_scope_hide_empty"
         const val KEY_SEARCH_SCOPE_LANGUAGE_PRESET_ID = "search_scope_language_preset_id"
@@ -4144,6 +4187,19 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_SPACE_IMMERSIVE_SWITCH_ENABLED = "entity_space_immersive_switch_enabled"
         const val KEY_SPACE_ROUTE_PREFERENCES_ENABLED = "entity_space_route_preferences_enabled"
         const val KEY_SPACE_SWITCHER_POSITION = "entity_space_switcher_position"
+    }
+
+    private val detailsCoverPrefs by lazy {
+        context.getSharedPreferences("details_cover_choices", Context.MODE_PRIVATE)
+    }
+
+    internal fun getDetailsCoverChoice(workId: Long): String? =
+        detailsCoverPrefs.getString(workId.toString(), null)
+
+    internal fun setDetailsCoverChoice(workId: Long, choice: String?) {
+        detailsCoverPrefs.edit {
+            if (choice == null) remove(workId.toString()) else putString(workId.toString(), choice)
+        }
     }
 
     // ==================== Video Intro/Outro Skip ====================

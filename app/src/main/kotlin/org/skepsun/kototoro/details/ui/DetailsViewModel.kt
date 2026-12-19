@@ -1,6 +1,8 @@
 package org.skepsun.kototoro.details.ui
 
 
+import org.skepsun.kototoro.tracking.discovery.domain.supportsBinding
+import org.skepsun.kototoro.tracking.discovery.domain.matchesBindingType
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
@@ -11,6 +13,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitAll
@@ -65,12 +68,16 @@ import org.skepsun.kototoro.core.model.ContentSourceInfo
 import org.skepsun.kototoro.core.model.getContentType
 import org.skepsun.kototoro.core.model.resolvedContentTypeForSnapshot
 import org.skepsun.kototoro.core.model.isLocal
+import org.skepsun.kototoro.core.model.getStableIdentityKey
+import org.skepsun.kototoro.core.model.getOriginLabel
+import org.skepsun.kototoro.core.model.getTitle
 import org.skepsun.kototoro.core.model.isNsfw
 import org.skepsun.kototoro.core.model.getPreferredBranch
 import org.skepsun.kototoro.core.db.entity.toContent
 import org.skepsun.kototoro.core.jsonsource.SourceType
 import org.skepsun.kototoro.core.jsonsource.SourceTypeIdentifier
 import org.skepsun.kototoro.core.nav.ContentIntent
+import org.skepsun.kototoro.core.prefs.TrackingSuggestionSourcePolicy
 import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.prefs.ListMode
 import org.skepsun.kototoro.core.prefs.TriStateOption
@@ -83,6 +90,9 @@ import org.skepsun.kototoro.core.util.ext.computeSize
 import org.skepsun.kototoro.core.util.ext.onEachWhile
 import org.skepsun.kototoro.details.data.CachedTranslationEntry
 import org.skepsun.kototoro.details.data.ContentDetails
+import org.skepsun.kototoro.details.data.DetailsCoverChoice
+import org.skepsun.kototoro.details.data.DetailsCoverImage
+import org.skepsun.kototoro.details.data.DetailsCoverOptions
 import org.skepsun.kototoro.details.data.DetailsTranslationCache
 import org.skepsun.kototoro.details.domain.BranchComparator
 import org.skepsun.kototoro.details.domain.DetailsInteractor
@@ -130,6 +140,9 @@ import org.skepsun.kototoro.readingrecord.data.ReadingRecordRepository
 import org.skepsun.kototoro.readingrecord.data.ReadingRecordSnapshot
 import org.skepsun.kototoro.reader.ui.FULLY_READ_CHAPTER_ID
 import org.skepsun.kototoro.reader.ui.ReaderState
+import org.skepsun.kototoro.core.library.AniListAdvanceProposal
+import org.skepsun.kototoro.core.library.AniListSyncResult
+import org.skepsun.kototoro.scrobbling.anilist.data.AniListDetailsProgressGateway
 import org.skepsun.kototoro.scrobbling.common.domain.Scrobbler
 import org.skepsun.kototoro.scrobbling.common.domain.tryScrobble
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblingInfo
@@ -201,7 +214,6 @@ internal fun DetailsOrigin.initialContentIntentOrNull(): ContentIntent? = when (
 }
 
 private const val ENTITY_RELATION_SECTIONS_DEBOUNCE_MS = 120L
-private const val TRACKING_SUGGESTION_RESULT_LIMIT = 3
 private const val SOURCE_SEARCH_TIMEOUT_MS = 12_000L
 private const val READING_SEARCH_MAX_PARALLELISM = 4
 private const val READING_SEARCH_LOG_TAG = "ReadingSourceSearch"
@@ -329,6 +341,11 @@ private data class DetailsPaneSummaryUiState(
     val activeLocalBrowserContent: Content? = null,
 )
 
+data class AniListDetailsSyncFeedback(
+    val target: AniListDetailsProgressGateway.Target,
+    val result: AniListSyncResult? = null,
+)
+
 @HiltViewModel
 class DetailsViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -361,6 +378,7 @@ class DetailsViewModel @Inject constructor(
     private val contentSourceResolutionPipeline: ContentSourceResolutionPipeline,
     private val sourcePresetsRepository: SourcePresetsRepository,
     private val trackingSiteMatcher: TrackingSiteMatcher,
+    private val aniListProgressGateway: AniListDetailsProgressGateway,
     private val migrateUseCase: MigrateUseCase,
     private val dataRepository: org.skepsun.kototoro.core.parser.ContentDataRepository,
     private val detailsTranslationCache: DetailsTranslationCache,
@@ -435,6 +453,10 @@ class DetailsViewModel @Inject constructor(
     val supplementalCommentsUrl = MutableStateFlow<String?>(null)
     val supplementalReviews = MutableStateFlow<List<org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteItemDetails.ReviewEntry>>(emptyList())
     val supplementalReviewsUrl = MutableStateFlow<String?>(null)
+    private val bindableSites = ScrobblerService.entries.filter { service ->
+        val caps = trackingSiteDiscoveryService.getCapabilities(service)
+        caps.supportsSearch && caps.supportsManualBinding
+    }
     val metadataSearchServices = MutableStateFlow<List<ScrobblerService>>(emptyList())
     val authorizedTrackingServices = MutableStateFlow<Set<ScrobblerService>>(emptySet())
     val selectedMetadataSearchService = MutableStateFlow(ScrobblerService.ANILIST)
@@ -672,6 +694,8 @@ class DetailsViewModel @Inject constructor(
 
     @Volatile
     private var baseLoadedDetails: ContentDetails? = null
+    private val _detailsCoverOptions = MutableStateFlow<DetailsCoverOptions?>(null)
+    internal val detailsCoverOptions = _detailsCoverOptions.asStateFlow()
     private val localRefreshMutex = Mutex()
     private var localRefreshVersion = 0L
     private val trackingMetadataCandidates = MutableStateFlow<List<TrackingMetadataCandidate>>(emptyList())
@@ -1195,9 +1219,6 @@ class DetailsViewModel @Inject constructor(
         // Raw intent seed should not predefine current details before real resolution.
         baseLoadedDetails = originContent?.let { ContentDetails(it) }
         syncDisplayedState()
-        metadataSearchServices.value = ScrobblerService.entries.filter { service ->
-            trackingSiteDiscoveryService.getCapabilities(service).supportsSearch
-        }
         authorizedTrackingServices.value = scrobblers.filter { it.isEnabled }.mapTo(linkedSetOf()) { it.scrobblerService }
         selectedMetadataSearchService.value = (selectedMetadataSource.value as? MetadataSourceSelection.Tracking)?.service
             ?: metadataSearchServices.value.firstOrNull()
@@ -1744,6 +1765,21 @@ class DetailsViewModel @Inject constructor(
             .sortedWith(compareBy({ it.service }, { it.remoteId }))
     }
 
+    internal fun chooseDetailsCover(workId: Long, choice: DetailsCoverChoice) {
+        val options = _detailsCoverOptions.value ?: return
+        if (!isWorkDetails.value || options.workId != workId || baseLoadedDetails?.id != workId ||
+            !options.canChoose || !options.supports(choice)
+        ) return
+        settings.setDetailsCoverChoice(workId, choice.takeUnless { it == DetailsCoverChoice.AUTOMATIC }?.name)
+        _detailsCoverOptions.update { current ->
+            if (current?.workId == workId) current.copy(choice = choice) else current
+        }
+    }
+
+    // A previously linked adaptation can have a different type. New links target the source work.
+    private fun bindingType(): ContentType? = currentBaseContentType()?.takeUnless { it == ContentType.OTHER }
+        ?: currentDetailsContentType()?.takeUnless { it == ContentType.OTHER }
+
     private fun syncDisplayedState() {
         val base = baseLoadedDetails
         val trackingDetails = currentTrackingMetadataDetails()
@@ -1752,6 +1788,20 @@ class DetailsViewModel @Inject constructor(
             trackingDetails != null -> mergeTrackingMetadata(base, trackingDetails)
             base != null -> base
             else -> null
+        }
+        val bindingType = bindingType()
+        metadataSearchServices.value = bindableSites.filter { it.supportsBinding(bindingType) }
+        _detailsCoverOptions.value = if (base != null && isWorkDetails.value && !isTrackingSource(base.toContent().source)) {
+            val displayed = mangaDetails.value
+            DetailsCoverOptions(
+                workId = base.id,
+                automatic = DetailsCoverImage.from(displayed?.coverUrl, displayed?.toContent()?.coverUrl.normalizedImageUrl()),
+                readingSource = base.readingSourceCover,
+                metadataProvider = DetailsCoverImage.from(trackingDetails?.coverUrl.normalizedImageUrl(), null),
+                choice = DetailsCoverChoice.fromStored(settings.getDetailsCoverChoice(base.id)),
+            )
+        } else {
+            null
         }
         Log.i(
             DETAILS_TRACE_TAG,
@@ -2600,7 +2650,7 @@ class DetailsViewModel @Inject constructor(
 
     val scrobblingInfo: StateFlow<List<ScrobblingInfo>> = observedScrobblingInfo
 
-    val trackingMatchSuggestion = MutableStateFlow<TrackingSiteMatchResult?>(null)
+    internal val trackingSuggestions = MutableStateFlow(DetailsSuggestionResults())
 
     val linkedTrackingItems: StateFlow<List<LinkedTrackingItemUiModel>> = combine(
         observedTrackingLinks,
@@ -2722,14 +2772,14 @@ class DetailsViewModel @Inject constructor(
         mangaDetails,
         favouriteCategories,
         historyInfo,
-        trackingMatchSuggestion,
+        trackingSuggestions,
         linkedTrackingItems,
     ) { mangaDetails, favouriteCategories, historyInfo, trackingSuggestion, linkedTrackingItems ->
         DetailsHeaderUiState(
             mangaDetails = mangaDetails,
             favouriteCategories = favouriteCategories,
             historyInfo = historyInfo,
-            trackingSuggestion = trackingSuggestion?.takeIf {
+            trackingSuggestion = trackingSuggestion.best?.takeIf {
                 linkedTrackingItems.isEmpty() && it.localContent?.id == mangaDetails?.id
             },
             linkedTrackingItems = linkedTrackingItems,
@@ -3036,7 +3086,10 @@ class DetailsViewModel @Inject constructor(
 
     fun searchMetadataBindings() {
         metadataSearchJob?.cancel()
-        val services = metadataSearchServices.value.filter { it == selectedMetadataSearchService.value }
+        val type = bindingType()
+        val services = metadataSearchServices.value.filter {
+            it == selectedMetadataSearchService.value && it.supportsBinding(type)
+        }
         if (services.isEmpty()) {
             metadataSearchResults.value = emptyList()
             metadataSearchSections.value = emptyList()
@@ -3065,9 +3118,9 @@ class DetailsViewModel @Inject constructor(
                                     TrackingSiteCatalog(
                                         service = service,
                                         query = query.ifBlank { null },
-                                        contentType = currentDetailsContentType(),
+                                        contentType = type,
                                     ),
-                                )
+                                ).filter { it.matchesBindingType(type) }
                             }
                         }.fold(
                             onSuccess = { items ->
@@ -3112,7 +3165,7 @@ class DetailsViewModel @Inject constructor(
                 val localMangaId = ensureCurrentWorkContent() ?: return@launchJob
                 if (suggestion != null && suggestion.localContent?.id != localMangaId) return@launchJob
                 val details = trackingSiteDiscoveryService.getDetails(item.service, item.remoteId, item.url)
-                if (suggestion != null && (trackingMatchSuggestion.value !== suggestion ||
+                if (suggestion != null && (trackingSuggestions.value.best !== suggestion ||
                         currentObservedLocalMangaIdSnapshot() != localMangaId || hasTrackingBinding(localMangaId))) {
                     return@launchJob
                 }
@@ -3146,6 +3199,68 @@ class DetailsViewModel @Inject constructor(
                 trackingEditBusy.value = false
             }
         }
+    }
+
+    val trackerProgressTargets: StateFlow<List<AniListDetailsProgressGateway.Target>> = combine(
+        currentObservedLocalMangaId,
+        combine(selectedBranch, mangaDetails) { branch, details -> branch to details },
+        combine(
+            isWorkDetails,
+            settings.observeAsFlow(AppSettings.KEY_TRACKER_TWO_WAY_PROGRESS) { trackerTwoWayProgressEnabled },
+        ) { isWork, enabled -> isWork && enabled },
+        observedTrackingLinks,
+        authorizedTrackingServices,
+    ) { workId, (branch, _), isWork, links, authorized ->
+        val type = bindingType() ?: return@combine emptyList()
+        if (!isWork || workId == null || type !in setOf(ContentType.MANGA, ContentType.NOVEL, ContentType.VIDEO)) {
+            return@combine emptyList()
+        }
+        ScrobblerService.entries
+            .filter { it in authorized && org.skepsun.kototoro.tracking.discovery.supportsTrackerProgress(it.id, type.name) }.mapNotNull { service ->
+            val mediaId = links.filter { it.service == service.id && it.mangaId == workId }
+                .singleOrNull()?.takeIf { it.isManual }?.remoteId?.takeIf { it in 1..Int.MAX_VALUE.toLong() }
+                ?: return@mapNotNull null
+            val target = AniListDetailsProgressGateway.Target(workId, mediaId.toInt(), branch, service, type.name)
+            runCatchingCancellable { target.takeIf { aniListProgressGateway.supports(it) } }.getOrNull()
+        }
+    }.stateIn(viewModelScope + Dispatchers.IO, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5000), emptyList())
+
+    val aniListSyncFeedback: MutableStateFlow<AniListDetailsSyncFeedback?> = MutableStateFlow(null)
+    val trackerImportedCompletion: StateFlow<Map<AniListDetailsProgressGateway.Target, Int>> =
+        combine(trackerProgressTargets, aniListSyncFeedback) { targets, _ ->
+            targets.mapNotNull { target ->
+                runCatchingCancellable { aniListProgressGateway.importedCompletion(target) }.getOrNull()
+                    ?.let { target to it }
+            }.toMap()
+        }.stateIn(viewModelScope + Dispatchers.IO, SharingStarted.WhileSubscribed(), emptyMap())
+
+    private var aniListSyncJob: Job? = null
+
+    fun syncAniListProgress(target: AniListDetailsProgressGateway.Target, proposal: AniListAdvanceProposal? = null) {
+        if (!settings.trackerTwoWayProgressEnabled || target !in trackerProgressTargets.value) return
+        if (proposal != null && (aniListSyncFeedback.value?.result as? AniListSyncResult.Held)?.proposal !== proposal) return
+        if (!trackingEditBusy.compareAndSet(false, true)) return
+        aniListSyncFeedback.value = null
+        aniListSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatchingCancellable {
+                aniListProgressGateway.sync(target, proposal) {
+                    target in trackerProgressTargets.value && isWorkDetails.value &&
+                        target.branch == selectedBranch.value && target.workId == currentObservedLocalMangaId.value
+                }
+            }.getOrNull()
+            ensureActive()
+            if (settings.trackerTwoWayProgressEnabled && target in trackerProgressTargets.value) {
+                aniListSyncFeedback.value = AniListDetailsSyncFeedback(target, result)
+            }
+        }.also { job ->
+            // Also release the shared edit gate when cancellation wins before dispatch.
+            job.invokeOnCompletion { trackingEditBusy.value = false }
+        }
+    }
+
+    fun dismissAniListSyncFeedback() {
+        aniListSyncJob?.cancel()
+        aniListSyncFeedback.value = null
     }
 
     fun saveTrackingProgress(linked: LinkedTrackingItemUiModel, progress: Int, rating: Float, status: ScrobblingStatus?) {
@@ -3827,26 +3942,44 @@ class DetailsViewModel @Inject constructor(
     }
 
     fun bindTrackingMatch(match: TrackingSiteMatchResult) {
-        if (trackingMatchSuggestion.value !== match || linkedTrackingItems.value.isNotEmpty()) return
+        if (trackingSuggestions.value.best !== match || linkedTrackingItems.value.isNotEmpty()) return
         bindTrackingSource(
-            TrackingSiteItem(service = match.service, remoteId = match.remoteId, title = match.title, url = match.url),
+            match.asCatalogItem(),
             suggestion = match,
         )
     }
 
-    fun ignoreTrackingSuggestion(match: TrackingSiteMatchResult) {
-        launchJob(Dispatchers.Default) {
-            val content = match.localContent ?: return@launchJob
-            if (trackingMatchSuggestion.value !== match) return@launchJob
-            dataRepository.setIgnoredTrackingSuggestion(
-                mangaId = content.id,
-                suggestion = org.skepsun.kototoro.core.parser.ContentDataRepository.IgnoredTrackingSuggestion(
-                    serviceId = match.service.id,
-                    remoteId = match.remoteId,
-                ),
-            )
-            trackingMatchSuggestion.compareAndSet(match, null)
+    fun bindSuggestedResult(item: TrackingSiteItem) {
+        val results = trackingSuggestions.value
+        val recommendation = results.best ?: return
+        if (results.sections.any { item in it.items }) bindTrackingSource(item, suggestion = recommendation)
+    }
+
+    fun ignoreTrackingSuggestion(match: TrackingSiteMatchResult, scope: SuggestionDismissal) {
+        val results = trackingSuggestions.value
+        val content = match.localContent ?: return
+        if (results.best !== match) return
+        when (scope) {
+            SuggestionDismissal.ALL -> settings.automaticTrackingSuggestions = false
+            SuggestionDismissal.SOURCE -> {
+                val source = content.source.resolveDetailsSource()
+                val label = listOfNotNull(source.getTitle(context), source.getOriginLabel(context),
+                    source.locale.takeIf { it.isNotBlank() }).joinToString(" · ")
+                settings.setTrackingSuggestionSourcePolicies(
+                    mapOf(source.getStableIdentityKey() to label), TrackingSuggestionSourcePolicy.DISABLED,
+                )
+            }
+            SuggestionDismissal.MATCH -> launchJob(Dispatchers.Default) {
+                dataRepository.setIgnoredTrackingSuggestion(
+                    mangaId = content.id,
+                    suggestion = org.skepsun.kototoro.core.parser.ContentDataRepository.IgnoredTrackingSuggestion(
+                        serviceId = match.service.id,
+                        remoteId = match.remoteId,
+                    ),
+                )
+            }
         }
+        trackingSuggestions.compareAndSet(results, DetailsSuggestionResults())
     }
 
     fun removeTrackingMatch(match: TrackingSiteMatchResult) {
@@ -4079,20 +4212,42 @@ class DetailsViewModel @Inject constructor(
                 val content = details.toContent()
                 if (settings.isIncognitoModeEnabled(content.isNsfw())) return@combine null
                 content to (currentDetailsContentType() ?: content.source.contentType)
+            }.combine(
+                settings.observe(
+                    AppSettings.KEY_AUTO_TRACKING_SUGGESTIONS,
+                    AppSettings.KEY_HIDDEN_TRACKING_SOURCES,
+                    AppSettings.KEY_ENABLED_TRACKING_SOURCES,
+                    AppSettings.KEY_AUTO_TRACKING_IMAGE_COLLECTIONS,
+                ),
+            ) { request, _ ->
+                request?.takeIf { (content, _) ->
+                    val source = content.source.resolveDetailsSource()
+                    val policies = settings.trackingSuggestionSourcePolicies()
+                    allowDetailsSuggestions(
+                        settings.automaticTrackingSuggestions,
+                        policies.excluded.keys,
+                        source.getStableIdentityKey(),
+                        source.getContentType(),
+                        settings.automaticTrackingSuggestionsForImageCollections,
+                        policies.included,
+                    )
+                }
             }.distinctUntilChanged { old, new ->
                 old?.second == new?.second && old?.first?.id == new?.first?.id &&
+                    old?.first?.source?.name == new?.first?.source?.name &&
                     old?.first?.title == new?.first?.title && old?.first?.altTitles == new?.first?.altTitles
             }.collectLatest { request ->
-                trackingMatchSuggestion.value = null
+                trackingSuggestions.value = DetailsSuggestionResults()
                 val (content, type) = request ?: return@collectLatest
                 if (hasTrackingBinding(content.id)) return@collectLatest
                 val ignored = dataRepository.getIgnoredTrackingSuggestion(content.id)
                 val services = suggestionServices(settings.preferredTrackingSite, type, metadataSearchServices.value)
-                trackingMatchSuggestion.value = findDetailsSuggestion(services, ignored?.let { it.serviceId to it.remoteId }) { site ->
+                trackingSuggestions.value = searchDetailsSuggestions(services, ignored?.let { it.serviceId to it.remoteId }) { site ->
                     trackingSiteMatcher.matchLocalContent(
                         service = site,
                         content = content,
-                        limit = TRACKING_SUGGESTION_RESULT_LIMIT,
+                        // Preserve all candidates from the bounded first-page lookups, not just the first three.
+                        limit = Int.MAX_VALUE,
                         persistAutoMatch = false,
                         contentType = type,
                     )

@@ -1,6 +1,1004 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "扩展分流已失效，请重试": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This extension stream expired. Try again."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "擴充套件分流已失效，請重試"
+          }
+        }
+      }
+    },
+    "所选分流已变化，请重新选择后下载": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected stream changed. Choose it again before downloading."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所選分流已變化，請重新選擇後下載"
+          }
+        }
+      }
+    },
+    "此分流需通过扩展代理播放，暂不支持离线下载，请选择其他分流": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This stream uses an extension proxy and cannot be downloaded for offline playback. Choose another stream."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此分流需透過擴充套件代理播放，暫不支援離線下載，請選擇其他分流"
+          }
+        }
+      }
+    },
+    "双向同步进度（实验）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Two-way progress sync (experimental)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "雙向同步進度（實驗）"
+          }
+        }
+      }
+    },
+    "开启后，可在已绑定作品的追踪进度页面手动同步。不会开启后台同步，也不影响已有的自动上报。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Once enabled, you can sync manually from the tracking progress screen of a linked work. This does not turn on background sync or change existing automatic progress reporting."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟後，可在已連結作品的追蹤進度頁面手動同步。不會開啟背景同步，也不影響既有的自動回報。"
+          }
+        }
+      }
+    },
+    "本地已看集数": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Episodes completed on this device"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本機已看集數"
+          }
+        }
+      }
+    },
+    "只同步已看集数，不移动续播位置。仅支持分集可以对应的已完结动画。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncs completed episodes without moving your resume position. Requires a finished anime with matching episode numbering."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只同步已看集數，不會變更續播位置。僅支援集數能對應的已完結動畫。"
+          }
+        }
+      }
+    },
+    "本地：%lld 集 · 网站：%lld 集。请确认两边是同一季。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local: %1$lld episodes · Site: %2$lld episodes. Confirm that both are the same season."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本機：%lld 集 · 網站：%lld 集。請確認兩邊是同一季。"
+          }
+        }
+      }
+    },
+    "已同步到本地：第 %lld 集": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced episode %lld to this device"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已同步至本機：第 %lld 集"
+          }
+        }
+      }
+    },
+    "已同步到追踪网站：第 %lld 集": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced episode %lld to the tracking site"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已同步至追蹤網站：第 %lld 集"
+          }
+        }
+      }
+    },
+    "无法确认这一季的分集与追踪网站对应，未同步": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify that this season’s episodes match the tracking site. Nothing changed."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法確認這一季的集數是否與追蹤網站對應，未同步"
+          }
+        }
+      }
+    },
+    "本地已读章节": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completed on this device"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本機已讀章節"
+          }
+        }
+      }
+    },
+    "双向同步进度": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync progress both ways"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "雙向同步進度"
+          }
+        }
+      }
+    },
+    "只同步已读章数，不移动续读位置。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync completed chapters without moving your reading position."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只同步已讀章數，不會變更續讀位置。"
+          }
+        }
+      }
+    },
+    "确认同步进度": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm progress sync"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認同步進度"
+          }
+        }
+      }
+    },
+    "导入到本地": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import to this device"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入至本機"
+          }
+        }
+      }
+    },
+    "上传到追踪网站": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send to the tracking site"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上傳至追蹤網站"
+          }
+        }
+      }
+    },
+    "本地：第 %lld 章 · 网站：第 %lld 章": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On this device: chapter %1$lld · Site: chapter %2$lld"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本機：第 %lld 章 · 網站：第 %lld 章"
+          }
+        }
+      }
+    },
+    "已同步到本地：第 %lld 章": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced chapter %lld to this device"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已同步至本機：第 %lld 章"
+          }
+        }
+      }
+    },
+    "已同步到追踪网站：第 %lld 章": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synced chapter %lld to the tracking site"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已同步至追蹤網站：第 %lld 章"
+          }
+        }
+      }
+    },
+    "两边的进度一致": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress is already in sync"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "兩邊的進度一致"
+          }
+        }
+      }
+    },
+    "进度或绑定已变化，请重新同步": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress or the link changed. Try syncing again."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進度或連結已變更，請重新同步"
+          }
+        }
+      }
+    },
+    "检测到进度回退，未覆盖任何记录": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress went backward. No records were changed."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "偵測到進度倒退，未覆寫任何紀錄"
+          }
+        }
+      }
+    },
+    "无法确认本地章节与追踪网站的对应关系，未同步": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The local chapters could not be matched to the tracking site. Nothing was synced."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法確認本機章節是否與追蹤網站對應，未同步"
+          }
+        }
+      }
+    },
+    "跟随默认": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use default"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟隨預設"
+          }
+        }
+      }
+    },
+    "为来源开启": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable for source"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為來源開啟"
+          }
+        }
+      }
+    },
+    "为来源关闭": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disable for source"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為來源關閉"
+          }
+        }
+      }
+    },
+    "按内容源设置自动推荐": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic suggestions by source"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "依內容來源設定自動推薦"
+          }
+        }
+      }
+    },
+    "可为指定来源覆盖默认偏好。全局关闭时，所有来源都不会自动检索。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Override the default for individual sources. Turning suggestions off globally prevents all automatic searches."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可為指定來源覆寫預設偏好。全域關閉時，所有來源都不會自動搜尋。"
+          }
+        }
+      }
+    },
+    "成人 · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adult · %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成人 · %@"
+          }
+        }
+      }
+    },
+    "写真集": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photo collections"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "寫真集"
+          }
+        }
+      }
+    },
+    "画师 CG": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Artist CG"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "繪師 CG"
+          }
+        }
+      }
+    },
+    "未标注语言": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Language not specified"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未標註語言"
+          }
+        }
+      }
+    },
+    "自动推荐已全局关闭，以下设置将在重新开启后生效。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic suggestions are off globally. These settings take effect when suggestions are turned back on."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動推薦已全域關閉，下列設定將在重新開啟後生效。"
+          }
+        }
+      }
+    },
+    "没有符合筛选条件的内容源": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sources match the filters"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有符合篩選條件的內容來源"
+          }
+        }
+      }
+    },
+    "清除选择": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear selection"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除選取"
+          }
+        }
+      }
+    },
+    "全选筛选结果": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select all filtered results"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全選篩選結果"
+          }
+        }
+      }
+    },
+    "批量设置": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Batch settings"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批次設定"
+          }
+        }
+      }
+    },
+    "筛选结果：%lld · 已选 %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtered results: %1$lld · Selected %2$lld"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "篩選結果：%lld · 已選 %lld"
+          }
+        }
+      }
+    },
+    "搜索来源名称": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search source names"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋來源名稱"
+          }
+        }
+      }
+    },
+    "批量设置自动推荐": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set automatic suggestions in bulk"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "批次設定自動推薦"
+          }
+        }
+      }
+    },
+    "仅修改已选中的 %lld 个来源，其他来源不会改变。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the %lld selected sources will change. Other sources will not be affected."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只會變更已選取的 %lld 個來源，其他來源不會變更。"
+          }
+        }
+      }
+    },
+    "推荐开启": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggestions on"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推薦開啟"
+          }
+        }
+      }
+    },
+    "推荐关闭": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggestions off"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推薦關閉"
+          }
+        }
+      }
+    },
+    "查看全部结果": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View all results"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看全部結果"
+          }
+        }
+      }
+    },
+    "对此来源关闭自动推荐": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disable suggestions for this source"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對此來源關閉自動推薦"
+          }
+        }
+      }
+    },
+    "关闭自动推荐": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off automatic suggestions"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉自動推薦"
+          }
+        }
+      }
+    },
+    "自动推荐选项": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic suggestion options"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動推薦選項"
+          }
+        }
+      }
+    },
+    "自动推荐追踪关联": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic tracking suggestions"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動推薦追蹤關聯"
+          }
+        }
+      }
+    },
+    "为图集自动推荐": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include image collections"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "為圖集自動推薦"
+          }
+        }
+      }
+    },
+    "自动检索图集（含写真集）、画师 CG 和游戏 CG 的追踪关联。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically search for image sets (including photo collections), artist CG, and game CG."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動搜尋圖集（含寫真集）、繪師 CG 和遊戲 CG 的追蹤關聯。"
+          }
+        }
+      }
+    },
+    "关闭后仍可手动搜索和关联，不影响已有的关联。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can still search and link manually. Existing links are not affected."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉後仍可手動搜尋和關聯，不影響已有的關聯。"
+          }
+        }
+      }
+    },
+    "已关闭自动推荐的内容源": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sources with suggestions disabled"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已關閉自動推薦的內容來源"
+          }
+        }
+      }
+    },
+    "恢复推荐": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore suggestions"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢復推薦"
+          }
+        }
+      }
+    },
+    "已检索到的推荐结果": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggested matches"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已搜尋到的推薦結果"
+          }
+        }
+      }
+    },
+    "选择追踪网站或搜索可查找更多结果。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a tracking site or search to find more results."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇追蹤網站或搜尋可查找更多結果。"
+          }
+        }
+      }
+    },
+    "tracking.catalog.filmTV": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影视"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Movies & TV"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "影視"
+          }
+        }
+      }
+    },
+    "可关联：%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linkable: %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可關聯：%@"
+          }
+        }
+      }
+    },
+    "适用 %lld/%lld 部": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eligible: %lld/%lld"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "適用 %lld/%lld 部"
+          }
+        }
+      }
+    },
+    "仅同步想看与评分": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watchlist and ratings only"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅同步想看與評分"
+          }
+        }
+      }
+    },
+    "按可关联类型筛选": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filter by linkable type"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按可關聯類型篩選"
+          }
+        }
+      }
+    },
+    "暂无可关联所选作品的追踪网站。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No tracking site supports the selected works."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暫無可關聯所選作品的追蹤網站。"
+          }
+        }
+      }
+    },
     "配音演员": {
       "localizations": {
         "en": {
@@ -221,6 +1219,54 @@
           "stringUnit": {
             "state": "translated",
             "value": "長評"
+          }
+        }
+      }
+    },
+    "无法加载正文": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load article"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法載入正文"
+          }
+        }
+      }
+    },
+    "图片": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "圖片"
+          }
+        }
+      }
+    },
+    "图片加载失败": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load image"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "圖片載入失敗"
           }
         }
       }
@@ -37869,6 +38915,214 @@
           "stringUnit": {
             "state": "translated",
             "value": "演員"
+          }
+        }
+      }
+    },
+    "清理此来源的记录": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clean up this source’s records"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除此來源的記錄"
+          }
+        }
+      }
+    },
+    "清理 %@ 的记录": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clean up records for %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除 %@ 的記錄"
+          }
+        }
+      }
+    },
+    "移除此来源的收藏": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this source’s favorites"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除此來源的收藏"
+          }
+        }
+      }
+    },
+    "移除此来源的历史": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this source’s history"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除此來源的歷史"
+          }
+        }
+      }
+    },
+    "确认批量移除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm bulk removal"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認批次移除"
+          }
+        }
+      }
+    },
+    "移除收藏": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove favorites"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除收藏"
+          }
+        }
+      }
+    },
+    "移除历史": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove history"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除歷史"
+          }
+        }
+      }
+    },
+    "将从所有收藏分组中移除「%@」的 %lld 部作品。阅读历史会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove %2$lld works from ‘%1$@’ from all favorite groups. Reading history is kept."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將從所有收藏分組中移除「%@」的 %lld 部作品。閱讀歷史會保留。"
+          }
+        }
+      }
+    },
+    "将清除「%@」的 %lld 部作品的历史和续读进度。收藏会保留。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear history and progress for %2$lld works from ‘%1$@’. Favorites are kept."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將清除「%@」的 %lld 部作品的歷史和續讀進度。收藏會保留。"
+          }
+        }
+      }
+    },
+    "无法移除记录": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not remove records"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法移除記錄"
+          }
+        }
+      }
+    },
+    "无法读取来源记录": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load source records"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法讀取來源記錄"
+          }
+        }
+      }
+    },
+    "正在读取来源记录…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading source records…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在讀取來源記錄…"
+          }
+        }
+      }
+    },
+    "作品库尚未就绪，请重试": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The library isn’t ready. Try again."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作品庫尚未就緒，請重試"
           }
         }
       }

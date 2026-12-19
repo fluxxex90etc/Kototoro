@@ -564,6 +564,10 @@
     <string name="categories_delete_confirm">确定删除选中分类？ \n该分类中的所有漫画将丢失且无法恢复。</string>
     <string name="category_hidden_done">此分类已从主页隐藏，可通过菜单 → 分类管理来访问</string>
     <string name="change_cover">更改封面</string>
+    <string name="details_cover_automatic">自动</string>
+    <string name="details_cover_reading_source">阅读来源</string>
+    <string name="details_cover_metadata_provider">当前元数据站</string>
+    <string name="details_cover_custom">使用自定义图片</string>
     <string name="changelog">更新日志</string>
     <string name="changelog_summary">最近已发布版本的更新日志</string>
     <string name="chapter_d_of_d">%1$d/%2$d 章</string>
@@ -1094,6 +1098,9 @@
     <string name="home_recent_empty_subtitle">开始阅读后，这里会显示内容</string>
     <string name="home_recent_open_details">查看详情</string>
     <string name="home_recent_searches">最近搜索</string>
+    <string name="home_recent_searches_options">最近搜索显示选项</string>
+    <string name="home_show_recent_searches">显示最近搜索</string>
+    <string name="home_show_recent_searches_summary">仅影响首页显示，不会清除搜索记录。</string>
     <string name="home_recent_updates">更新</string>
     <string name="home_resume_empty_subtitle">最近的阅读进度会显示在这里</string>
     <string name="home_resume_empty_title">暂无可继续内容</string>
@@ -2849,9 +2856,10 @@
     <string name="video_quality">画质</string>
     <string name="video_download_batch">批量下载</string>
     <string name="video_download_batch_count">%1$d 集</string>
+    <string name="video_download_selected_episodes">已选剧集</string>
     <string name="video_download_batch_total_unknown">总大小未知</string>
     <string name="video_download_sample">示例单集</string>
-    <string name="video_download_batch_sample">%1$s · 单集：%2$s</string>
+    <string name="video_download_batch_sample">样本 %1$s · %2$s</string>
     <string name="video_download_batch_preferences">选项取自这一集。其他集会优先匹配所选分流或画质，找不到时使用默认选项。缺少所选语言时跳过该字幕。</string>
     <string name="video_download_episode_summary">1 集 · %1$s · %2$s</string>
     <string name="video_download_size_unknown">大小未知</string>
@@ -4714,4 +4722,12 @@
     <string name="tts_voice_synthesis_failed">语音引擎无法生成音频。</string>
     <string name="video_auto_picture_in_picture">自动进入画中画</string>
     <string name="details_video_remaining_time">剩余 %1$s</string>
+    <string name="tracking_film_tv">影视</string>
+    <string name="tracking_catalog_types">可关联：%1$s</string>
+    <string name="tracking_watchlist_only">仅同步想看与评分</string>
+    <string name="tracking_eligible_count">适用 %1$d/%2$d 部</string>
+    <string name="tracking_no_eligible_site">暂无可关联所选作品的追踪网站。</string>
+    <string name="tracking_catalog_filter">按可关联类型筛选</string>
+    <string name="tracker_two_way_progress_experimental">双向同步追踪进度（实验）</string>
+    <string name="tracker_two_way_progress_experimental_summary">开启后，可在作品的追踪面板手动比较并同步进度。不会在后台自动同步。</string>
 </resources>
