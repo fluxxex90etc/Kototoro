@@ -1,16 +1,15 @@
-# One-shot sync: merge upstream Kototoro v2.6.11 into Shiawase (devel).
+# One-shot sync: merge upstream Kototoro v2.7.0 into Shiawase (devel).
 #
-# Prepared 2026-12-17. The merge was already done and verified locally;
-# exactly two files conflict, and their pre-resolved versions live in
-# merge-fix/ at their repo-relative paths. This workflow replays that
-# merge on the server, fails loudly if the conflict set differs from
-# the expected list, then commits and pushes to devel.
+# Prepared 2026-12-19. The merge was already done and verified locally
+# against origin/devel 93060a0 (the v2.6.11 server merge): ZERO files
+# conflict, so there is no merge-fix/ payload this time. This workflow
+# replays that merge on the server, fails loudly if any conflict shows
+# up (the expected list is empty), then commits and pushes to devel.
 #
-# After a successful run, merge-fix/ is removed in the merge commit.
-# Do not dispatch again for v2.6.11: the conflict-set check will fail
+# Do not dispatch again for v2.7.0: the conflict-set check will fail
 # (already up to date), which is intentional. For the next upstream
 # sync, update UPSTREAM_TAG, EXPECTED_CONFLICTS and merge-fix/ first.
-name: Sync upstream v2.6.11
+name: Sync upstream v2.7.0
 
 on:
   workflow_dispatch:
@@ -23,10 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPSTREAM_TAG: v2.6.11
-  EXPECTED_CONFLICTS: |
-    app/src/main/kotlin/org/skepsun/kototoro/reader/ui/compose/ComposeWebtoonReader.kt
-    app/src/main/kotlin/org/skepsun/kototoro/scrobbling/discord/ui/DiscordRpc.kt
+  UPSTREAM_TAG: v2.7.0
+  EXPECTED_CONFLICTS: ""
 
 jobs:
   sync:
@@ -89,8 +86,10 @@ jobs:
             exit 1
           fi
 
-          # Drop the one-shot fix payload from the final tree.
-          git rm -r --quiet merge-fix
+          # Drop the one-shot fix payload from the final tree, if any.
+          if [ -d merge-fix ]; then
+            git rm -r --quiet merge-fix
+          fi
 
           # GITHUB_TOKEN may not push workflow-file changes, and upstream
           # added/changed workflows (e.g. i18n-resources.yml). Restore
