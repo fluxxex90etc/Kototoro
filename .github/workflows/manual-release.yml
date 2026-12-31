@@ -127,7 +127,7 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ inputs.release_tag }}
-        name: Kototoro ${{ steps.version.outputs.version_name }}
+        name: ${{ steps.version.outputs.version_name }}
         files: |
           release/*.apk
         body: ${{ inputs.release_notes != '' && inputs.release_notes || steps.changelog.outputs.changelog }}
