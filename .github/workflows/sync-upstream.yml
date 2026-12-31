@@ -1,15 +1,15 @@
-# One-shot sync: merge upstream Kototoro v2.7.0 into Shiawase (devel).
+# One-shot sync: merge upstream Kototoro v2.7.5 into Shiawase (devel).
 #
-# Prepared 2026-12-19. The merge was already done and verified locally
+# Prepared 2026-12-31. The merge was already done and verified locally
 # against origin/devel 93060a0 (the v2.6.11 server merge): ZERO files
 # conflict, so there is no merge-fix/ payload this time. This workflow
 # replays that merge on the server, fails loudly if any conflict shows
 # up (the expected list is empty), then commits and pushes to devel.
 #
-# Do not dispatch again for v2.7.0: the conflict-set check will fail
+# Do not dispatch again for v2.7.5: the conflict-set check will fail
 # (already up to date), which is intentional. For the next upstream
 # sync, update UPSTREAM_TAG, EXPECTED_CONFLICTS and merge-fix/ first.
-name: Sync upstream v2.7.0
+name: Sync upstream v2.7.5
 
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPSTREAM_TAG: v2.7.0
+  UPSTREAM_TAG: v2.7.5
   EXPECTED_CONFLICTS: ""
 
 jobs:
@@ -85,6 +85,19 @@ jobs:
             git merge --abort || true
             exit 1
           fi
+
+          # Updater fix: extract semver from release title (e.g. "Kototoro 2.7.5")
+          python3 - <<'PYEOF'
+          import pathlib
+          f = pathlib.Path("app/src/main/kotlin/org/skepsun/kototoro/core/github/AppUpdateRepository.kt")
+          t = f.read_text()
+          old = "    val parts = normalized.substringBeforeLast('-').split('.')"
+          new = '    val semver = Regex("""\\d+\\.\\d+\\.\\d+""").find(normalized)?.value ?: normalized\n    val parts = semver.split(\'.\')'
+          assert old in t, "parser anchor missing"
+          f.write_text(t.replace(old, new))
+          print("updater parser patched")
+          PYEOF
+          git add app/src/main/kotlin/org/skepsun/kototoro/core/github/AppUpdateRepository.kt
 
           # Drop the one-shot fix payload from the final tree, if any.
           if [ -d merge-fix ]; then
