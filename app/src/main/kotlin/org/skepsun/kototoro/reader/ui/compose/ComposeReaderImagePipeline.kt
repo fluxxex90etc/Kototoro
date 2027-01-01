@@ -37,7 +37,7 @@ interface ComposeReaderImagePipeline {
 
     /**
      * Monotonic revision bumped whenever any page's cached original URI, display URI, or source
-     * dimensions become available or are invalidated. Observed only while options/preview UI is open.
+     * dimensions become available or are invalidated. Also drives the current-page SR indicator.
      */
     val cacheRevision: StateFlow<Long>
         get() = EMPTY_REVISION
@@ -55,6 +55,8 @@ interface ComposeReaderImagePipeline {
     suspend fun resolveAvailableOriginalUri(pageKey: Long): Uri? = cachedOriginalUri(pageKey)
 
     fun cachedDisplayUri(pageKey: Long?): Uri? = null
+
+    suspend fun cachedPageFile(url: String): Uri? = null
 
     fun cachedSourceDimensions(pageKey: Long?): IntSize? = null
 
@@ -75,6 +77,10 @@ interface ComposeReaderImagePipeline {
         private val EMPTY_REVISION = MutableStateFlow(0L)
     }
 }
+
+internal fun ComposeReaderImagePipeline.isSpreadEnhanced(primary: Long, companion: Long?): Boolean =
+    cachedState(primary) is ComposeReaderImageState.EnhancedReady &&
+        (companion == null || cachedState(companion) is ComposeReaderImageState.EnhancedReady)
 
 sealed interface ComposeReaderImageState {
     data object LoadingOriginal : ComposeReaderImageState
@@ -155,6 +161,8 @@ class DefaultComposeReaderImagePipeline @Inject constructor(
     private val _cacheRevision = MutableStateFlow(0L)
     override val cacheRevision: StateFlow<Long> = _cacheRevision.asStateFlow()
 
+    override suspend fun cachedPageFile(url: String): Uri? = pageLoader.cachedPageUri(url)
+
     fun cachedDisplay(pageKey: Long?): Uri? = cachedDisplayUri(pageKey)
     override fun cachedDisplayUri(pageKey: Long?): Uri? = pageKey?.let { images[it]?.display }
     override fun cachedState(pageKey: Long): ComposeReaderImageState? = images[pageKey]?.state
@@ -191,9 +199,13 @@ class DefaultComposeReaderImagePipeline @Inject constructor(
     fun invalidateDisplayState(pageKey: Long) {
         synchronized(requests) {
             requests.remove(pageKey)
-            images.computeIfPresent(pageKey) { _, image -> image.copy(display = null, state = null) }
-            _cacheRevision.update { it + 1 }
+            clearDisplay(pageKey)
         }
+    }
+
+    private fun clearDisplay(pageKey: Long) {
+        images.computeIfPresent(pageKey) { _, image -> image.copy(display = null, state = null) }
+        _cacheRevision.update { it + 1 }
     }
 
     override fun cachedSourceDimensions(pageKey: Long?): IntSize? = pageKey?.let(sourceDimensionsCache::get)
@@ -243,6 +255,9 @@ class DefaultComposeReaderImagePipeline @Inject constructor(
                     acquired to current.generation
                 } else {
                     val generation = ++nextRequestGeneration
+                    if (isForceAttempt && cachedState(pageKey) is ComposeReaderImageState.EnhancedReady) {
+                        clearDisplay(pageKey)
+                    }
                     requests[pageKey] = ActiveRequest(WeakReference(acquired), generation)
                     acquired to generation
                 }
@@ -302,6 +317,7 @@ class DefaultComposeReaderImagePipeline @Inject constructor(
                             requests.remove(pageKey)
                             null
                         } else {
+                            if (cachedState(pageKey) is ComposeReaderImageState.EnhancedReady) clearDisplay(pageKey)
                             ComposeReaderImageState.Failed(cachedOriginalUri(pageKey), error)
                         }
                     } else {

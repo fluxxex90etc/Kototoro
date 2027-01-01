@@ -75,6 +75,7 @@ struct SettingsView: View {
                 #endif
                 NavigationLink { TrackingSitesView() } label: { SettingsEntry("追踪网站", symbol: "link", color: .red) }
                     .accessibilityIdentifier("settings.tracking")
+                TrackerTitleLanguagePicker()
                 NavigationLink { TrackerProgressSettingsPage() } label: {
                     SettingsEntry("双向同步进度（实验）", symbol: "arrow.left.arrow.right", color: .red)
                 }
@@ -268,6 +269,8 @@ struct TabBarSettingsPage: View {
 
 /// The app lock, incognito reading and what the lists leave out.
 struct PrivacySettingsPage: View {
+    @AppStorage(SpotlightLibraryIndex.enabledKey) private var spotlight = true
+
     var body: some View {
         Form {
             Section {
@@ -281,6 +284,16 @@ struct PrivacySettingsPage: View {
                 Text("无痕阅读")
             } footer: {
                 Text("无痕阅读时不记录历史、进度、统计与追踪；书签和下载不受影响。")
+            }
+            Section {
+                Toggle("在系统搜索（Spotlight）中显示收藏", isOn: $spotlight)
+                    .accessibilityIdentifier("settings.spotlightIndex")
+                    .onChange(of: spotlight) { _, enabled in
+                        if enabled { SpotlightLibraryIndex.sync(favourites: LibraryModel.shared.favourites) }
+                        else { SpotlightLibraryIndex.clear() }
+                    }
+            } footer: {
+                Text("仅索引非成人收藏，关闭后立即清除索引")
             }
             Section("内容过滤") {
                 NavigationLink { TagBlacklistView() } label: { Text("标签黑名单") }
@@ -379,5 +392,23 @@ private struct TrackerProgressSettingsPage: View {
         }
         .navigationTitle("双向同步进度（实验）")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct TrackerTitleLanguagePicker: View {
+    @AppStorage("tracker_title_language") private var selection = "default"
+    var body: some View {
+        Picker(selection: $selection) {
+            Text("站点默认").tag("default")
+            Text("跟随应用语言").tag("system")
+            Text("英文").tag("en")
+            Text("原文").tag("native")
+            Text("罗马字").tag("romaji")
+            Text("中文").tag("zh")
+        } label: {
+            Label("追踪网站标题语言", systemImage: "textformat")
+        }
+        .accessibilityHint(Text("没有对应译名时显示站点默认标题。"))
+        .accessibilityIdentifier("settings.trackerTitleLanguage")
     }
 }

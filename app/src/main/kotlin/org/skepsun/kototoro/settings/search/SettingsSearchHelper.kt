@@ -398,6 +398,7 @@ class SettingsSearchHelper @Inject constructor(
             "reader_chapter_toast" to R.string.reader_chapter_toast,
             "reader_chapter_break" to R.string.reader_chapter_break,
             "reader_chapter_title_bottom" to R.string.reader_chapter_title_at_bottom,
+            AppSettings.KEY_READER_HIDE_MENU_BLUR to R.string.reader_hide_menu_blur,
             "reader_floating_controls_pinned" to R.string.reader_floating_controls_pinned,
             "reader_background" to R.string.background,
             "pages_numbers" to R.string.show_pages_numbers,
@@ -618,6 +619,7 @@ class SettingsSearchHelper @Inject constructor(
             "pages_dir" to R.string.default_page_save_dir,
             "downloads_format" to R.string.preferred_download_format,
             "downloads_video_quality" to R.string.download_video_quality,
+            "downloads_external_app" to R.string.external_download_preferred,
             "downloads_novel_images" to R.string.download_novel_images,
             "downloads_metered_network" to R.string.download_over_cellular,
             "pages_dir_ask" to R.string.ask_for_dest_dir_every_time,
@@ -818,6 +820,7 @@ class SettingsSearchHelper @Inject constructor(
         listOf(
             "jar_priority_order" to R.string.jar_priority_order_title,
             "extension_install_behavior" to R.string.extension_install_behavior,
+            "sideload_system_apk_updates" to R.string.sideload_system_apk_updates,
         ).forEach { (key, titleRes) ->
             result.add(
                 SettingsItem(

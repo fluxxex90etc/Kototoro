@@ -110,7 +110,7 @@ enum VideoDownloads {
     }
 
     /// A finished download, ready to hand to AVPlayer.
-    struct Offline {
+    struct Offline: Sendable {
         let url: URL
         let manifest: Manifest
         let subtitles: [SubtitleTrack]
@@ -125,10 +125,21 @@ enum VideoDownloads {
         offline(content: content, chapter: chapter) != nil
     }
 
-    /// The episode on disk, when its manifest and media file are both still there. Small synchronous reads only:
-    /// the player asks this before it resolves anything over the network.
+    /// The episode on disk, when its manifest and media file are both still there. Kept synchronous for existing
+    /// callers; the player uses `offlineAsync` so a manifest read never blocks the main actor.
     static func offline(content: IosSourceContent, chapter: IosSourceChapter) -> Offline? {
         guard let dir = try? directory(content: content, chapter: chapter) else { return nil }
+        return readOffline(in: dir)
+    }
+
+    /// Resolves the directory from the source models on the caller's actor, then reads and decodes its manifest off
+    /// the main actor. A corrupt or incomplete manifest returns nil, so playback falls back to the network stream.
+    static func offlineAsync(content: IosSourceContent, chapter: IosSourceChapter) async -> Offline? {
+        guard let dir = try? directory(content: content, chapter: chapter) else { return nil }
+        return await Task.detached(priority: .userInitiated) { readOffline(in: dir) }.value
+    }
+
+    private static func readOffline(in dir: URL) -> Offline? {
         let manifestFile = dir.appendingPathComponent(manifestName)
         guard let data = try? Data(contentsOf: manifestFile),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
@@ -343,10 +354,16 @@ enum VideoDownloads {
             for (index, track) in stream.subtitles.prefix(maximumSubtitleTracks).enumerated() {
                 if Task.isCancelled { break }
                 do {
-                    let text = try await SubtitleFile.download(SubtitleTrack(track), streamHeaders: stream.headers)
-                    guard !text.isEmpty, text.utf8.count <= maximumSubtitleBytes else { continue }
-                    let file = "subtitle-\(index)" + subtitleExtension(track.url)
-                    try Data(text.utf8).write(to: directory.appendingPathComponent(file), options: .atomic)
+                    let raw = try await SubtitleFile.downloadRaw(SubtitleTrack(track), streamHeaders: stream.headers)
+                    guard let cached = IosSubtitleFiles.companion.offlineCopy(raw: raw, languageHint: track.lang) else { continue }
+                    let data = cached.bytes as Data
+                    let ext = (cached.fileName as NSString).pathExtension.lowercased()
+                    guard !data.isEmpty, data.count <= maximumSubtitleBytes,
+                          ["srt", "vtt", "ass", "ssa"].contains(ext) else { continue }
+                    let file = "subtitle-\(index)." + ext
+                    // Retain validated source bytes even if two legacy decodings are plausible. The
+                    // player still asks the viewer to choose encoding before attaching these cues.
+                    try data.write(to: directory.appendingPathComponent(file), options: .atomic)
                     result.append(Subtitle(lang: track.lang, file: file,
                                            url: stream.playbackLeaseId == nil ? track.url : ""))
                 } catch {
@@ -354,12 +371,6 @@ enum VideoDownloads {
                 }
             }
             return result
-        }
-
-        private static func subtitleExtension(_ url: String) -> String {
-            let known = ["vtt", "srt", "ass", "ssa"]
-            let ext = URL(string: url)?.pathExtension.lowercased() ?? ""
-            return known.contains(ext) ? "." + ext : ".vtt"
         }
     }
 

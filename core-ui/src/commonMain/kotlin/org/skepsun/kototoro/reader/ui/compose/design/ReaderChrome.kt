@@ -1,6 +1,8 @@
 package org.skepsun.kototoro.reader.ui.compose.design
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Indication
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -32,10 +34,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalSlider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
@@ -73,12 +78,18 @@ import androidx.compose.ui.window.PopupProperties
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
 import org.skepsun.kototoro.core.ui.adaptive.tvFocusable
 import kotlin.math.roundToInt
 import org.skepsun.kototoro.core.ui.buttons.IconButton
 import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassBackdrop
 import org.skepsun.kototoro.settings.compose.SettingsMaterialIcons
+
+private val ReaderPillCapsuleShape = Capsule()
+private val ReaderChapterTitleChipShape = RoundedRectangle(24.dp)
+private val ReaderFloatingLabelShape = RoundedRectangle(22.dp)
 
 /**
  * The surfaces of the reader's floating chrome (top capsules, title chip, floating buttons, progress dock). Android
@@ -93,6 +104,17 @@ interface ReaderChromeSurfaces {
 }
 
 val LocalReaderChromeSurfaces = staticCompositionLocalOf<ReaderChromeSurfaces?> { null }
+
+/**
+ * Optional host press-indication resolver for interactive [ReaderTopControlSurface] buttons.
+ *
+ * Hosts that render liquid-glass pills (e.g. Android in iOS style) can return `null` on live glass
+ * so the glass surface's own press reaction runs without a double wash, a lightweight glass press
+ * tint on iOS fallback, or [LocalIndication.current] on Material / E-Ink styles. When not provided,
+ * controls keep [LocalIndication.current].
+ */
+val LocalReaderChromeControlIndication =
+    staticCompositionLocalOf<(@Composable (Color) -> Indication?)?> { null }
 
 /** White on dark themes, the scheme's on-surface otherwise. */
 @Composable
@@ -157,7 +179,7 @@ fun ReaderChromeTopBar(
             .padding(horizontal = 14.dp, vertical = 6.dp),
     ) {
         ReaderTopControlSurface(
-            shape = Capsule(),
+            shape = ReaderPillCapsuleShape,
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .size(48.dp),
@@ -166,7 +188,7 @@ fun ReaderChromeTopBar(
                 onClick = onNavigateBack,
                 modifier = Modifier
                     .then(backFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-                    .tvFocusable(shape = Capsule(), addFocusTarget = false)
+                    .tvFocusable(shape = ReaderPillCapsuleShape, addFocusTarget = false)
                     .testTag("reader-back"),
             ) {
                 Icon(
@@ -188,7 +210,7 @@ fun ReaderChromeTopBar(
         }
         if (showSecondaryControls) {
             ReaderTopControlSurface(
-                shape = Capsule(),
+                shape = ReaderPillCapsuleShape,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .size(48.dp),
@@ -197,7 +219,7 @@ fun ReaderChromeTopBar(
                     onClick = onOptions,
                     modifier = Modifier
                         .then(optionsFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-                        .tvFocusable(shape = Capsule(), addFocusTarget = false)
+                        .tvFocusable(shape = ReaderPillCapsuleShape, addFocusTarget = false)
                         .testTag("reader-options"),
                 ) {
                     Icon(
@@ -225,17 +247,28 @@ fun ReaderChapterTitleChip(
     height: Dp = 48.dp,
     contentColor: Color = readerChromeTextColor(),
 ) {
-    val chapterControlShape = RoundedRectangle(24.dp)
+    val chapterControlShape = ReaderChapterTitleChipShape
+    val hasChromeSurface = LocalReaderChromeSurfaces.current != null
+    val indicationProvider = LocalReaderChromeControlIndication.current
+    val clickIndication = if (indicationProvider != null) {
+        indicationProvider(contentColor)
+    } else {
+        LocalIndication.current
+    }
     ReaderTopControlSurface(
         shape = chapterControlShape,
         modifier = modifier
             .widthIn(min = 148.dp, max = 176.dp)
             .height(height),
         contentModifier = Modifier
-            .clip(chapterControlShape)
+            .then(if (hasChromeSurface) Modifier else Modifier.clip(chapterControlShape))
             .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
             .tvFocusable(shape = chapterControlShape, borderWidth = 2.dp, addFocusTarget = false)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = clickIndication,
+                onClick = onClick,
+            )
             .testTag("reader-chapters"),
     ) {
         Column(
@@ -283,19 +316,28 @@ fun ReaderFloatingControlButton(
     onLongClick: (() -> Unit)? = null,
     contentColor: Color? = null,
 ) {
-    val shape = if (showLabel) RoundedRectangle(22.dp) else Capsule()
+    val shape = if (showLabel) ReaderFloatingLabelShape else ReaderPillCapsuleShape
     val sizeModifier = if (showLabel) {
         Modifier.fillMaxWidth().height(44.dp)
     } else {
         Modifier.size(44.dp)
     }
     val controlColor = contentColor ?: if (active) MaterialTheme.colorScheme.primary else readerControlContentColor()
+    val hasChromeSurface = LocalReaderChromeSurfaces.current != null
+    val indicationProvider = LocalReaderChromeControlIndication.current
+    val clickIndication = if (indicationProvider != null) {
+        indicationProvider(controlColor)
+    } else {
+        LocalIndication.current
+    }
     ReaderTopControlSurface(
         shape = shape,
         modifier = modifier.then(sizeModifier),
         contentModifier = Modifier
-            .clip(shape)
+            .then(if (hasChromeSurface) Modifier else Modifier.clip(shape))
             .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = clickIndication,
                 role = Role.Button,
                 onClickLabel = contentDescription,
                 onLongClickLabel = if (onLongClick != null) contentDescription else null,
@@ -382,12 +424,39 @@ fun ReaderProgressBar(
     wheelOnLeft: Boolean = false,
     rightToLeft: Boolean = false,
     animationsEnabled: Boolean = true,
+    /** Capture the reading position before the first change, including keyboard and accessibility seeks. */
+    onValueChangeStarted: () -> Unit = {},
+    /** Sample the latest page while dragging. The final position is always committed on release. */
+    onLiveSeek: (suspend (Int) -> Unit)? = null,
     /** Optional thumbnail above the controls while seeking. The ruler already displays the page number. */
     preview: (@Composable (Int) -> Unit)? = null,
 ) {
     var dragValue by remember(max) { mutableStateOf<Float?>(null) }
     val effectiveMax = max.coerceAtLeast(1f)
-    val position = (dragValue ?: value).coerceIn(0f, effectiveMax)
+    // The pager acknowledges seeks asynchronously. Keep the released target visible until the
+    // host reports a new position, with a bounded fallback for rejected or interrupted requests.
+    var releasedPage by remember(max) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(releasedPage, value) {
+        val target = releasedPage ?: return@LaunchedEffect
+        if (target != value) delay(1500)
+        if (releasedPage == target) releasedPage = null
+    }
+    val liveSeek by rememberUpdatedState(onLiveSeek)
+    val sampledPage = if (pageRuler && (onLiveSeek != null || preview != null) && dragValue != null) {
+        var sample by remember(max) { mutableStateOf(dragValue!!.roundToInt()) }
+        LaunchedEffect(max) {
+            snapshotFlow { dragValue?.roundToInt() }.conflate().collect { page ->
+                if (page != null && dragValue?.roundToInt() == page) {
+                    sample = page
+                    liveSeek?.invoke(page)
+                    // Limit decode work during a fling without waiting for the pointer to stop.
+                    delay(80)
+                }
+            }
+        }
+        sample
+    } else null
+    val position = (dragValue ?: releasedPage ?: value).coerceIn(0f, effectiveMax)
     val displayedValue = if (pageRuler) position.roundToInt().toFloat() else position
     // Material 3 1.5 keeps the thumb/track slots only on the state overload; the range lives in the state.
     val sliderState = remember(effectiveMax) { SliderState(displayedValue, 0, 0f..effectiveMax) }
@@ -439,6 +508,10 @@ fun ReaderProgressBar(
         val next = (sliderState.value + delta).coerceIn(0f, effectiveMax)
         if (next != sliderState.value) {
             sliderState.value = next
+            if (pageRuler) {
+                onValueChangeStarted()
+                releasedPage = next
+            }
             dragValue = null
             onValueChange(next)
             onValueChangeFinished()
@@ -455,15 +528,16 @@ fun ReaderProgressBar(
     }
     val backdrop = if (pageRuler && isIosStyle) LocalLiquidGlassBackdrop.current else null
     val trackLayer = if (backdrop != null) rememberLayerBackdrop() else null
-    var scrubbingLine by remember(max) { mutableStateOf(false) }
     var sliderVisualPosition by remember(max) { mutableStateOf<Float?>(null) }
     val onDrag: (Float) -> Unit = { raw ->
+        if (pageRuler && dragValue == null) onValueChangeStarted()
         dragValue = raw
         onValueChange(if (pageRuler) raw.roundToInt().toFloat() else raw)
     }
-    val finish = {
-        scrubbingLine = false
-        if (dragValue != null) {
+    val finish: () -> Unit = {
+        sliderVisualPosition = null
+        dragValue?.let { target ->
+            if (pageRuler) releasedPage = target.roundToInt().toFloat()
             dragValue = null
             onValueChangeFinished()
         }
@@ -494,13 +568,15 @@ fun ReaderProgressBar(
                     contentColor = MaterialTheme.colorScheme.inverseOnSurface,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        // Keep the caption and image on the same sample while the wheel moves continuously.
+                        val previewPage = sampledPage ?: displayedValue.toInt()
                         preview?.let { content ->
                             Box(Modifier.size(PreviewWidth, PreviewHeight).testTag("reader-slider-preview")) {
-                                content(displayedValue.toInt())
+                                content(previewPage)
                             }
                         }
                         Text(
-                            text = "${displayedValue.toInt() + 1}/${max.toInt() + 1}",
+                            text = "${previewPage + 1}/${max.toInt() + 1}",
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(8.dp),
                         )
@@ -543,19 +619,16 @@ fun ReaderProgressBar(
                     backdrop = backdrop,
                     trackLayer = trackLayer,
                     stateDescriptionText = "${displayedValue.toInt() + 1}/${max.toInt() + 1}",
-                    onScrubStart = { scrubbingLine = true },
-                    onScrubValue = { raw ->
-                        scrubbingLine = true
-                        onDrag(raw)
-                    },
+                    onScrubValue = onDrag,
                     onScrubVisualPosition = { live ->
                         sliderVisualPosition = live
                     },
                     onScrubFinished = finish,
                     onSemanticSetProgress = { target ->
+                        onValueChangeStarted()
                         dragValue = null
                         sliderVisualPosition = null
-                        scrubbingLine = false
+                        releasedPage = target.roundToInt().toFloat()
                         onValueChange(target.roundToInt().toFloat())
                         onValueChangeFinished()
                     },
@@ -620,9 +693,10 @@ fun ReaderProgressBar(
         if (pageRuler) {
             val wheel: @Composable (Modifier) -> Unit = { wheelModifier ->
                 ReaderPageRuler(
-                    value = sliderVisualPosition ?: position,
+                    value = if (dragValue != null) sliderVisualPosition ?: position else position,
                     lastPage = max.toInt(),
-                    scrubbingLine = scrubbingLine || sliderVisualPosition != null,
+                    // The pending page is a destination, not a pointer still holding the wheel.
+                    animateChanges = animationsEnabled && dragValue == null,
                     backdrop = backdrop,
                     onDrag = onDrag,
                     onFinish = finish,

@@ -22,12 +22,16 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onStart
 import kotlinx.serialization.json.Json
 import org.skepsun.kototoro.R
+import org.skepsun.kototoro.reader.translate.data.OfflineTranslationModel
 import org.skepsun.kototoro.core.image.AvifAnimationDeviceProfile
 import org.skepsun.kototoro.core.image.AvifAnimationPolicy
 import org.skepsun.kototoro.core.extensions.DEFAULT_JAR_PRIORITY_ORDER_VALUE
@@ -227,6 +231,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     private val mangaListBadgesDefault = ArraySet(context.resources.getStringArray(R.array.values_list_badges))
 
     init {
+        org.skepsun.kototoro.tracking.discovery.domain.AndroidTrackerTitles.initialize(prefs)
         clearDeprecatedAllSourcesEnabledFlag()
         migrateLegacyAppearancePreferences()
         SourceNsfwOverrides.update(sourceNsfwOverrides, sourceSfwOverrides)
@@ -259,7 +264,10 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
      *  - full-width enabled explicitly, or via the 2.0.1 iOS default that the
      *    carried-over pill flag collided with -> LABELS_BELOW + full width on
      *  - pill only (no full-width default) -> LABELS_RIGHT
-     *  - neither stored -> LABELS_BELOW, full width off (the new default)
+     *  - neither stored -> LABELS_BELOW, full width off (what existing users saw)
+     *
+     * Fresh installs never reach this migration: [applyFreshInstallDefaults]
+     * stores the style and full width on before the first read.
      */
     private fun migrateLegacyNavIndicatorStyle() {
         val storedPill = prefs.getBoolean(KEY_NAV_EXPRESSIVE_PILL, false)
@@ -541,8 +549,9 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     /**
      * Whether the floating navigation bar stretches across the full screen
      * width (even with a single item). The legacy full-width capsule indicator
-     * always implied this; it is now an independent toggle (default off) that
-     * combines with either [NavIndicatorStyle].
+     * always implied this; it is now an independent toggle that combines with
+     * either [NavIndicatorStyle]. Fresh installs start with it on
+     * ([applyFreshInstallDefaults]); existing users keep their stored value.
      */
     var isNavFullWidth: Boolean
         get() {
@@ -1064,6 +1073,14 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     var isLocalApkHotReloadEnabled: Boolean
         get() = prefs.getBoolean(KEY_LOCAL_APK_HOT_RELOAD, false)
         set(value) = prefs.edit { putBoolean(KEY_LOCAL_APK_HOT_RELOAD, value) }
+
+    /**
+     * Updates of system-installed APK extensions use the app-managed local APK flow instead of the system installer.
+     * Only updates of already-installed APK extensions are affected; the system copy is kept and validated.
+     */
+    var isSideloadSystemApkUpdatesEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SIDELOAD_SYSTEM_APK_UPDATES, false)
+        set(value) = prefs.edit { putBoolean(KEY_SIDELOAD_SYSTEM_APK_UPDATES, value) }
 
     var lnReaderRepoUrls: Set<String>
         get() = prefs.getStringSet(KEY_LNREADER_REPOS, null) ?: emptySet()
@@ -1690,6 +1707,11 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         get() = prefs.getString(KEY_DOWNLOADS_VIDEO_QUALITY, "1080p, 720p, 480p") ?: "1080p, 720p, 480p"
         set(value) = prefs.edit { putString(KEY_DOWNLOADS_VIDEO_QUALITY, value) }
 
+    /** Package that the "external app" download action opens; `null` asks every time. Built-in stays the default. */
+    var externalDownloaderPackage: String?
+        get() = prefs.getString(KEY_DOWNLOADS_EXTERNAL_APP, null)?.takeIf { it.isNotBlank() }
+        set(value) = prefs.edit { putString(KEY_DOWNLOADS_EXTERNAL_APP, value) }
+
     var isDownloadNovelImagesEnabled: Boolean
         get() = prefs.getBoolean(KEY_DOWNLOADS_NOVEL_IMAGES, true)
         set(value) = prefs.edit { putBoolean(KEY_DOWNLOADS_NOVEL_IMAGES, value) }
@@ -2104,6 +2126,11 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         get() = prefs.getBoolean(KEY_BROKEN_SOURCE_VISIBILITY_MIGRATED, false)
         set(value) = prefs.edit { putBoolean(KEY_BROKEN_SOURCE_VISIBILITY_MIGRATED, value) }
 
+    /** The seeded "Read later" Favorites category has been checked once for the neutral "Later" name (#991). */
+    var isLegacyLaterCategoryRenamed: Boolean
+        get() = prefs.getBoolean(KEY_LEGACY_LATER_CATEGORY_RENAMED, false)
+        set(value) = prefs.edit { putBoolean(KEY_LEGACY_LATER_CATEGORY_RENAMED, value) }
+
     /**
      * The legacy single search switch. It is no longer written by search: the search scope has its own
      * [org.skepsun.kototoro.search.domain.SearchScopePrefs], which reads this value once when nothing is stored yet.
@@ -2141,6 +2168,10 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     var readerTranslationTargetLanguage: String
         get() = prefs.getString(KEY_READER_TRANSLATION_TARGET_LANG, "zh") ?: "zh"
         set(value) = prefs.edit { putString(KEY_READER_TRANSLATION_TARGET_LANG, value) }
+
+    var readerTranslationOcrQuality: ReaderOcrQuality
+        get() = prefs.getEnumValue(KEY_READER_TRANSLATION_OCR_QUALITY, ReaderOcrQuality.BALANCED)
+        set(value) = prefs.edit { putEnumValue(KEY_READER_TRANSLATION_OCR_QUALITY, value) }
 
     var readerTranslationOcrMode: ReaderOcrMode
         get() = prefs.getEnumValue(
@@ -2288,13 +2319,13 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         }
 
     val readerTranslationOcrDetectionMaxSide: Int
-        get() = DEFAULT_READER_TRANSLATION_OCR_DETECTION_MAX_SIDE
+        get() = readerTranslationOcrQuality.detectionMaxSide
 
     val readerTranslationOcrDetectionThreshold: Float
         get() = DEFAULT_READER_TRANSLATION_OCR_DETECTION_THRESHOLD
 
     val readerTranslationOcrMinBoxSize: Int
-        get() = DEFAULT_READER_TRANSLATION_OCR_MIN_BOX_SIZE
+        get() = readerTranslationOcrQuality.minBoxSize
 
     val readerTranslationOcrRecognitionThreshold: Float
         get() = DEFAULT_READER_TRANSLATION_OCR_RECOGNITION_THRESHOLD
@@ -2349,7 +2380,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         set(value) = prefs.edit { putString(KEY_READER_TRANSLATION_BUBBLE_YOLO_URL, value) }
 
     var readerTranslationOnnxModelId: String
-        get() = ""
+        get() = OfflineTranslationModel.find(prefs.getString(KEY_READER_TRANSLATION_ONNX_MODEL_ID, null))?.id.orEmpty()
         set(value) = prefs.edit { putString(KEY_READER_TRANSLATION_ONNX_MODEL_ID, value) }
 
     var readerTranslationBubbleDetectorModelId: String
@@ -2712,6 +2743,10 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         get() = prefs.getBoolean(KEY_READER_CHAPTER_TITLE_BOTTOM, false)
         set(value) = prefs.edit { putBoolean(KEY_READER_CHAPTER_TITLE_BOTTOM, value) }
 
+    var isReaderMenuBlurHidden: Boolean
+        get() = prefs.getBoolean(KEY_READER_HIDE_MENU_BLUR, false)
+        set(value) = prefs.edit { putBoolean(KEY_READER_HIDE_MENU_BLUR, value) }
+
     /**
      * 右侧那列悬浮按钮不跟着其他控件一起隐藏，而是一直留在屏幕上。
      * 默认关（点一下屏幕才弹出）；想少点一次就打开这个（issue #683）。
@@ -2766,8 +2801,12 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
             }
         }
 
+    val isReaderLiveSeekEnabled: Boolean
+        // Preserve previews selected before live seeking was introduced.
+        get() = prefs.getBoolean(KEY_READER_LIVE_SEEK, !prefs.getBoolean(KEY_READER_SLIDER_PREVIEW, false))
+
     val isReaderSliderPreviewEnabled: Boolean
-        get() = prefs.getBoolean(KEY_READER_SLIDER_PREVIEW, false)
+        get() = !isReaderLiveSeekEnabled && prefs.getBoolean(KEY_READER_SLIDER_PREVIEW, false)
 
     val isReadingBreakReminderEnabled: Boolean
         get() = prefs.getBoolean(KEY_READING_BREAK_REMINDER, false)
@@ -3292,8 +3331,23 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         }
         if (previousVersion > 0 || prefs.all.isNotEmpty()) {
             migrateLegacyUiPreferences()
+        } else {
+            applyFreshInstallDefaults()
         }
         prefs.edit { putInt(KEY_APP_VERSION, currentVersion) }
+    }
+
+    /**
+     * Defaults that apply only to a fresh install (no stored version and no
+     * stored preferences). Existing users, including upgrades and backup
+     * restores, keep whatever they had, so these must never be written from
+     * an upgrade path.
+     */
+    private fun applyFreshInstallDefaults() {
+        prefs.edit {
+            putEnumValue(KEY_NAV_INDICATOR_STYLE, NavIndicatorStyle.LABELS_BELOW)
+            putBoolean(KEY_NAV_FULL_WIDTH, true)
+        }
     }
 
     fun upsertAll(m: Map<String, *>) {
@@ -3704,13 +3758,12 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_READER_TRANSLATION_RENDER_STYLE = "reader_translation_render_style"
         const val KEY_READER_TRANSLATION_PADDLE_MODEL_PATH = "reader_translation_paddle_model_path"
         const val KEY_READER_TRANSLATION_PADDLE_OCR_ONLY = "reader_translation_paddle_ocr_only"
+        const val KEY_READER_TRANSLATION_OCR_QUALITY = "reader_translation_ocr_quality"
         const val KEY_READER_TRANSLATION_OCR_MODE = "reader_translation_ocr_mode"
         const val KEY_READER_TRANSLATION_PADDLE_OFFICIAL_MODEL_ID = "reader_translation_paddle_official_model_id"
         const val KEY_READER_TRANSLATION_PADDLE_DET_MODEL_ID = "reader_translation_paddle_det_model_id"
         const val DEFAULT_READER_TRANSLATION_PADDLE_DET_MODEL_ID = "manga_default_det_20241225_onnx"
-        const val DEFAULT_READER_TRANSLATION_OCR_DETECTION_MAX_SIDE = 1536
         const val DEFAULT_READER_TRANSLATION_OCR_DETECTION_THRESHOLD = 0.4f
-        const val DEFAULT_READER_TRANSLATION_OCR_MIN_BOX_SIZE = 6
         const val DEFAULT_READER_TRANSLATION_OCR_RECOGNITION_THRESHOLD = 0.1f
         const val DEFAULT_READER_TRANSLATION_OCR_RECOGNITION_MAX_WIDTH = 320
         const val DEFAULT_READER_TRANSLATION_OCR_RECOGNITION_BATCH_SIZE = 16
@@ -3770,6 +3823,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_DOWNLOADS_RETRY_DELAY = "downloads_retry_delay"
         const val KEY_DOWNLOADS_CHAPTER_DELAY = "downloads_chapter_delay"
         const val KEY_DOWNLOADS_VIDEO_QUALITY = "downloads_video_quality"
+        const val KEY_DOWNLOADS_EXTERNAL_APP = "downloads_external_app"
         const val KEY_DOWNLOADS_NOVEL_IMAGES = "downloads_novel_images"
         const val KEY_ALL_FAVOURITES_VISIBLE = "all_favourites_visible"
         const val KEY_DEFAULT_FAVOURITE_CATEGORY = "favourite_default_category"
@@ -3794,6 +3848,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_READER_SIDE_PROGRESS_MODES = "reader_side_progress_modes"
         const val KEY_READER_SIDE_PROGRESS_HEIGHT = "reader_side_progress_height"
         const val KEY_READER_CHAPTER_TITLE_BOTTOM = "reader_chapter_title_bottom"
+        const val KEY_READER_HIDE_MENU_BLUR = "reader_hide_menu_blur"
         const val KEY_READER_FLOATING_CONTROLS_PINNED = "reader_floating_controls_pinned"
         const val KEY_READER_KEEP_BACK_IN_IMMERSIVE = "reader_keep_back_in_immersive"
         const val KEY_READER_SUPER_RESOLUTION_ENABLED = "reader_super_resolution_enabled"
@@ -3882,6 +3937,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_VIDEO_WATCHED_THRESHOLD = "video_watched_threshold"
         const val KEY_READER_SCREEN_ON = "reader_screen_on"
         const val KEY_READING_BREAK_REMINDER = "reading_break_reminder"
+        const val KEY_READER_LIVE_SEEK = "reader_live_seek"
         const val KEY_READER_SLIDER_PREVIEW = "reader_slider_preview"
         const val KEY_SHORTCUTS = "dynamic_shortcuts"
         const val KEY_READER_TAP_ACTIONS = "reader_tap_actions"
@@ -3919,6 +3975,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_STRICT_EXTENSION_LANGUAGE_FILTER = "strict_extension_language_filter"
         const val KEY_EXTENSION_INSTALL_POLICIES = "extension_install_policies"
         const val KEY_LOCAL_APK_HOT_RELOAD = "local_apk_hot_reload"
+        const val KEY_SIDELOAD_SYSTEM_APK_UPDATES = "sideload_system_apk_updates"
         const val KEY_GITHUB_MIRROR = "github_mirror"
         const val KEY_APP_UPDATE_MIRROR = "app_update_mirror"
         const val KEY_GITHUB_MIRROR_SYNC_URL = "github_mirror_sync_url"
@@ -4065,6 +4122,7 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
         const val KEY_EXTENSIONS_GRID = "extensions_grid"
         const val KEY_SHOW_BROKEN_SOURCES = "show_broken_sources"
         const val KEY_BROKEN_SOURCE_VISIBILITY_MIGRATED = "broken_source_visibility_migrated"
+        const val KEY_LEGACY_LATER_CATEGORY_RENAMED = "legacy_later_category_renamed"
         const val KEY_SEARCH_HIDE_EMPTY_SOURCES = "search_hide_empty_sources"
 
         // Tier 2: the persisted search scope, owned by the search page and the search overlay only.
@@ -4196,10 +4254,17 @@ class AppSettings @Inject constructor(@ApplicationContext private val context: C
     internal fun getDetailsCoverChoice(workId: Long): String? =
         detailsCoverPrefs.getString(workId.toString(), null)
 
+    private val detailsCoverChangeVersion = MutableStateFlow(0L)
+    internal val detailsCoverChanges = detailsCoverChangeVersion.asStateFlow()
+
+    internal fun detailsCoverChoicesSnapshot(): Map<String, *> = detailsCoverPrefs.all
+
     internal fun setDetailsCoverChoice(workId: Long, choice: String?) {
+        if (getDetailsCoverChoice(workId) == choice) return
         detailsCoverPrefs.edit {
             if (choice == null) remove(workId.toString()) else putString(workId.toString(), choice)
         }
+        detailsCoverChangeVersion.update { it + 1 }
     }
 
     // ==================== Video Intro/Outro Skip ====================

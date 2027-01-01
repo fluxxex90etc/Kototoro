@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import okhttp3.Authenticator
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import org.skepsun.kototoro.core.network.CloudflareHostCooldown
 import org.skepsun.kototoro.core.network.cloudflare.ClearanceSolver
@@ -14,10 +15,15 @@ import org.skepsun.kototoro.core.network.webview.CloudflareSolveCoordinator
 import java.io.IOException
 import java.net.ProxySelector
 
-/** Preserve the SDK interceptor identity required by extensions; handle its responses in the next stage. */
 /**
- * Without a browser component ([challenges] null) the SDK handler is still kept from running: it would otherwise need a
- * Suwayomi server configuration and fail with a linkage error on the first Cloudflare 403.
+ * Preserve the SDK interceptor identity required by extensions; handle its responses in the next stage.
+ *
+ * The SDK handler must never see a Cloudflare 403/503: it would need a Suwayomi server configuration and fail with a
+ * linkage error. Placing our interceptor just below it is not enough, because extensions built on keiyoushi's
+ * `KeiSource` move the SDK interceptor to the end of their derived client, below ours (#1141). [SdkChallengeShield] is a
+ * network interceptor, so it stays below every application interceptor whatever the order; it hides the challenge from
+ * the SDK handler and [DesktopChallengeInterceptor] restores it wherever it sits. This holds without a browser component
+ * ([challenges] null) too.
  */
 internal fun installDesktopChallengeClient(helper: NetworkHelper, challenges: DesktopBrowserChallenges?): OkHttpClient {
     val original = helper.client
@@ -25,6 +31,7 @@ internal fun installDesktopChallengeClient(helper: NetworkHelper, challenges: De
     val matches = builder.interceptors().withIndex().filter { it.value is CloudflareInterceptor }
     check(matches.size == 1) { "Pinned SDK client must contain exactly one CloudflareInterceptor" }
     builder.interceptors().add(matches.single().index + 1, DesktopChallengeInterceptor(challenges, guardSdkHandler = true))
+    builder.addNetworkInterceptor(SdkChallengeShield)
     return replaceSdkClient(helper, builder.build())
 }
 
@@ -70,10 +77,13 @@ internal class DesktopChallengeInterceptor(
     private val coordinator: CloudflareSolveCoordinator = CloudflareSolveCoordinator(CloudflareHostCooldown()),
     private val solver: ClearanceSolver = challenges ?: ClearanceSolver { false },
 ) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
+    // Every proceed, including the solver's retry, sees the challenge as the server sent it.
+    override fun intercept(chain: Interceptor.Chain): Response = interceptRestored(SdkChallengeRestoringChain(chain))
+
+    private fun interceptRestored(chain: Interceptor.Chain): Response {
         val request = chain.request()
         if (challenges == null) {
-            val response = chain.proceed(request)
+            val response = proceedWithSdkLinkageGuard(chain, request)
             if (response.isMihonCloudflareChallenge()) {
                 response.close()
                 throw IOException(DesktopChallengeMessages.text(
@@ -89,7 +99,7 @@ internal class DesktopChallengeInterceptor(
                 "The web verification request was cancelled.",
             ),
         )
-        val response = chain.proceed(request)
+        val response = proceedWithSdkLinkageGuard(chain, request)
         if (!response.isMihonCloudflareChallenge()) {
             if (response.isSuccessful) challenges.reportPassed(request.url)
             return guarded(response)
@@ -145,6 +155,25 @@ internal class DesktopChallengeInterceptor(
         return guarded(retried)
     }
 
+    private fun proceedWithSdkLinkageGuard(chain: Interceptor.Chain, request: Request): Response {
+        try {
+            return chain.proceed(request)
+        } catch (error: NoClassDefFoundError) {
+            // Some extensions move the real SDK interceptor below this guard in a derived client.
+            // Keep its binary type, but do not let its server-only linkage failure escape as an app error.
+            val origin = error.stackTrace.firstOrNull()
+            if (!guardSdkHandler || error.message != "suwayomi/tachidesk/server/ServerConfigKt" ||
+                origin?.className != CloudflareInterceptor::class.java.name || origin.methodName != "intercept"
+            ) throw error
+            // The SDK threw before handing the response back. Cancel the exchange rather than leaving its body open.
+            chain.call().cancel()
+            throw IOException(DesktopChallengeMessages.text(
+                "challenge.error.sourceRejected",
+                "The source refused this request. Open the source in your browser to check access.",
+            ), error)
+        }
+    }
+
     private fun guarded(response: Response): Response {
         // These are the exact status/header pairs recognized by the pinned SDK handler. Ordinary errors do
         // not launch a browser, and must not initialize a Suwayomi server configuration in a desktop session.
@@ -163,4 +192,29 @@ internal class DesktopChallengeInterceptor(
     private companion object {
         const val MAX_KEPT_ERROR_BODY = 1L shl 20
     }
+}
+
+/**
+ * Renames the `Server` header of a response the pinned SDK handler would treat as Cloudflare (403/503 from
+ * `cloudflare`/`cloudflare-nginx`), so that handler passes it on; [DesktopChallengeInterceptor] puts it back.
+ * Responses without the header, or any other response, are untouched.
+ */
+internal object SdkChallengeShield : Interceptor {
+    const val HIDDEN_SERVER_HEADER = "X-Kototoro-Hidden-Server"
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        val server = response.header("Server") ?: return response
+        if (!isMihonCloudflareChallenge(response.code, server, null)) return response
+        return response.newBuilder().removeHeader("Server").header(HIDDEN_SERVER_HEADER, server).build()
+    }
+
+    fun restore(response: Response): Response {
+        val server = response.header(HIDDEN_SERVER_HEADER) ?: return response
+        return response.newBuilder().removeHeader(HIDDEN_SERVER_HEADER).header("Server", server).build()
+    }
+}
+
+private class SdkChallengeRestoringChain(private val delegate: Interceptor.Chain) : Interceptor.Chain by delegate {
+    override fun proceed(request: Request): Response = SdkChallengeShield.restore(delegate.proceed(request))
 }

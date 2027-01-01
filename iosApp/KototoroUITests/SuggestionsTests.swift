@@ -20,7 +20,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-space.enabled", "YES", "-space.kind", "VIDEO",
             "-sources.layout", "list",
             "-browse.tracking.site.VIDEO", "5", "-browse.tracking.category", "calendar",
@@ -64,7 +64,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testAppLockAndBackgroundUpdateSettings() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-app_lock_enabled", "YES"]
         app.launch()
         let lock = app.descendants(matching: .any)["appLock.screen"]
@@ -115,7 +115,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testSettingsRootEntriesOpenTheirPages() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.mainTab("设置").tap()
         XCTAssertTrue(app.buttons["settings.extensions"].waitForExistence(timeout: 15), app.debugDescription)
@@ -146,7 +146,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testGitHubMirrorChoicePersistsAndProbes() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         func openMirrors() {
             app.openSettings("settings.general", "settings.githubMirror")
@@ -183,7 +183,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-webdav-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSettings("settings.backup", "settings.webdav")
         func fill(_ id: String, _ text: String) {
@@ -223,7 +223,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testTagBlacklistSelectsCatalogAndCustomTagsAndPersists() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-global_tag_blacklist", "()"]
         app.launch()
         openTagBlacklist(app)
@@ -262,7 +262,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testGlobalSearchFiltersRemainVisibleWhileTyping() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.mainTab("搜索").tap()
         let filter = app.buttons["search.filter"]
@@ -278,13 +278,48 @@ final class SuggestionsTests: XCTestCase {
     }
 
     @MainActor
+    func testGlobalSearchNoResultsOffersFilterRetryAndSources() {
+        continueAfterFailure = false
+        let app = XCUIApplication.isolated()
+        // Hide every content type so the search has no target sources and reaches the no-results state deterministically.
+        app.launchArguments = ["-search.kinds", "MANGA,NOVEL,VIDEO"]
+        app.launch()
+        app.mainTab("搜索").tap()
+        let search = app.pageSearchField()
+        XCTAssertTrue(search.waitForExistence(timeout: 10), app.debugDescription)
+        search.tap()
+        search.typeText("没有结果的作品P1测试\n")
+        let noResults = app.descendants(matching: .any)["search.noResults"].firstMatch
+        XCTAssertTrue(noResults.waitForExistence(timeout: 10), app.debugDescription)
+        let filter = app.descendants(matching: .any)["search.noResults.filter"].firstMatch
+        let retry = app.descendants(matching: .any)["search.noResults.retry"].firstMatch
+        let sources = app.descendants(matching: .any)["search.noResults.sources"].firstMatch
+        if app.keyboards.firstMatch.exists { app.swipeDown() }
+        XCTAssertTrue(filter.waitForExistence(timeout: 5) && filter.isHittable, app.debugDescription)
+        XCTAssertTrue(retry.exists && retry.isHittable, app.debugDescription)
+        XCTAssertTrue(sources.exists && sources.isHittable, app.debugDescription)
+
+        filter.tap()
+        XCTAssertTrue(app.switches["仅搜索置顶来源"].waitForExistence(timeout: 5)
+                      || app.buttons["仅搜索置顶来源"].waitForExistence(timeout: 5))
+        app.navigationBars.firstMatch.tap()
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        retry.tap()
+        XCTAssertTrue(noResults.waitForExistence(timeout: 10), app.debugDescription)
+
+        sources.tap()
+        XCTAssertTrue(app.navigationBars["内容源"].waitForExistence(timeout: 10), app.debugDescription)
+        attach(app, "全局搜索无结果入口")
+    }
+
+    @MainActor
     func testWebsiteDetailsSearchesSourcesAndOpensTheBoundWork() async throws {
         let health = URLRequest(url: URL(string: "http://127.0.0.1:8765/health")!, timeoutInterval: 2)
         guard (try? await URLSession.shared.data(for: health)) != nil else {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list",
             "-search.pinnedOnly", "NO", "-browse.tracking.site.VIDEO", "5",
             "-browse.tracking.category", "calendar", "-tracking.cache.reset", "YES",
@@ -355,7 +390,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start the updated serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list",
             "-browse.tracking.site.VIDEO", "5", "-browse.tracking.category", "calendar",
             "-tracking.cache.reset", "YES",
@@ -385,7 +420,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-suggestions", "NO", "-sources.layout", "list"]
         app.launch()
         importVideoSite(app, url: "http://127.0.0.1:8765/api.php/provide/vod/", title: "推荐筛选测试")
@@ -443,7 +478,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testRecommendationPagesKeepDisplayModesSeparate() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-suggestions", "NO",
             "-browse.tracking.site", "5", "-tracking.bangumi.apiBase", "http://127.0.0.1:8765/tracking"]
         app.launch()
@@ -477,7 +512,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         let common = ["-suggestions", "YES", "-suggestions_preferred_tags", "动画",
                       "-sources.layout", "list", "-space.enabled", "YES",
                       "-browse.tracking.site.VIDEO", "5", "-browse.tracking.site.MANGA", "5", "-browse.tracking.site.NOVEL", "5",
@@ -539,7 +574,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-space.enabled", "YES", "-space.kind", "",
             "-browse.tracking.kind", "VIDEO", "-browse.tracking.site.VIDEO", "5",
             "-tracking.cache.reset", "YES",
@@ -554,12 +589,21 @@ final class SuggestionsTests: XCTestCase {
         let secondPagePattern = #"[^0-9]*2[^0-9]+12[^0-9]*"#
         XCTAssertNotNil(position.label.range(of: firstPagePattern, options: .regularExpression),
                         "Expected page 1 of the 12 fixture works, got: \(position.label)")
+        // The plain identifiers follow the current work, the one the artwork and tint behind the lead are drawn from:
+        // a swipe that only moved the pages would leave them (and the cover) on the first work.
+        let heroTitle = app.descendants(matching: .any).matching(identifier: "browse.hero.title").firstMatch
+        let heroDetails = app.buttons["browse.hero.details"].firstMatch
+        let firstWork = "放送作品 \(fixtureAiringID(index: 1))"
+        let secondWork = "放送作品 \(fixtureAiringID(index: 2))"
+        XCTAssertTrue(heroTitle.label.contains(firstWork), "Expected \(firstWork), got: \(heroTitle.label)")
         app.scrollViews["browse.hero.pages"].swipeLeft()
         let turned = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label MATCHES %@", secondPagePattern), object: position
         )
         await fulfillment(of: [turned], timeout: 5)
-        app.buttons["browse.hero.details"].firstMatch.tap()
+        XCTAssertTrue(heroTitle.label.contains(secondWork), "Expected \(secondWork), got: \(heroTitle.label)")
+        XCTAssertTrue(heroDetails.label.contains(secondWork), "Expected \(secondWork), got: \(heroDetails.label)")
+        heroDetails.tap()
         let search = app.buttons["tracking.searchWork"]
         XCTAssertTrue(search.waitForExistence(timeout: 15), app.debugDescription)
         for _ in 0..<4 where !search.isHittable { app.swipeUp() }
@@ -595,7 +639,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list",
             "-browse.tracking.site.VIDEO", "5", "-tracking.discovery.sections", "", "-tracking.discovery.options", "",
             "-tracking.cache.reset", "YES",
@@ -647,7 +691,7 @@ final class SuggestionsTests: XCTestCase {
     @MainActor
     func testBrowseEntryPreservesMainTabsAndPreferencesCanBeSaved() {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-suggestions", "NO", "-sources.layout", "list"]
         app.launch()
         // The app opens on 浏览, the first tab, without a tap.
@@ -694,7 +738,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-suggestions", "YES", "-suggestions_preferred_tags", "动画",
                                "-suggestions_exclude_tags", "", "-suggestions.updatedAt", "0",
                                "-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list"]
@@ -729,7 +773,7 @@ final class SuggestionsTests: XCTestCase {
             throw XCTSkip("Start serve-cms-fixture.py first")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchArguments = ["-suggestions", "YES", "-suggestions_preferred_tags", "动画",
                                "-suggestions_exclude_tags", "", "-suggestions.updatedAt", "0",
                                "-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list"]
@@ -781,6 +825,203 @@ final class SuggestionsTests: XCTestCase {
         playerControl(app, "player.close").tap()
         XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 10))
         attach(app, "视频选集播放后返回详情")
+    }
+
+    /// Swiping the Kototoro page's lead makes the page on screen the current work, both ways: its position, title and
+    /// button carry the plain identifiers, and the artwork behind the lead is drawn from that same work. The pages used
+    /// to move while the current work (and so the cover) stayed on the first one.
+    @MainActor
+    func testLocalHeroSwipeTurnsTheCurrentWork() async throws {
+        let health = URLRequest(url: URL(string: "http://127.0.0.1:8765/health")!, timeoutInterval: 2)
+        guard (try? await URLSession.shared.data(for: health)) != nil else {
+            throw XCTSkip("Start serve-cms-fixture.py first")
+        }
+        continueAfterFailure = false
+        // Works only this run has, so the lead's “为你推荐” pages are several and none was opened before.
+        let run = String(UUID().uuidString.prefix(6))
+        let prefix = "回位\(run) "
+        let app = XCUIApplication.isolated()
+        app.launchArguments = ["-suggestions", "YES", "-suggestions_preferred_tags", "",
+                               "-suggestions_exclude_tags", "动画,电影", "-suggestions.updatedAt", "0",
+                               "-browse.local.choice", "local", "-community_enabled", "NO",
+                               "-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list"]
+        app.launch()
+        importVideoSite(app, url: "http://127.0.0.1:8765/browse-return/\(run)/sites.json", title: nil)
+        app.terminate()
+        app.launch()
+        // The full page generates the cache the browse page reads.
+        app.openSuggestions()
+        let generated = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                         "suggestion.", prefix)).firstMatch
+        XCTAssertTrue(generated.waitForExistence(timeout: 90), app.debugDescription)
+        app.navigationBars.buttons["BackButton"].tap()
+
+        app.showLocalBrowse()
+        let position = app.staticTexts["local.hero.position"]
+        XCTAssertTrue(position.waitForExistence(timeout: 30), app.debugDescription)
+        let title = app.descendants(matching: .any).matching(identifier: "local.hero.title").firstMatch
+        let details = app.buttons["local.hero.details"].firstMatch
+        let firstPage = #"[^0-9]*1[^0-9]+[0-9]+[^0-9]*"#
+        let secondPage = #"[^0-9]*2[^0-9]+[0-9]+[^0-9]*"#
+        XCTAssertNotNil(position.label.range(of: firstPage, options: .regularExpression),
+                        "Expected the first page, got: \(position.label)")
+        XCTAssertTrue(title.exists, app.debugDescription)
+        let firstWork = title.label
+        XCTAssertFalse(firstWork.isEmpty, app.debugDescription)
+
+        app.scrollViews["local.hero.pages"].swipeLeft()
+        let turned = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label MATCHES %@", secondPage),
+                                               object: position)
+        await fulfillment(of: [turned], timeout: 5)
+        let secondWork = title.label
+        XCTAssertNotEqual(secondWork, firstWork, "The current work must turn with the page")
+        // Recommendations have no history, so the page's button opens the work's details and names it.
+        XCTAssertTrue(details.exists, app.debugDescription)
+        XCTAssertTrue(details.label.contains(secondWork), "Expected \(secondWork), got: \(details.label)")
+        attach(app, "Kototoro 页头图翻到第 2 部")
+
+        app.scrollViews["local.hero.pages"].swipeRight()
+        let back = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label MATCHES %@", firstPage),
+                                             object: position)
+        await fulfillment(of: [back], timeout: 5)
+        XCTAssertEqual(title.label, firstWork, "Swiping back must make the first work current again")
+    }
+
+    /// Opening a work from the Kototoro page's “为你推荐” records the source's use, which used to empty the grid for a
+    /// moment: the page came back blank until scrolled, or jumped to the top. The card is picked deep in the grid,
+    /// past the first revealed batch, so a page that went back to the top cannot pass for one that stayed put.
+    @MainActor
+    func testBrowseSuggestionsKeepPositionAfterReturningFromDetails() async throws {
+        let health = URLRequest(url: URL(string: "http://127.0.0.1:8765/health")!, timeoutInterval: 2)
+        guard (try? await URLSession.shared.data(for: health)) != nil else {
+            throw XCTSkip("Start serve-cms-fixture.py first")
+        }
+        continueAfterFailure = false
+        // Three sites of 20 works each whose titles and IDs only this run has: nothing earlier runs opened (and so
+        // left in the library or the grid) can be mistaken for them. The other fixtures' 动画/电影 works are
+        // blacklisted so they cannot take this run's places; the fixture's earlier-run sites list nothing.
+        let run = String(UUID().uuidString.prefix(6))
+        let prefix = "回位\(run) "
+        let batch = 24
+        let app = XCUIApplication.isolated()
+        app.launchArguments = ["-suggestions", "YES", "-suggestions_preferred_tags", "",
+                               "-suggestions_exclude_tags", "动画,电影", "-suggestions.updatedAt", "0",
+                               "-browse.local.choice", "local", "-community_enabled", "NO",
+                               "-space.enabled", "YES", "-space.kind", "VIDEO", "-sources.layout", "list"]
+        app.launch()
+        importVideoSite(app, url: "http://127.0.0.1:8765/browse-return/\(run)/sites.json", title: nil)
+        app.terminate()
+        app.launch()
+        // The full page generates the cache the browse page reads.
+        app.openSuggestions()
+        let generated = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                         "suggestion.", prefix)).firstMatch
+        XCTAssertTrue(generated.waitForExistence(timeout: 90), app.debugDescription)
+        app.navigationBars.buttons["BackButton"].tap()
+
+        app.showLocalBrowse()
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label BEGINSWITH %@",
+                                                     "local.suggestion.", prefix))
+        let more = app.buttons["local.suggestions.more"]
+        let sectionEntry = app.buttons["local.suggestions.all"]
+        let heroTitle = app.descendants(matching: .any)["local.hero.title"]
+        func onScreen(_ element: XCUIElement) -> Bool { element.exists && element.isHittable }
+        func scrollDown() {
+            // Held at the end so the list does not fling on: every step moves the page by the drag alone.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38)),
+                       withVelocity: .default, thenHoldForDuration: 0.3)
+        }
+        /// This run's cards on screen now, in the grid's reading order.
+        func visibleCards() -> [XCUIElement] {
+            cards.allElementsBoundByIndex.filter { $0.exists && $0.isHittable }
+                .sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+        }
+        func settledMinY(_ element: XCUIElement) async throws -> CGFloat {
+            var last = element.frame.minY
+            for _ in 0..<10 {
+                try await Task.sleep(for: .milliseconds(300))
+                let now = element.frame.minY
+                if abs(now - last) < 0.5 { return now }
+                last = now
+            }
+            return last
+        }
+
+        // Scroll the grid down step by step until it has revealed everything (the “more” button only follows the
+        // last batch), noting this run's cards in the order they come into view.
+        if !cards.firstMatch.waitForExistence(timeout: 10) {
+            for _ in 0..<12 where !cards.firstMatch.exists { scrollDown() }
+        }
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 20), app.debugDescription)
+        var order: [String] = []
+        for _ in 0..<60 {
+            for card in visibleCards() where !order.contains(card.identifier) { order.append(card.identifier) }
+            if onScreen(more) { break }
+            scrollDown()
+        }
+        XCTAssertTrue(onScreen(more), "The grid never revealed its last batch. \(app.debugDescription)")
+        XCTAssertGreaterThan(order.count, batch, "Expected more than one batch of this run's works, got \(order.count)")
+
+        // The lowest of this run's cards fully above the “more” button: well past the first batch.
+        let candidates = visibleCards().filter { $0.frame.maxY < more.frame.minY && $0.frame.minY > 120 }
+        guard let pick = candidates.last else {
+            XCTFail("No card above the more button. \(app.debugDescription)")
+            return
+        }
+        let index = try XCTUnwrap(order.firstIndex(of: pick.identifier))
+        XCTAssertGreaterThanOrEqual(index, batch, "The picked card must come after the first \(batch)")
+        let card = app.buttons[pick.identifier]
+        XCTAssertFalse(onScreen(sectionEntry), "The section header must be scrolled away. \(app.debugDescription)")
+        XCTAssertFalse(onScreen(heroTitle), "The page top must be scrolled away. \(app.debugDescription)")
+        let settled = try await settledMinY(card)
+        XCTAssertTrue(card.isHittable, app.debugDescription)
+        attach(app, "Kototoro 页为你推荐第 \(index + 1) 张卡片")
+
+        enum ReturnWay { case backButton, edgeSwipe, immediate }
+        for way in [ReturnWay.backButton, .edgeSwipe, .immediate] {
+            card.tap()
+            let title = app.staticTexts["details.title"]
+            let back = app.navigationBars.buttons["BackButton"]
+            XCTAssertTrue(title.waitForExistence(timeout: 20), "\(way): \(app.debugDescription)")
+            if way != .immediate {
+                // The episode list follows `load()`, which runs right after the source's use is recorded; the
+                // records and the source settings are refreshed straight after it.
+                let episodes = app.buttons["details.chapters.all"]
+                let ready = NSPredicate(format: "exists == true AND enabled == true")
+                let listed = XCTNSPredicateExpectation(predicate: ready, object: episodes)
+                await fulfillment(of: [listed], timeout: 20)
+                let loading = app.descendants(matching: .any)["details.loading"]
+                XCTAssertTrue(loading.waitForNonExistence(timeout: 10),
+                              "\(way): \(app.debugDescription)")
+                try await Task.sleep(for: .seconds(1))
+            }
+            switch way {
+            case .backButton, .immediate:
+                back.tap()
+            case .edgeSwipe:
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
+            // The details page's back button leaves with the transition; check at once, before any reread could
+            // fill a blank grid back in.
+            XCTAssertTrue(back.waitForNonExistence(timeout: 10), "\(way): \(app.debugDescription)")
+            XCTAssertFalse(title.exists, "\(way): still on the details page")
+            XCTAssertTrue(card.exists, "\(way): the grid came back empty. \(app.debugDescription)")
+            XCTAssertTrue(card.isHittable, "\(way): the card must be on screen without scrolling")
+            XCTAssertLessThan(abs(card.frame.minY - settled), 8,
+                              "\(way): the page moved from \(settled) to \(card.frame.minY)")
+            XCTAssertFalse(onScreen(sectionEntry), "\(way): the page jumped back up")
+            attach(app, "返回后推荐位置 \(way)")
+            // Again once the reread the visit triggered has had time to land.
+            try await Task.sleep(for: .seconds(1.8))
+            XCTAssertTrue(card.exists && card.isHittable,
+                          "\(way): the card left after the reread. \(app.debugDescription)")
+            XCTAssertLessThan(abs(card.frame.minY - settled), 8,
+                              "\(way): after the reread the page moved from \(settled) to \(card.frame.minY)")
+            XCTAssertFalse(onScreen(sectionEntry), "\(way): the page jumped back up after the reread")
+        }
     }
 
     @MainActor private func attach(_ app: XCUIApplication, _ name: String) {

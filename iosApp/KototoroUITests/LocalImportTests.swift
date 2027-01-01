@@ -173,12 +173,26 @@ final class LocalImportTests: XCTestCase {
         XCTAssertFalse(app.sheets.firstMatch.exists, "The work belongs to the records navigation stack")
         app.navigationBars.buttons["BackButton"].firstMatch.tap()
         XCTAssertTrue(app.buttons["timeline.filter.all"].waitForExistence(timeout: 10))
+        // The details page zooms back into the row it came from: that row and its cover are on screen again.
+        XCTAssertTrue(event.waitForExistence(timeout: 10) && event.isHittable, app.debugDescription)
+        let coverBack = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.fixturePagePixelFraction(event) > 0.025
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [coverBack], timeout: 10), .completed,
+                       "The row's cover should show again after closing the details")
         // The record's own facts stay in the row's context menu.
         event.press(forDuration: 1)
         let detail = app.buttons["记录详情"]
         XCTAssertTrue(detail.waitForExistence(timeout: 5), app.debugDescription)
         detail.tap()
         XCTAssertTrue(app.staticTexts["阅读时长"].waitForExistence(timeout: 5), app.debugDescription)
+        // The record page opens the work too, out of its own cover.
+        let openWork = app.buttons["打开作品"].firstMatch
+        XCTAssertTrue(openWork.waitForExistence(timeout: 5), app.debugDescription)
+        openWork.tap()
+        XCTAssertTrue(app.detailsReadButton().waitForExistence(timeout: 20), app.debugDescription)
+        app.navigationBars.buttons["BackButton"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["阅读时长"].waitForExistence(timeout: 10), app.debugDescription)
         app.navigationBars.buttons["BackButton"].firstMatch.tap()
         XCTAssertTrue(app.buttons["timeline.filter.all"].waitForExistence(timeout: 10))
     }
@@ -364,7 +378,7 @@ final class LocalImportTests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = XCUIApplication.isolated()
         if let proxy = ProcessInfo.processInfo.environment["KOTOTORO_TRACKING_TEST_PROXY"] {
             app.launchEnvironment["KOTOTORO_TRACKING_TEST_PROXY"] = proxy
         }
@@ -434,6 +448,105 @@ final class LocalImportTests: XCTestCase {
         row.tap()
         XCTAssertTrue(app.navigationBars["全部章节"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.descendants(matching: .any)["details.chapters.list"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testDetailsAuthorsKeepOneLineAndOpenTheWholeList() throws {
+        // However many or long the authors, their column keeps to one line beside the chapters (the strip stays one
+        // row of one height), VoiceOver still reads every name, and the column's menu opens the whole list.
+        for (file, marker, count, last) in [("fixture_details_authors", "多作者紧凑测试", 120, "作者120号"),
+                                            ("fixture_details_author_long", "长作者名测试", 1, "联合创作工作室")] {
+            importFile(source: "LOCAL", file: file, expectImport: false)
+            let work = app.descendants(matching: .any).matching(NSPredicate(
+                format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "source.content.", marker)).firstMatch
+            XCTAssertTrue(work.waitForExistence(timeout: 30), app.debugDescription)
+            work.tap()
+
+            let author = app.buttons["details.meta.author"]
+            let chapters = app.buttons["details.meta.chapters"]
+            XCTAssertTrue(author.waitForExistence(timeout: 20), app.debugDescription)
+            for _ in 0..<4 where !(author.isHittable && chapters.isHittable) { app.swipeUp() }
+            XCTAssertEqual(author.frame.minY, chapters.frame.minY, accuracy: 2, "\(marker): authors left the row")
+            XCTAssertLessThanOrEqual(author.frame.height, chapters.frame.height + 2, "\(marker): authors grew the row")
+            XCTAssertTrue(author.label.contains(last), "\(marker): VoiceOver should read every name: \(author.label)")
+            attach("作者单行：\(marker)")
+
+            author.tap()
+            // iOS 26 menu items keep their label but not their identifier.
+            let allTitle = count > 1 ? "查看全部 \(count) 位作者" : "查看完整作者名"
+            let all = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+                                                       "details.authors.all", allTitle)).firstMatch
+            XCTAssertTrue(all.waitForExistence(timeout: 5), app.debugDescription)
+            all.tap()
+            XCTAssertTrue(app.navigationBars["作者（\(count)）"].waitForExistence(timeout: 10), app.debugDescription)
+            let list = app.descendants(matching: .any)["details.authors.list"].firstMatch
+            XCTAssertTrue(list.waitForExistence(timeout: 5), app.debugDescription)
+            let name = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", last)).firstMatch
+            for _ in 0..<30 where !name.exists { list.swipeUp(velocity: .fast) }
+            XCTAssertTrue(name.exists, "\(marker): the list should hold the last name in full")
+            attach("完整作者名单：\(marker)")
+            app.buttons["完成"].tap()
+            app.terminate()
+            app.launch()
+        }
+    }
+
+    @MainActor
+    func testDetailsOpenFromSourceSearchAndFavourites() throws {
+        // 2.7.3 crashed (main thread stack overflow) on opening any details page: from the library's favourites, from
+        // search, from a source listing, favourited or not. The heaviest header (120 authors) opens from each.
+        let marker = "多作者紧凑测试"
+        importFile(source: "LOCAL", file: "fixture_details_authors", expectImport: false)
+        func assertDetailsOpened(_ step: String) {
+            XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 30), "\(step): \(app.debugDescription)")
+            XCTAssertTrue(app.buttons["details.meta.author"].waitForExistence(timeout: 10), "\(step): \(app.debugDescription)")
+            XCTAssertEqual(app.state, .runningForeground, "\(step): the app must not crash")
+            attach("详情打开：\(step)")
+        }
+
+        let listed = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "source.content.", marker)).firstMatch
+        XCTAssertTrue(listed.waitForExistence(timeout: 30), app.debugDescription)
+        listed.tap()
+        assertDetailsOpened("来源列表")
+
+        // Search, before the work is a favourite.
+        app.mainTab("搜索").tap()
+        let field = app.pageSearchField()
+        XCTAssertTrue(field.waitForExistence(timeout: 10), app.debugDescription)
+        field.tap()
+        field.typeText(marker + "\n")
+        let result = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "search.result.", marker)).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 30), app.debugDescription)
+        result.tap()
+        assertDetailsOpened("搜索未收藏")
+
+        // Favourite it into a new category, then open it from the library.
+        let favourite = app.buttons["details.favourite"]
+        XCTAssertTrue(favourite.waitForExistence(timeout: 20), app.debugDescription)
+        wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: favourite)],
+             timeout: 20)
+        favourite.tap()
+        let add = app.buttons["favourite.category.add"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10), app.debugDescription)
+        add.tap()
+        let name = app.textFields["favourite.category.title"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5), app.debugDescription)
+        name.typeText("详情回归")
+        app.alerts.buttons["创建"].tap()
+        let save = app.buttons["favourite.save"]
+        wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: save)],
+             timeout: 10)
+        save.tap()
+        XCTAssertTrue(save.waitForNonExistence(timeout: 10), app.debugDescription)
+
+        app.mainTab("作品库").tap()
+        let card = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "favourite.", marker)).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 30), app.debugDescription)
+        card.tap()
+        assertDetailsOpened("作品库收藏")
     }
 
     @MainActor
@@ -970,6 +1083,51 @@ final class LocalImportTests: XCTestCase {
         swipeAcrossChapter(canvas, forward: false)
         XCTAssertTrue(app.buttons["reader.chapters"].label.contains("01"))
         attach("普通分页跨章与首末章停止")
+    }
+
+    @MainActor
+    func testProgressJumpAndManualChapterSwitchOfferReturnToOrigin() throws {
+        importFile(source: "LOCAL", file: "fixture_reader_paged", reuse: true)
+        XCTAssertTrue(app.staticTexts["details.title"].waitForExistence(timeout: 30))
+        _ = revealChapter(in: app, timeout: 30)
+        app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chapter.", "01"
+        )).firstMatch.tap()
+        XCTAssertTrue(app.images["reader.image"].firstMatch.waitForExistence(timeout: 30))
+        selectReaderMode("默认（从左到右）")
+        selectReaderAnimation("禁用")
+        let canvas = app.scrollViews["reader.canvas"]
+        app.sliders["reader.progress"].adjust(toNormalizedSliderPosition: 0)
+        waitForPage("1")
+        dragPage(canvas, forward: true)
+        waitForPage("2")
+        XCTAssertFalse(app.buttons["reader.returnToOrigin"].exists, "普通翻页不应产生返回原位记录")
+
+        app.sliders["reader.progress"].adjust(toNormalizedSliderPosition: 0.5)
+        let moved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (self.app.staticTexts["reader.currentPage"].value as? String) != "2"
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [moved], timeout: 15), .completed)
+        let returnButton = app.buttons["reader.returnToOrigin"]
+        XCTAssertTrue(returnButton.waitForExistence(timeout: 5))
+        returnButton.tap()
+        waitForPage("2")
+        XCTAssertFalse(returnButton.exists)
+
+        app.buttons["reader.chapters"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["reader.chapterPanel"].waitForExistence(timeout: 5))
+        let second = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "reader.chapter.", "02"
+        )).firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 10), app.debugDescription)
+        second.tap()
+        waitForReaderChapter("02")
+        XCTAssertTrue(returnButton.waitForExistence(timeout: 5))
+        returnButton.tap()
+        waitForReaderChapter("01")
+        waitForPage("2")
+        XCTAssertFalse(returnButton.exists)
+        attach("进度跳转与手动跨章返回原位")
     }
 
     private func openChapterWindowFixture() {
@@ -1949,8 +2107,10 @@ final class LocalImportTests: XCTestCase {
         XCTAssertTrue(task.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertTrue(task.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "已下载"))
             .firstMatch.waitForExistence(timeout: 30), task.debugDescription)
-        let remove = task.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "download.remove.")).firstMatch
-        XCTAssertTrue(remove.exists, task.debugDescription)
+        // Removing a task is the row's swipe action.
+        task.swipeLeft()
+        let remove = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "download.remove.")).firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), app.debugDescription)
         remove.tap()
         app.terminate(); app.launch()
         importFile(source: "LOCAL", file: "fixture_storage_tasks", reuse: true)
@@ -2301,7 +2461,15 @@ final class LocalImportTests: XCTestCase {
         let playing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.playedSeconds >= 3 }, object: nil)
         wait(for: [playing], timeout: 30)
         showVideoControls()
-        app.buttons["player.note"].tap()
+        // Narrow windows with picture in picture keep the note button in the more menu.
+        let noteButton = app.buttons["player.note"]
+        if !noteButton.waitForExistence(timeout: 2) {
+            let more = app.buttons["player.more"]
+            XCTAssertTrue(more.waitForExistence(timeout: 10), app.debugDescription)
+            more.tap()
+        }
+        XCTAssertTrue(noteButton.waitForExistence(timeout: 10), app.debugDescription)
+        noteButton.tap()
         let videoNote = app.textFields["写下想法（可选）"]
         XCTAssertTrue(videoNote.waitForExistence(timeout: 10), app.debugDescription)
         videoNote.typeText("片头")
@@ -3149,6 +3317,56 @@ final class LocalImportTests: XCTestCase {
             XCTAssertLessThan(firstTextInkOffset(text), 40, "TextKit must not add a second top safe-area inset")
             attach("小说\(Int(margin))点边距的沉浸正文")
         }
+    }
+
+    @MainActor
+    func testNovelHardwareKeysTurnPages() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "硬件键盘按键注入仅在 iPad 上验证")
+        openNovelControls(mode: "PAGED")
+        let text = app.staticTexts.matching(NSPredicate(format: "identifier IN %@",
+            ["novel.firstParagraph", "novel.page"])).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 30), app.debugDescription)
+        let first = text.label
+        for key: XCUIKeyboardKey in [.rightArrow, .pageDown] {
+            let previous = text.label
+            app.typeKey(key.rawValue, modifierFlags: [])
+            let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                text.exists && text.label != previous
+            }, object: nil)
+            wait(for: [changed], timeout: 10)
+        }
+        app.typeKey(XCUIKeyboardKey.pageUp.rawValue, modifierFlags: [])
+        app.typeKey(XCUIKeyboardKey.leftArrow.rawValue, modifierFlags: [])
+        XCTAssertTrue(app.staticTexts["novel.firstParagraph"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(text.label, first)
+        // Escape closes the panel above the text and leaves the reader open.
+        app.buttons["novel.more"].tap()
+        XCTAssertTrue(app.buttons["novel.panel.close"].waitForExistence(timeout: 10))
+        app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
+        XCTAssertTrue(app.buttons["novel.panel.close"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["novel.more"].waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    @MainActor
+    func testNovelRapidFontChangesKeepTheText() throws {
+        openNovelControls(mode: "PAGED")
+        let text = app.staticTexts.matching(NSPredicate(format: "identifier IN %@",
+            ["novel.firstParagraph", "novel.page"])).firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 30), app.debugDescription)
+        let first = text.label
+        app.buttons["novel.more"].tap()
+        app.buttons["novel.typography"].tap()
+        XCTAssertTrue(app.navigationBars["阅读设置"].waitForExistence(timeout: 10))
+        let size = app.sliders["novel.settings.fontSize"]
+        XCTAssertTrue(size.waitForExistence(timeout: 10))
+        for index in 0..<10 { size.adjust(toNormalizedSliderPosition: index.isMultiple(of: 2) ? 0.8 : 0.3) }
+        app.buttons["完成"].firstMatch.tap()
+        let opening = String(first.prefix(8))
+        let kept = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            text.exists && text.label.hasPrefix(opening)
+        }, object: nil)
+        wait(for: [kept], timeout: 20)
+        attach("小说连续改字号后保留原段落")
     }
 
     @MainActor

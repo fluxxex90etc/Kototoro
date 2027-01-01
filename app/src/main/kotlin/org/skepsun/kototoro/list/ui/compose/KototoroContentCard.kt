@@ -5,6 +5,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -53,6 +55,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -258,6 +261,7 @@ fun KototoroContentCardGrid(
     uiPrefs: ContentCardUiPrefs? = null,
     focusRequester: FocusRequester? = null,
     onFocused: (() -> Unit)? = null,
+    range: RangeSelectionCover? = null,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -322,6 +326,7 @@ fun KototoroContentCardGrid(
         onLongClick = onLongClick,
         modifier = modifier,
         isSelected = isSelected,
+        range = range,
         isHighlighted = isHighlighted,
         cellContentPadding = cellContentPadding,
         focusModifier = tvFocusModifier,
@@ -360,7 +365,13 @@ fun KototoroContentCardGrid(
                 edgePadding = 5.dp,
                 // The bottom-end corner belongs to the title on the cover; the ring joins the end group.
                 endFooter = renderModel.progress?.takeIf { ringOnTop }?.let { progress ->
-                    { ContentCardReadingProgressIndicator(progress, Modifier.size(badgeMetrics.progressSize)) }
+                    {
+                        ContentCardReadingProgressIndicator(
+                            progress,
+                            Modifier.size(badgeMetrics.progressSize),
+                            diameter = badgeMetrics.progressSize,
+                        )
+                    }
                 },
             )
         },
@@ -375,7 +386,7 @@ fun KototoroContentCardGrid(
                     }
                 }
                 CardProgressStyle.CIRCULAR_BADGE -> {
-                    if (!compactOverlay) {
+                    if (!compactOverlay && range?.active != true) {
                         ContentCardCoverProgressIndicator(
                             progress = renderModel.progress,
                             hasBottomRightBadge = false,
@@ -403,6 +414,7 @@ fun ContentCardBottomProgressBar(
 fun ContentCardReadingProgressIndicator(
     progress: ReadingProgress,
     modifier: Modifier = Modifier,
+    diameter: Dp = Dp.Unspecified,
 ) {
     if (!progress.isValid()) return
     val label = remember(progress) {
@@ -420,6 +432,7 @@ fun ContentCardReadingProgressIndicator(
         label = label,
         completedIcon = painterResource(id = R.drawable.ic_check),
         modifier = modifier,
+        diameter = diameter,
     )
 }
 
@@ -434,6 +447,7 @@ fun KototoroContentCardList(
     uiPrefs: ContentCardUiPrefs? = null,
     focusRequester: FocusRequester? = null,
     onFocused: (() -> Unit)? = null,
+    range: RangeSelectionCover? = null,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -483,12 +497,14 @@ fun KototoroContentCardList(
         onLongClick = onLongClick,
         modifier = modifier,
         isSelected = isSelected,
+        range = range,
         isHighlighted = isHighlighted,
         focusModifier = tvFocusModifier,
         cover = {
             Box(
                 modifier = Modifier
                     .size(48.dp, 72.dp)
+                    .rangeSelectionCover(range, isSelected, CompactContentCoverShape)
                     .then(
                         if (sharedTransitionEnabled) {
                             Modifier.onGloballyPositioned { coordinates ->
@@ -551,7 +567,7 @@ fun KototoroContentCardList(
                             }
                         }
                         CardProgressStyle.CIRCULAR_BADGE -> {
-                            ContentCardCoverProgressIndicator(
+                            if (range?.active != true) ContentCardCoverProgressIndicator(
                                 progress = renderModel.progress,
                                 hasBottomRightBadge = false,
                                 metrics = badgeMetrics,
@@ -815,6 +831,7 @@ fun KototoroContentCardDetailedList(
     uiPrefs: ContentCardUiPrefs? = null,
     focusRequester: FocusRequester? = null,
     onFocused: (() -> Unit)? = null,
+    range: RangeSelectionCover? = null,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -866,7 +883,7 @@ fun KototoroContentCardDetailedList(
                 .fillMaxWidth()
                 .background(
                     color = when {
-                        isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+                        isSelected && range == null -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
                         isHighlighted -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.24f)
                         else -> Color.Transparent
                     },
@@ -880,15 +897,18 @@ fun KototoroContentCardDetailedList(
                     },
                 )
                 .then(tvFocusModifier)
+                .semantics { selected = isSelected }
+                .rangeLongClick(range, onLongClick)
                 .combinedClickable(
                     onClick = { onClick(coverBounds.currentBounds()) },
-                    onLongClick = onLongClick,
+                    onLongClick = onLongClick.takeIf { range == null },
                 )
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             Box(
                 modifier = Modifier
                     .size(80.dp, 120.dp)
+                    .rangeSelectionCover(range, isSelected, ContentCoverShape)
                     .then(
                         if (sharedTransitionEnabled) {
                             Modifier.onGloballyPositioned { coordinates ->
@@ -946,7 +966,7 @@ fun KototoroContentCardDetailedList(
                             }
                         }
                         CardProgressStyle.CIRCULAR_BADGE -> {
-                            ContentCardCoverProgressIndicator(
+                            if (range?.active != true) ContentCardCoverProgressIndicator(
                                 progress = renderModel.progress,
                                 hasBottomRightBadge = false,
                                 metrics = badgeMetrics,
@@ -1114,6 +1134,7 @@ fun ContentCardCoverProgressIndicator(
                 bottom = metrics.progressAnchorInset + badgeReservedHeight,
             )
             .size(metrics.progressSize),
+        diameter = metrics.progressSize,
     )
 }
 
@@ -1227,7 +1248,7 @@ private fun rememberTvContentCardFocusModifier(
 }
 
 @Composable
-private fun rememberContentCoverRequest(
+internal fun rememberContentCoverRequest(
     context: android.content.Context,
     coverUrl: String?,
     manga: org.skepsun.kototoro.parsers.model.Content,

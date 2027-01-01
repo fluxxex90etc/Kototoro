@@ -43,9 +43,113 @@ final class SourcesModel {
     private(set) var isLoading = false
     private(set) var runtime: IosSources?
     /// Shared source switches, pins, manual positions and usage metrics; absent rows use defaults.
-    private(set) var settings: [String: IosSourceSetting] = [:] { didSet { revision += 1 } }
+    private(set) var settings: [String: IosSourceSetting] = [:] {
+        didSet {
+            revision += 1
+            // Usage metrics bump [revision] too; search targets only depend on switches, pins and manual positions.
+            let next = settings.mapValues {
+                SearchSetting(enabled: $0.enabled, pinned: $0.pinned, sortKey: $0.sortKey)
+            }
+            if next != searchSettings {
+                searchSettings = next
+                searchSettingsRevision += 1
+            }
+        }
+    }
+    private struct SearchSetting: Equatable {
+        let enabled: Bool
+        let pinned: Bool
+        let sortKey: Int32
+    }
+    @ObservationIgnored private var searchSettings: [String: SearchSetting] = [:]
+    /// Bumped only when a source's enabled/pinned/manual-order values change, not for usage metrics.
+    private(set) var searchSettingsRevision = 0
+    /// What a running search depends on. Unlike the cache key, an unrelated source's change leaves it equal.
+    struct SearchSignature: Equatable {
+        let hiddenKinds: String
+        let selectionMediaKind: String?
+        let pinnedOnly: Bool
+        let showAdult: Bool
+        /// The searched sources, in search order.
+        let names: [String]
+        /// Under [pinnedOnly] the library and history keep works of every pinned source, searchable or not.
+        let localPinned: Set<String>
+    }
+    /// A search's source order, cached by the inputs that can change membership or manual order.
+    struct SearchPlan {
+        let key: String
+        let signature: SearchSignature
+        let sources: [IosSource]
+        let pinned: [IosSource]
+        let others: [IosSource]
+        /// Every installed source that is pinned, including disabled ones and those outside the Space.
+        let allPinnedNames: Set<String>
+    }
+    /// Written while a view's body reads them, so not observed. A few plans: a search sheet can sit over the tab.
+    @ObservationIgnored private var searchPlanCache: [String: SearchPlan] = [:]
+    @ObservationIgnored private var featuredCache: (key: String, sources: [IosSource])?
+
+    /// Filter, order and pin the searchable catalog once per actual input change. Typing, result batches and usage
+    /// metrics reuse this snapshot instead of sorting the whole catalog again.
+    func searchPlan(hiddenKinds: String, selectionMediaKind: String?, pinnedOnly: Bool, showAdult: Bool,
+                    customSpace: IosCustomSpace?) -> SearchPlan {
+        let spaceKey = customSpace.map { space in
+            [space.id, space.mediaKind ?? "", space.contentTypes.joined(separator: ","),
+             space.languages.joined(separator: ","), space.sourceKinds.joined(separator: ",")]
+                .joined(separator: "\u{1F}")
+        } ?? ""
+        let key = [String(catalogRevision), String(searchSettingsRevision), hiddenKinds,
+                   selectionMediaKind ?? "", String(pinnedOnly), String(showAdult), spaceKey]
+            .joined(separator: "\u{1E}")
+        if let cached = searchPlanCache[key] { return cached }
+        let kinds = SourceFilterOption.decode(hiddenKinds)
+        var allPinnedNames = Set<String>()
+        var matched: [(facts: SourceFacts, pinned: Bool, sortKey: Int32, offset: Int)] = []
+        matched.reserveCapacity(catalog.count)
+        for (offset, facts) in catalog.enumerated() {
+            let setting = searchSettings[facts.name]
+            let isPinned = setting?.pinned ?? false
+            if isPinned { allPinnedNames.insert(facts.name) }
+            guard setting?.enabled ?? facts.enabledByDefault,
+                  showAdult || !facts.isAdult,
+                  selectionMediaKind.map({ facts.mediaKind == $0 }) ?? !kinds.contains(facts.mediaKind),
+                  !pinnedOnly || isPinned,
+                  customSpace?.admits(source: facts.source) ?? true else { continue }
+            matched.append((facts, isPinned, setting?.sortKey ?? Int32.max, offset))
+        }
+        matched.sort { lhs, rhs in
+            lhs.sortKey != rhs.sortKey ? lhs.sortKey < rhs.sortKey : lhs.offset < rhs.offset
+        }
+        let pinned = matched.filter(\.pinned)
+        let others = matched.filter { !$0.pinned }
+        let signature = SearchSignature(hiddenKinds: hiddenKinds, selectionMediaKind: selectionMediaKind,
+                                        pinnedOnly: pinnedOnly, showAdult: showAdult,
+                                        names: pinned.map(\.facts.name) + others.map(\.facts.name),
+                                        localPinned: pinnedOnly ? allPinnedNames : [])
+        let plan = SearchPlan(key: key, signature: signature,
+                              sources: pinned.map(\.facts.source) + others.map(\.facts.source),
+                              pinned: pinned.map(\.facts.source), others: others.map(\.facts.source),
+                              allPinnedNames: allPinnedNames)
+        if searchPlanCache.count >= 4 { searchPlanCache.removeAll() }
+        searchPlanCache[key] = plan
+        return plan
+    }
+
+    /// Pinned sources, then the most recently used. Sorted again only when the plan or the stored settings change,
+    /// not on every keystroke of the idle search page.
+    func featuredSources(of plan: SearchPlan) -> [IosSource] {
+        let key = "\(revision)\u{1E}\(plan.key)"
+        if let featuredCache, featuredCache.key == key { return featuredCache.sources }
+        let featured = Array((plan.pinned + ordered(plan.others, by: .lastUsed)).prefix(8))
+        featuredCache = (key, featured)
+        return featured
+    }
     @ObservationIgnored nonisolated(unsafe) private var ownedRuntime: IosSources?
     @ObservationIgnored private var videoSources: IosVideoSources?
+    /// Legado (阅读) book sources: stored in the shared table, run by the embedded JVM (see `LegadoImportView`).
+    @ObservationIgnored private(set) var legadoSources: IosLegadoSources?
+    /// LNReader JS plugins, run on JavaScriptCore without the embedded JVM.
+    @ObservationIgnored private(set) var lnReaderPlugins: IosLNReaderPlugins?
     @ObservationIgnored private var library: IosLibrary?
     private let appVersion = max(
         1, Int32(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1") ?? 1
@@ -64,9 +168,13 @@ final class SourcesModel {
         ("LOCAL", String(localized: "本地作品"), "folder"),
         ("MIHON", String(localized: "Mihon 漫画"), "book.closed"),
         ("TSUNDOKU", String(localized: "Tsundoku 小说"), "text.book.closed"),
+        ("IREADER", String(localized: "IReader 小说"), "books.vertical"),
         ("ANIYOMI", String(localized: "Aniyomi 动漫"), "play.rectangle"),
         ("JAR", String(localized: "解析器插件（kototoro / kotatsu / UMA）"), "shippingbox"),
+        ("CLOUDSTREAM", String(localized: "Cloudstream 影视"), "film.stack"),
         ("TVBOX", String(localized: "苹果 CMS / TVBox 影视"), "play.tv"),
+        ("LEGADO", String(localized: "阅读（Legado）书源"), "books.vertical"),
+        ("LNREADER", String(localized: "LNReader 小说插件"), "books.vertical"),
     ]
 
     struct BrowseInventory {
@@ -268,6 +376,7 @@ final class SourcesModel {
         let pool = switch ecosystem {
         case "TVBOX": videoSourceList
         case "LOCAL": sources.filter { $0.kind == "local" }
+        case "LNREADER": sources.filter { $0.kind == "lnreader" }
         default: extensionSourceList.filter { $0.ecosystem == ecosystem }
         }
         return pool.filter { source in
@@ -284,12 +393,20 @@ final class SourcesModel {
         self.library = library
         let store = IosVideoSources(library: library)
         videoSources = store
+        let plugins = IosLNReaderPlugins(library: library, webRenderer: LNReaderWebRenderer.shared)
+        lnReaderPlugins = plugins
         // Imported files live next to the reader's picture store, so local pages use the same `<sha256>.img` files.
         let data = try? NativeSourceTransport.dataDirectory
+        // The embedded JVM reads the book sources from this file beside its preferences.
+        if NativeSourceTransport.isAvailable {
+            legadoSources = IosLegadoSources(library: library,
+                                             mirrorPath: data?.appendingPathComponent("legado/sources.json").path)
+        }
         runtime = IosSources(transport: NativeSourceTransport.isAvailable ? NativeSourceTransport() : nil,
                              videoSources: store,
                              localDirectory: data?.appendingPathComponent("local", isDirectory: true).path,
-                             imageDirectory: data?.appendingPathComponent("images", isDirectory: true).path)
+                             imageDirectory: data?.appendingPathComponent("images", isDirectory: true).path,
+                             lnReaderPlugins: plugins)
         ownedRuntime = runtime
     }
 
@@ -301,12 +418,39 @@ final class SourcesModel {
         return catalogRevision > 0 ? runtime : nil
     }
 
+    @ObservationIgnored private var reloadPending = false
+    @ObservationIgnored private var activeLoadTask: Task<Void, Never>?
+
     func load() async {
-        guard let runtime, !isLoading else { return }
-        isLoading = true
+        guard runtime != nil else { return }
+        if let activeLoadTask {
+            // An import or delete may finish while startup is still loading; wait and run once more so its rows appear.
+            reloadPending = true
+            await activeLoadTask.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isLoading = true
+            defer {
+                self.isLoading = false
+                self.activeLoadTask = nil
+            }
+            repeat {
+                self.reloadPending = false
+                await self.performLoad()
+            } while self.reloadPending
+        }
+        activeLoadTask = task
+        await task.value
+    }
+
+    private func performLoad() async {
+        guard let runtime else { return }
         error = nil
-        defer { isLoading = false }
         do {
+            // Book sources restored from a backup or synced in reach the JVM before it lists its sources.
+            try? await legadoSources?.publish()
             let catalog = try await runtime.catalog()
             var rows = try await library?.sourceSettings() ?? []
             if let library {
@@ -328,6 +472,8 @@ final class SourcesModel {
             catalogRevision += 1
             library?.updateSources(sources: catalog.sources)
             extensionError = catalog.extensionError
+        } catch is CancellationError {
+            return
         } catch {
             self.error = error.localizedDescription
         }
@@ -345,10 +491,38 @@ final class SourcesModel {
         return text
     }
 
+    /// Imports Legado book sources from a link or from a catalog's text; returns the summary the sheet shows.
+    func importLegado(url: String? = nil, text: String? = nil) async throws -> String {
+        guard let legadoSources, let runtime else { throw CancellationError() }
+        let summary: IosLegadoImportSummary
+        if let url {
+            summary = try await legadoSources.importFrom(url: url)
+        } else {
+            summary = try await legadoSources.importText(text: text ?? "")
+        }
+        try await runtime.sourcesChanged()
+        await load()
+        var result = String(localized: "已导入 \(summary.imported) 个书源")
+        if summary.skipped > 0 { result += String(localized: "，跳过 \(summary.skipped) 个音频、文件或无网址的书源") }
+        return result
+    }
+
+    /// Reloads the catalog after LNReader plugins were installed, updated or removed.
+    func pluginsChanged() async {
+        do { try await runtime?.sourcesChanged() } catch { self.error = error.localizedDescription }
+        await load()
+    }
+
     func delete(_ source: IosSource) async {
         guard let videoSources, let runtime else { return }
         do {
-            try await videoSources.delete(id: source.name)
+            if source.ecosystem == "LEGADO", let legadoSources {
+                try await legadoSources.delete(id: source.name)
+            } else if source.kind == "lnreader" {
+                try await lnReaderPlugins?.delete(id: source.name)
+            } else {
+                try await videoSources.delete(id: source.name)
+            }
             try await runtime.sourcesChanged()
             sources.removeAll { $0.name == source.name }
             catalogRevision += 1
@@ -394,7 +568,7 @@ struct SourcesView: View {
     let library: LibraryModel
     var model: SourcesModel
     /// The tracking work opened from the home, pushed as a full details page.
-    @State private var trackingWork: TrackingPreviewSelection?
+    @State private var trackingWork: HomeTrackingWork?
     /// Content types hidden by the former display-menu toggles; migrated once into the page's kind switch.
     @AppStorage("sources.hiddenKinds") private var hiddenKinds = ""
     @AppStorage("sources.kind") private var pageKind = ""
@@ -406,7 +580,8 @@ struct SourcesView: View {
                 // home's toolbar was dropped and re-pushed when a source was opened from the catalog.
                 .navigationDestination(for: SourceCatalogRoute.self) { route in
                     switch route {
-                    case .catalog: SourceCatalogView(library: library, model: model)
+                    // One page: the source list is its first tab, extensions and repositories the other two.
+                    case .catalog: RepositoriesView(startTab: RepositoriesView.sourcesTab)
                     case .market: RepositoriesView()
                     }
                 }
@@ -416,16 +591,28 @@ struct SourcesView: View {
                     }
                 }
                 // Presentation belongs to the screen, not a row that can be recreated as source usage changes.
-                .navigationDestination(item: $trackingWork) { selection in
-                    SourceDetailsView(trackingItem: selection.item, tracking: selection.tracking)
+                .navigationDestination(item: $trackingWork) { work in
+                    SourceDetailsView(trackingItem: work.selection.item, tracking: work.selection.tracking)
+                        .environment(\.detailsZoom, work.zoom)
                 }
                 .onAppear(perform: migrateHiddenKinds)
         }
     }
 
-    private func previewTracking(_ item: IosTrackingItem) {
+    private func previewTracking(_ item: IosTrackingItem, zoom: DetailsZoom?) {
         guard let tracking = library.library?.tracking else { return }
-        trackingWork = TrackingPreviewSelection(item: item, tracking: tracking)
+        trackingWork = HomeTrackingWork(selection: TrackingPreviewSelection(item: item, tracking: tracking), zoom: zoom)
+    }
+
+    /// A tracking work with the home cover it zooms out of, carried together into the destination.
+    private struct HomeTrackingWork: Hashable {
+        let selection: TrackingPreviewSelection
+        let zoom: DetailsZoom?
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.selection == rhs.selection && lhs.zoom?.id == rhs.zoom?.id }
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(selection)
+            hasher.combine(zoom?.id)
+        }
     }
 
     /// The former menu hid kinds; one remaining kind becomes the switch's selection, anything else shows all.
@@ -437,17 +624,20 @@ struct SourcesView: View {
     }
 }
 
-/// The installed sources, formerly the browse tab's first segment: search, grouping, sort, layout, pins, repositories
-/// and extensions, migration and the switches, unchanged. Pushed from the browse home's “内容源”.
-struct SourceCatalogView: View {
+/// The installed sources: grouping, sort, layout, pins, migration and the display menu. The 来源 tab of the
+/// 内容源 page (`RepositoriesView`), which owns the search field, the tabs and the add menu.
+struct SourceCatalogContent: View {
     /// Read only in actions, never in this body: an `@Observable` model is tracked wherever a body reads it, and the
     /// library changes often (update checks, refreshes), which would rebuild and re-diff the whole source list
     /// mid-scroll.
     let library: LibraryModel
     var model: SourcesModel
-    @State private var query = ""
-    /// [query] once typing pauses: every applied query filters and regroups the whole catalog.
-    @State private var appliedQuery = ""
+    /// The page's search text once typing pauses: every applied query filters and regroups the whole catalog.
+    let appliedQuery: String
+    /// Shows the switched-off sources on the page's 扩展 tab, without pushing another screen.
+    let manage: () -> Void
+    /// Opens the page's add sheet.
+    let add: () -> Void
     @AppStorage("sources.showAdult") private var showAdult = false
     @AppStorage("sources.layout") private var layout = SourceListLayout.list
     @AppStorage(ContentSpace.key) private var space = ""
@@ -462,6 +652,7 @@ struct SourceCatalogView: View {
     /// The grid page's content width, measured once at the page rather than by every grid or tile.
     @State private var contentWidth: CGFloat = 0
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openSpaceSwitcher) private var openSpaceSwitcher
 
     private struct DisplaySources {
         let sections: [(id: String, title: String, sources: [SourceFacts])]
@@ -527,7 +718,10 @@ struct SourceCatalogView: View {
         return DisplaySources(sections: result, newSourceCount: newCount)
     }
 
-    private var disabledCount: Int { model.catalog.reduce(0) { !model.isEnabled($1) ? $0 + 1 : $0 } }
+    /// Switched-off sources the 扩展 tab will list: adult ones only while adult content is shown there too.
+    private var disabledCount: Int {
+        model.catalog.reduce(0) { !model.isEnabled($1) && (showAdult || !$1.isAdult) ? $0 + 1 : $0 }
+    }
     private var isKindSelected: Bool { kind != nil }
 
     /// Grouping by content type only means something while every kind is shown; a single kind groups by source
@@ -542,19 +736,10 @@ struct SourceCatalogView: View {
 
     var body: some View {
         sourcePage
-            .navigationTitle("内容源")
-            .navigationBarTitleDisplayMode(.large)
-            .incognitoNavigationSubtitle()
+            // The bar keeps the tabs' names and no subtitle of this tab's own, so the tabs stand where the other
+            // tabs have them; the space switch heads the list instead.
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if spacesEnabled { SpaceMenu() }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    NavigationLink(value: SourceCatalogRoute.market) {
-                        Label("仓库与扩展", systemImage: "shippingbox")
-                    }.accessibilityIdentifier("sources.repositories")
-                    displayMenu
-                }
+                ToolbarItem(placement: .topBarTrailing) { displayMenu }
             }
             .sheet(isPresented: $reordering) { SourceOrderSheet() }
             .sheet(item: $migration) { request in
@@ -568,21 +753,13 @@ struct SourceCatalogView: View {
             if layout == .grid { grid(display) } else { list(display) }
         }
         .overlay { if model.isLoading && model.sources.isEmpty { ProgressView("正在读取源…") } }
-        .pageSearch(text: $query, prompt: String(localized: "搜索源"))
-        .task(id: query) {
-            // Clearing applies at once; typing waits for a pause instead of refiltering on every keystroke.
-            if !query.isEmpty {
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            }
-            appliedQuery = query
-        }
-        .refreshable { await model.load() }
     }
 
     // MARK: Layouts
 
     private func list(_ display: DisplaySources) -> some View {
         List {
+            if spacesEnabled { Section { spaceRow } }
             if !spacesEnabled && ContentKindPicker.isShown(availableKinds) {
                 Section { ContentKindPicker(selection: $pageKind, available: availableKinds) }
                     .listRowBackground(Color.clear)
@@ -618,7 +795,8 @@ struct SourceCatalogView: View {
         }
     }
 
-    private static let tileMinimum: CGFloat = 92
+    /// Four columns on a 390 pt or wider phone, three on a 375 pt one.
+    private static let tileMinimum: CGFloat = 80
     private static let tileSpacing: CGFloat = 10
 
     /// Side insets of each section's grid.
@@ -637,6 +815,13 @@ struct SourceCatalogView: View {
     private func grid(_ display: DisplaySources) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if spacesEnabled {
+                    spaceRow
+                        .padding(.horizontal, 16).padding(.vertical, 11)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .padding(.horizontal, 16)
+                }
                 if !spacesEnabled && ContentKindPicker.isShown(availableKinds) {
                     ContentKindPicker(selection: $pageKind, available: availableKinds).padding(.horizontal, 16)
                 }
@@ -661,7 +846,7 @@ struct SourceCatalogView: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.tileMinimum), spacing: Self.tileSpacing)],
                                   spacing: Self.tileSpacing) {
                             ForEach(section.sources, id: \.name) { facts in
-                                NavigationLink(value: SourceRoute(source: facts.source)) {
+                                NavigationLink { SourceBrowseDestination(source: facts.source) } label: {
                                     SourceTile(runtime: model.runtime, source: facts.source)
                                 }
                                     .buttonStyle(.plain)
@@ -710,6 +895,26 @@ struct SourceCatalogView: View {
     }
 
     // MARK: Parts
+
+    /// The content space the page lists, and its switch: a row of the page, not a menu item, so the space stays in
+    /// view and the switch is one tap (and found by its identifier, which items in a menu lose).
+    private var spaceRow: some View {
+        Button(action: openSpaceSwitcher) {
+            LabeledContent {
+                HStack(spacing: 4) {
+                    Text(ContentSpace.title(space))
+                    Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(.secondary)
+            } label: {
+                Label("内容空间", systemImage: ContentSpace.icon(space)).foregroundStyle(.primary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("当前：\(ContentSpace.title(space))，切换内容空间")
+        .accessibilityIdentifier("space.menu")
+    }
 
     @ViewBuilder
     private var statusSections: some View {
@@ -764,9 +969,7 @@ struct SourceCatalogView: View {
             } description: {
                 Text("在“仓库与扩展”中添加扩展仓库，或苹果 CMS / TVBox 影视站点。")
             } actions: {
-                NavigationLink { RepositoriesView(addKind: NativeSourceTransport.isAvailable ? nil : "TVBOX") } label: {
-                    Text("添加来源")
-                }
+                Button("添加来源", action: add)
                 .buttonStyle(.glassProminent)
                 .accessibilityIdentifier("sources.addVideo.inline")
             }
@@ -791,7 +994,7 @@ struct SourceCatalogView: View {
     }
 
     private var disabledFooter: some View {
-        NavigationLink { RepositoriesView(startTab: 2) } label: {
+        Button(action: manage) {
             // Says where a source that was switched off went and what the link does, in the switches' own words.
             Label("已关闭 \(disabledCount) 个来源 · 去开启", systemImage: "slider.horizontal.3")
                 .font(.footnote)
@@ -839,6 +1042,7 @@ struct SourceCatalogView: View {
                 Toggle("仅本版本新增", isOn: $newOnly).accessibilityIdentifier("sources.newOnly")
             }
         } label: {
+            // Filled while the menu's own filters hide sources; the space has its own row on the page.
             Label("显示", systemImage: filtersActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
         }
         .menuActionDismissBehavior(.disabled)
@@ -856,10 +1060,26 @@ struct SourceCatalogView: View {
     }
 
     private func sourceLink(_ facts: SourceFacts) -> some View {
-        NavigationLink(value: SourceRoute(source: facts.source)) {
+        NavigationLink { SourceBrowseDestination(source: facts.source) } label: {
             SourceRow(runtime: model.runtime, facts: facts, pinned: model.isPinned(facts))
         }
         .accessibilityIdentifier("source.\(facts.name)")
+    }
+}
+
+/// A source's browse page behind a destination link, so the 内容源 page opens it from every stack it is pushed on
+/// (Browse, Settings, search, recovery), not only the browse home's, which registers `SourceRoute`. Nothing it
+/// shows appends a value to the stack's path, so it stays above a value-pushed page.
+struct SourceBrowseDestination: View {
+    let source: IosSource
+    @Environment(SourcesModel.self) private var sources
+
+    var body: some View {
+        if let runtime = sources.runtime {
+            SourceBrowseView(runtime: runtime, source: source)
+        } else {
+            ProgressView()
+        }
     }
 }
 

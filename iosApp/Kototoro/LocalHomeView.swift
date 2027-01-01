@@ -16,7 +16,7 @@ struct LocalHomeView: View {
     @Environment(SourcesModel.self) private var sources
     @Environment(\.openContinueReading) private var openResume
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var heroHeight: CGFloat = 300
 
     @AppStorage("community_enabled") private var communityEnabled = false
@@ -47,13 +47,26 @@ struct LocalHomeView: View {
     // MARK: Data
 
     private struct SuggestionSnapshot {
-        let identity: String
+        /// The filters the items were read with; data versions are not part of it, so a background reread keeps
+        /// showing these items instead of collapsing the grid (and the scroll position) until it returns.
+        let filterIdentity: String
         let items: [IosSourceContent]
     }
 
-    private func visibleSuggestions(identity: String) -> [IosSourceContent] {
-        guard suggestionsEnabled, let suggestionSnapshot, suggestionSnapshot.identity == identity else { return [] }
-        return suggestionSnapshot.items.filter(admits)
+    private func visibleSuggestions(filterIdentity: String) -> [IosSourceContent] {
+        guard suggestionsEnabled, let suggestionSnapshot, suggestionSnapshot.filterIdentity == filterIdentity else {
+            return []
+        }
+        // A source switched off, removed or now marked adult since the read drops out at once, by the same source
+        // rules `IosSuggestions.items` applies (only catalogued, enabled sources; adult ones unless allowed); the
+        // reread it triggers replaces the rest. Before the catalog's first load nothing can be judged yet.
+        let excludeNsfw = !showAdult || excludeAdult
+        let catalogLoaded = sources.catalogRevision > 0
+        return suggestionSnapshot.items.filter { item in
+            guard admits(item) else { return false }
+            guard let source = sources.source(named: item.sourceName) else { return !catalogLoaded }
+            return sources.isEnabled(source) && !(source.isAdult && excludeNsfw)
+        }
     }
 
     private var history: [IosLibraryEntry] {
@@ -112,8 +125,9 @@ struct LocalHomeView: View {
         // Filter each record list once per body pass instead of once per use.
         let history = self.history
         let updates = self.updates
-        let identity = suggestionIdentity
-        let suggestions = visibleSuggestions(identity: identity)
+        let filterIdentity = suggestionFilterIdentity
+        let reloadIdentity = suggestionReloadIdentity(filterIdentity: filterIdentity)
+        let suggestions = visibleSuggestions(filterIdentity: filterIdentity)
         let entries = heroEntries(history: history, updates: updates, favourites: favourites, suggestions: suggestions)
         let lead = entries.first(where: { $0.key == heroKey }) ?? entries.first
         let updateItems = Array(updates.prefix(Self.updatesLimit))
@@ -132,7 +146,9 @@ struct LocalHomeView: View {
         }
         .padding(.bottom, 24)
         .background(alignment: .top) { if let lead { heroArtwork(lead) } }
-        .task(id: identity) { await loadSuggestions(identity: identity) }
+        .task(id: reloadIdentity) {
+            await loadSuggestions(filterIdentity: filterIdentity, reloadIdentity: reloadIdentity)
+        }
     }
 
     private var emptyNotice: some View {
@@ -154,72 +170,71 @@ struct LocalHomeView: View {
     @ViewBuilder
     private func heroPager(_ entries: [HeroEntry], current: HeroEntry) -> some View {
         if entries.count == 1 {
-            heroView(current, pages: entries)
+            heroView(current, current: current, pages: entries)
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 0) {
-                    ForEach(entries) { entry in
-                        heroView(entry, pages: entries)
-                            .containerRelativeFrame(.horizontal)
-                            .id(entry.key)
-                    }
-                }
-                .scrollTargetLayout()
+            HeroPagerScroll(items: entries, key: \.key, selection: $heroKey, height: heroHeight) { entry in
+                heroView(entry, current: current, pages: entries)
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: Binding(get: { current.key }, set: { if let key = $0 { heroKey = key } }))
-            .frame(height: heroHeight)
-            .transaction { if reduceMotion { $0.disablesAnimations = true } }
             .accessibilityIdentifier("local.hero.pages")
         }
     }
 
-    private func heroView(_ entry: HeroEntry, pages: [HeroEntry]) -> some View {
+    private func heroView(_ entry: HeroEntry, current: HeroEntry, pages: [HeroEntry]) -> some View {
         let video = entry.content.mediaKind == "VIDEO"
         let index = pages.firstIndex { $0.key == entry.key } ?? 0
+        // Only the page on screen carries the plain identifiers, so tests find one lead and see it turn.
+        let isCurrent = entry.key == current.key
         return VStack(alignment: .leading, spacing: 6) {
             Spacer(minLength: 0)
             HStack(spacing: 8) {
-                Text(entry.label).font(.caption.weight(.bold)).foregroundStyle(.tint).lineLimit(1)
+                Text(entry.label).font(.caption.weight(.bold)).foregroundStyle(.tint).lineLimit(2)
                 if pages.count > 1 {
                     Spacer(minLength: 0)
                     HeroPageBadge(index: index, count: pages.count)
+                        .accessibilityIdentifier(isCurrent ? "local.hero.position" : "local.hero.position.\(index)")
                 }
             }
-            HStack(alignment: .bottom, spacing: 12) {
+            HeroTitleRow(wide: sizeClass == .regular) { _ in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(entry.content.title)
                         .font(.largeTitle.weight(.bold))
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.7)
+                        .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
+                        .minimumScaleFactor(typeSize.isAccessibilitySize ? 1 : 0.7)
                     if let detail = entry.detail, !detail.isEmpty {
-                        Text(detail).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                        Text(detail).font(.footnote).foregroundStyle(.secondary)
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
-                .accessibilityAction(named: Text("上一部")) {
-                    if pages.indices.contains(index - 1) { heroKey = pages[index - 1].key }
+                .accessibilityIdentifier(isCurrent ? "local.hero.title" : "local.hero.title.\(entry.key)")
+                .accessibilityActions {
+                    if pages.indices.contains(index - 1) {
+                        Button("上一部") { heroKey = pages[index - 1].key }
+                    }
+                    if pages.indices.contains(index + 1) {
+                        Button("下一部") { heroKey = pages[index + 1].key }
+                    }
                 }
-                .accessibilityAction(named: Text("下一部")) {
-                    if pages.indices.contains(index + 1) { heroKey = pages[index + 1].key }
-                }
+            } action: {
                 if let runtime = sources.runtime {
                     if entry.resumable {
                         Button { openResume(CategoryContent(content: entry.content)) } label: {
                             Label(video ? "继续播放" : "继续阅读", systemImage: video ? "play.fill" : "book.fill")
                                 .font(.subheadline.weight(.semibold))
+                                .frame(minHeight: 32)
                         }
                         .buttonStyle(.glassProminent)
-                        .accessibilityIdentifier("local.hero.resume")
+                        .accessibilityIdentifier(isCurrent ? "local.hero.resume" : "local.hero.resume.\(entry.key)")
                     } else {
                         NavigationLink { SourceDetailsView(runtime: runtime, content: entry.content) } label: {
                             Label("作品详情", systemImage: "chevron.right")
                                 .labelStyle(TrailingIconLabelStyle())
                                 .font(.subheadline.weight(.semibold))
+                                .frame(minHeight: 32)
                         }
                         .buttonStyle(.glassProminent)
-                        .accessibilityIdentifier("local.hero.details")
+                        .accessibilityLabel(String(localized: "查看《\(entry.content.title)》详情"))
+                        .accessibilityIdentifier(isCurrent ? "local.hero.details" : "local.hero.details.\(entry.key)")
                     }
                 }
             }
@@ -257,7 +272,7 @@ struct LocalHomeView: View {
     /// Pages of one feature card and a 2 × 3 grid of smaller ones, swiped sideways.
     private func updatesSection(_ items: [IosUpdate]) -> some View {
         let pages = stride(from: 0, to: items.count, by: Self.updatesPerPage).map {
-            Array(items[$0..<min($0 + Self.updatesPerPage, items.count)])
+            UpdatesPageItems(updates: Array(items[$0..<min($0 + Self.updatesPerPage, items.count)]))
         }
         return VStack(alignment: .leading, spacing: 8) {
             ShelfHeader(title: String(localized: "更新"), caption: String(localized: "\(items.count) 部有新章节")) {
@@ -265,10 +280,18 @@ struct LocalHomeView: View {
                     .shelfAllEntry(String(localized: "更新"), identifier: "local.updates.all")
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
-                    ForEach(pages.indices, id: \.self) { page in
-                        UpdatesPage(updates: pages[page], runtime: sources.runtime)
-                            .containerRelativeFrame(.horizontal) { width, _ in width - 32 }
+                LazyHStack(alignment: .top, spacing: 12) {
+                    if typeSize.isAccessibilitySize {
+                        // The mosaic's small tiles cannot hold large text: one row of cards with titles below.
+                        ForEach(items, id: \.content.contentKey) { update in
+                            UpdateTile(update: update, runtime: sources.runtime, featured: false, titleBelow: true)
+                                .frame(width: 150)
+                        }
+                    } else {
+                        ForEach(pages) { page in
+                            UpdatesPage(updates: page.updates, runtime: sources.runtime)
+                                .containerRelativeFrame(.horizontal) { width, _ in width - 32 }
+                        }
                     }
                 }
                 .scrollTargetLayout()
@@ -285,19 +308,21 @@ struct LocalHomeView: View {
     // MARK: History
 
     private func historySection(_ items: [IosUpNextItem]) -> some View {
-        let width: CGFloat = sizeClass == .regular ? 108 : 92
+        // Titles move under the cover at accessibility sizes: wider cards, with their height left to the title.
+        let large = typeSize.isAccessibilitySize
+        let width: CGFloat = large ? 150 : sizeClass == .regular ? 108 : 92
         return VStack(alignment: .leading, spacing: 8) {
             ShelfHeader(title: String(localized: "历史")) {
                 NavigationLink { RecordsPage() } label: { ShelfAllLabel() }
                     .shelfAllEntry(String(localized: "历史"), identifier: "local.history.all")
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 10) {
+                LazyHStack(alignment: .top, spacing: 10) {
                     ForEach(items, id: \.key) { item in
                         UpNextCard(runtime: sources.runtime, item: item) {
                             openResume(CategoryContent(content: item.content))
                         }
-                        .frame(width: width, height: width * 3 / 2)
+                        .frame(width: width, height: large ? nil : width * 3 / 2)
                     }
                 }
                 .scrollTargetLayout()
@@ -321,11 +346,18 @@ struct LocalHomeView: View {
                                  weighSources: weighSources)
     }
 
-    private var suggestionIdentity: String {
+    /// What decides which suggestions are valid: when it changes, the old ones are hidden at once.
+    private var suggestionFilterIdentity: String {
         [String(suggestionsEnabled), String(!showAdult || excludeAdult), preferredTags, excludedTags, preferredSources,
          excludedSources, recommendationLanguage, String(recommendationLanguageOnly), String(communityEnabled),
-         String(weighSources), String(sources.catalogRevision), String(sources.revision),
-         String(library.recordsRevision), String(library.library != nil), kind ?? "ALL"].joined(separator: "|")
+         String(weighSources), kind ?? "ALL"].joined(separator: "|")
+    }
+
+    /// The filters plus the data versions that call for a reread. Source usage metrics (opening a work records one)
+    /// bump `sources.revision` but not `searchSettingsRevision`, so returning from a details page does not reread.
+    private func suggestionReloadIdentity(filterIdentity: String) -> String {
+        [filterIdentity, String(sources.catalogRevision), String(sources.searchSettingsRevision),
+         String(library.recordsRevision), String(library.library != nil)].joined(separator: "|")
     }
 
     private func suggestionsSection(_ suggestions: [IosSourceContent]) -> some View {
@@ -365,7 +397,8 @@ struct LocalHomeView: View {
     }
 
     private func suggestionGrid(_ runtime: IosSources, suggestions: [IosSourceContent]) -> some View {
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: sizeClass == .regular ? 6 : 3)
+        let count = typeSize.isAccessibilitySize ? (sizeClass == .regular ? 4 : 2) : (sizeClass == .regular ? 6 : 3)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: count)
         let shown = suggestions.prefix(suggestionLimit)
         return VStack(spacing: 12) {
             LazyVGrid(columns: columns, spacing: 8) {
@@ -394,21 +427,35 @@ struct LocalHomeView: View {
     }
 
     /// The cached suggestions only: generating them stays with the suggestions page (pull to refresh, schedule).
-    @MainActor private func loadSuggestions(identity: String) async {
-        guard !Task.isCancelled, identity == suggestionIdentity else { return }
+    /// A reread under the same filters keeps the grid's revealed count, so the page keeps its height and position.
+    @MainActor private func loadSuggestions(filterIdentity: String, reloadIdentity: String) async {
+        guard !Task.isCancelled, isCurrent(reloadIdentity) else { return }
         guard suggestionsEnabled, let database = library.library else { suggestionSnapshot = nil; return }
         let kind = kind
         do {
             let items = try await database.suggestions.items(sources: SuggestionsView.candidates(sources),
                                                              settings: suggestionSettings)
-            guard !Task.isCancelled, identity == suggestionIdentity else { return }
-            suggestionSnapshot = SuggestionSnapshot(identity: identity, items: items.filter { kind == nil || $0.mediaKind == kind })
-            suggestionLimit = Self.suggestionBatch
+            guard !Task.isCancelled, isCurrent(reloadIdentity) else { return }
+            let filtersChanged = suggestionSnapshot?.filterIdentity != filterIdentity
+            suggestionSnapshot = SuggestionSnapshot(filterIdentity: filterIdentity,
+                                                    items: items.filter { kind == nil || $0.mediaKind == kind })
+            if filtersChanged { suggestionLimit = Self.suggestionBatch }
         } catch {
-            guard !Task.isCancelled, identity == suggestionIdentity else { return }
-            suggestionSnapshot = nil
+            guard !Task.isCancelled, isCurrent(reloadIdentity) else { return }
+            // A failed reread under the same filters keeps what is shown rather than collapsing the grid.
+            if suggestionSnapshot?.filterIdentity != filterIdentity { suggestionSnapshot = nil }
         }
     }
+
+    private func isCurrent(_ reloadIdentity: String) -> Bool {
+        reloadIdentity == suggestionReloadIdentity(filterIdentity: suggestionFilterIdentity)
+    }
+}
+
+/// Pages hold disjoint works, so the first one's key names the page.
+private struct UpdatesPageItems: Identifiable {
+    let updates: [IosUpdate]
+    var id: String { updates.first?.content.contentKey ?? "" }
 }
 
 /// One page of the updates row: a feature card and two rows of three smaller ones beside it, together as tall as the
@@ -451,18 +498,43 @@ private struct UpdateTile: View {
     let update: IosUpdate
     let runtime: IosSources?
     let featured: Bool
+    var titleBelow = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: featured ? 14 : 8, style: .continuous)
-        NavigationLink {
+        DetailsZoomLink(scope: "local.updates", key: update.content.contentKey) {
             if let runtime { SourceDetailsView(runtime: runtime, content: update.content) }
         } label: {
-            Color.clear
-                .overlay { if let runtime { CoverImage(runtime: runtime, content: update.content) } }
-                .overlay(alignment: .bottomLeading) {
+            if titleBelow {
+                VStack(alignment: .leading, spacing: 4) {
+                    cover(shape).aspectRatio(2 / 3, contentMode: .fit)
+                    Text(update.content.title)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(3, reservesSpace: true)
+                        .multilineTextAlignment(.leading)
+                    Text(UpNextText.update(update.newChapters, kind: update.content.mediaKind))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2, reservesSpace: true)
+                }
+                .contentShape(Rectangle())
+            } else {
+                cover(shape)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(update.content.title)，\(UpNextText.update(update.newChapters, kind: update.content.mediaKind))")
+        .accessibilityIdentifier("local.update.\(update.content.id)")
+    }
+
+    private func cover(_ shape: RoundedRectangle) -> some View {
+        Color.clear
+            .overlay { if let runtime { CoverImage(runtime: runtime, content: update.content) } }
+            .overlay(alignment: .bottomLeading) {
+                if !titleBelow {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(update.content.title)
-                            .font(.system(size: featured ? 15 : 9, weight: .semibold))
+                            .font(featured ? .subheadline.weight(.semibold) : .caption2.weight(.semibold))
                             .lineLimit(featured ? 3 : 2)
                             .multilineTextAlignment(.leading)
                         if featured {
@@ -480,24 +552,24 @@ private struct UpdateTile: View {
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.8)],
                                                startPoint: .top, endPoint: .bottom))
                 }
-                .overlay(alignment: .topTrailing) {
-                    Text(verbatim: "+\(update.newChapters)")
-                        .font(.system(size: featured ? 12 : 9, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, featured ? 7 : 4)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor, in: .capsule)
-                        .padding(featured ? 8 : 4)
-                }
-                .clipShape(shape)
-                .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
-                .background(shape.fill(.quaternary))
-                .shadow(color: .black.opacity(0.1), radius: featured ? 6 : 3, y: 2)
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(update.content.title)，\(UpNextText.update(update.newChapters, kind: update.content.mediaKind))")
-        .accessibilityIdentifier("local.update.\(update.content.id)")
+            }
+            .overlay(alignment: .topTrailing) {
+                Text(verbatim: "+\(update.newChapters)")
+                    .font(featured ? .caption.weight(.bold).monospacedDigit() : .caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, featured ? 7 : 4)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor, in: .capsule)
+                    .padding(featured ? 8 : 4)
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            }
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+            .background(shape.fill(.quaternary))
+            .shadow(color: .black.opacity(0.1), radius: featured ? 6 : 3, y: 2)
+            .contentShape(shape)
+            .coverHover(cornerRadius: featured ? 14 : 8)
+            .detailsZoomSource(cornerRadius: featured ? 14 : 8)
     }
 }
 

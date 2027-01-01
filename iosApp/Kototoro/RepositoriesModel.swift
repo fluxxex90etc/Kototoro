@@ -220,12 +220,38 @@ final class RepositoriesModel {
         }
         if let updatedSaved = try? await store?.saved() { saved = updatedSaved }
     }
+    /// The 仓库 tab's 检查更新: fetches every repository, then replaces the last action's message (an earlier
+    /// “已添加…” would otherwise stay as if it were the result) with what the check found.
+    func checkForUpdates() async {
+        guard !isRefreshing, !busy else { return }
+        status = nil
+        await load()
+        guard error == nil else { return }
+        let checked = saved.count
+        let failed = saved.reduce(0) { repositoryErrors[Self.key($1)] == nil ? $0 : $0 + 1 }
+        let updates = rows.reduce(0) { $1.state == .update ? $0 + 1 : $0 }
+        status = if failed > 0 {
+            String(localized: "已检查 \(checked) 个仓库，\(failed) 个无法刷新")
+        } else if updates > 0 {
+            String(localized: "已检查 \(checked) 个仓库，\(updates) 个扩展可更新")
+        } else {
+            String(localized: "已检查 \(checked) 个仓库，扩展均为最新")
+        }
+    }
+
     /// [title] names an Apple CMS site; TVBox configurations carry their own site names.
     func importLink(_ text: String, kind: String, title: String = "") async -> RepositoryImportResult? {
         guard !busy else { return nil }
         busy = true; error = nil; status = nil
         defer { busy = false }
         do {
+            var text = text
+            if RepositoryLink.resolvesCloudstreamShortcode(text, kind: kind) {
+                text = try await Self.resolveCloudstreamShortcode(text)
+            } else if kind == RepositoryLink.automatic, RepositoryLink.isCloudstreamShortcode(text) {
+                // Not an address; it may be a Cloudstream shortcode, which is only resolved once the type says so.
+                throw CloudstreamShortcodeHint()
+            }
             let link = try RepositoryLink.parse(text, defaultKind: kind)
             if link.url.pathExtension.lowercased() == "jar", link.kind != "TVBOX" {
                 return .directJar(link.url)
@@ -390,9 +416,15 @@ final class RepositoriesModel {
         batchCancelled = true
     }
 
-    func updateAll() async {
-        await installBatch(rows.filter { $0.state == .update && $0.permitsInstallation }, operation: String(localized: "更新"),
-                          progressTitle: String(localized: "正在更新扩展"))
+    /// Updates the rows with [ids], the ones the list shows under its filters, or every update when nil: the button
+    /// sits beside the filtered count, so it must not install updates that the filters hide. The rows are this
+    /// model's current ones, so a refresh between drawing the list and the tap installs what is offered now.
+    func updateAll(_ ids: Set<String>? = nil) async {
+        await installBatch(rows.filter { row in
+            row.state == .update && row.permitsInstallation && (ids?.contains(row.id) ?? true)
+        },
+                           operation: String(localized: "更新"),
+                           progressTitle: String(localized: "正在更新扩展"))
     }
 
     /// One serialized pipeline owns installation, status, cancellation and per-package retry evidence.
@@ -596,6 +628,14 @@ final class RepositoriesModel {
                         throw RepositoryDetectionError.ambiguous
                     }
                 }
+                // A Cloudstream repo.json names its plugin lists; each adds its plugins to the catalog.
+                for list in result.pluginLists {
+                    guard let target = URL(string: list, relativeTo: actual)?.absoluteURL else { throw URLError(.badURL) }
+                    let (data, listURL) = try await indexData(target)
+                    try Task.checkCancellation()
+                    result = try store.cloudstreamList(catalog: result, bytes: store.bytesOf(data: data),
+                                                       url: listURL.absoluteString)
+                }
                 if automatic && (result.kind == RepositoryLink.automatic || result.extensions.isEmpty) {
                     throw RepositoryDetectionError.ambiguous
                 }
@@ -609,6 +649,25 @@ final class RepositoriesModel {
         if sawAmbiguousIndex { throw RepositoryDetectionError.ambiguous }
         throw last
     }
+    /// The repository address behind a Cloudstream shortcode: the official app's shorteners answer with a redirect,
+    /// read here without following it (cutt.ly first, then Cloudstream's own).
+    nonisolated static func resolveCloudstreamShortcode(_ code: String) async throws -> String {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let session = URLSession(configuration: .ephemeral, delegate: RedirectBlocker(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        for base in ["https://cutt.ly/", "https://l.cloudstream.cf/"] {
+            guard let url = URL(string: base + trimmed) else { continue }
+            var request = URLRequest(url: url); request.timeoutInterval = 20
+            guard let (_, response) = try? await session.data(for: request),
+                  let location = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location"),
+                  let target = URL(string: location), ["https", "http"].contains(target.scheme?.lowercased() ?? ""),
+                  !location.hasPrefix("https://cutt.ly/404"),
+                  location.trimmingCharacters(in: CharacterSet(charactersIn: "/")) != "https://cutt.ly" else { continue }
+            return RepositoryLink.cloudstreamAddress(location) ?? location
+        }
+        throw CloudstreamShortcodeError()
+    }
+
     private nonisolated static func indexData(_ url: URL) async throws -> (Data, URL) {
         guard ["https", "http"].contains(url.scheme ?? ""), url.user == nil, url.password == nil else { throw URLError(.badURL) }
         var request = URLRequest(url: url); request.timeoutInterval = 30
@@ -620,7 +679,7 @@ final class RepositoriesModel {
     }
     nonisolated static func normalizeRepoURL(_ urlString: String) -> String {
         var clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        for suffix in ["/index.min.json", "/index.json", "/index.pb", "/repo.json"] {
+        for suffix in ["/index.min.json", "/index.json", "/index.pb", "/repo.json", "/plugins.json"] {
             if clean.hasSuffix(suffix) {
                 clean = String(clean.dropLast(suffix.count))
             }
@@ -642,6 +701,22 @@ final class RepositoriesModel {
     }
 }
 private enum RepositoryDetectionError: Error { case ambiguous, video }
+
+private struct CloudstreamShortcodeError: LocalizedError {
+    var errorDescription: String? { String(localized: "找不到这个 Cloudstream 仓库短代码") }
+}
+
+private struct CloudstreamShortcodeHint: LocalizedError {
+    var errorDescription: String? {
+        String(localized: "这不是仓库地址。如果是 Cloudstream 仓库短代码，请先把类型选为 Cloudstream。")
+    }
+}
+
+/// Leaves redirects unanswered, so a shortener's `Location` can be read.
+private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
+}
 
 private struct RepositoryHTTPError: LocalizedError {
     let status: Int

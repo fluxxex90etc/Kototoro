@@ -1,5 +1,6 @@
 package org.skepsun.kototoro.favourites.domain.library
 
+import org.skepsun.kototoro.tracking.discovery.domain.AndroidTrackerTitles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -51,6 +52,7 @@ class FavouriteLibrarySnapshotStore @Inject constructor(
             dao.observeFavouriteTagDictionary().distinctUntilChanged(),
             dao.observeDownloadedFavouriteRows().distinctUntilChanged(),
             dao.observeFavouriteLegacyOverrides().distinctUntilChanged(),
+            AndroidTrackerTitles.changes, // Rebuild the displayed labels even if the database did not change.
         ) { values: Array<*> ->
             @Suppress("UNCHECKED_CAST")
             buildSnapshot(
@@ -133,6 +135,7 @@ class FavouriteLibrarySnapshotStore @Inject constructor(
                 title = base.displayTitle.orEmpty(),
                 altTitle = base.displayAltTitle,
                 coverUrl = base.displayCoverUrl?.takeIf { it.isNotBlank() },
+                largeCoverUrl = base.displayLargeCoverUrl?.takeIf { it.isNotBlank() },
                 author = base.displayAuthor,
                 sourceName = base.displaySource.orEmpty(),
                 sourceGroupFlags = sourceGroupFlags(base),
@@ -159,7 +162,7 @@ class FavouriteLibrarySnapshotStore @Inject constructor(
                 overrideCoverUrl = base.coverOverride?.takeIf { it.isNotBlank() }
                     ?: legacyOverride?.coverOverride?.takeIf { it.isNotBlank() },
                 metadataTrackingService = base.metadataTrackingService,
-                metadataTrackingTitle = base.metadataTrackingTitle?.takeIf { it.isNotBlank() },
+                metadataTrackingTitle = AndroidTrackerTitles.displayCached(base.metadataTrackingTitle, base.metadataTrackingTitleVariants)?.takeIf { it.isNotBlank() },
                 metadataTrackingCoverUrl = base.metadataTrackingCoverUrl?.takeIf { it.isNotBlank() },
                 isPinned = base.representativePinned,
                 createdAt = base.representativeCreatedAt,

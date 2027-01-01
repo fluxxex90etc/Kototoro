@@ -73,6 +73,9 @@ final class SourceDetailsModel: ObservableObject {
     @Published private(set) var content: IosSourceContent
     private var detailsRequest: UUID?
     private var relatedRequest: UUID?
+    private var bookListingRequest: UUID?
+    private var bookListingTask: Task<Void, Never>?
+    private var bookListingBase: IosSourceContent?
     /// The shown details came from the source in this screen, not from the cache or the saved record.
     private var fetched = false
 
@@ -245,8 +248,7 @@ final class SourceDetailsModel: ObservableObject {
     /// A book download finished or was removed: list it by its chapters, or as the download again.
     func relistBooks() {
         guard isNovel, let details else { return }
-        let listed = NovelDownloads.listingBooks(details)
-        if listed !== details { apply(listed) }
+        startBookListing(for: details, force: true)
     }
 
     var isVideo: Bool { content.mediaKind == "VIDEO" }
@@ -278,10 +280,47 @@ final class SourceDetailsModel: ObservableObject {
 
     /// Keeps the chosen line and branch when they still exist.
     private func apply(_ result: IosSourceContent) {
-        details = NovelDownloads.listingBooks(result)
+        show(result)
+        startBookListing(for: result)
+    }
+
+    /// Shows details without starting another listing scan, so expanding books does not rescan itself.
+    private func show(_ result: IosSourceContent) {
+        details = result
         if !lines.contains(selectedLine) { selectedLine = lines.first ?? nil }
         if !branches.contains(selectedBranch) { selectedBranch = branches.first ?? nil }
         rebuildVisibleChapters()
+    }
+
+    /// Scans finished book downloads off the main actor; apply shares one in-flight scan, relistBooks forces one.
+    private func startBookListing(for current: IosSourceContent, force: Bool = false) {
+        if !force, bookListingTask != nil, bookListingBase === current { return }
+        bookListingTask?.cancel()
+        bookListingTask = nil
+        bookListingRequest = nil
+        bookListingBase = nil
+        guard current.mediaKind == "NOVEL", !current.isLocal else { return }
+        let request = UUID()
+        let identity = ContentMarks.key(current)
+        let base = current
+        bookListingRequest = request
+        bookListingBase = base
+        bookListingTask = Task { [weak self] in
+            let listed = await NovelDownloads.listingBooks(base)
+            guard !Task.isCancelled else { return }
+            self?.finishBookListing(listed, request: request, identity: identity, base: base)
+        }
+    }
+
+    /// Applies a background listing only if the same details request is still shown.
+    private func finishBookListing(_ listed: IosSourceContent, request: UUID, identity: String,
+                                   base: IosSourceContent) {
+        guard bookListingRequest == request, bookListingBase === base else { return }
+        bookListingRequest = nil
+        bookListingBase = nil
+        bookListingTask = nil
+        guard let current = details, ContentMarks.key(current) == identity else { return }
+        if listed !== current { show(listed) }
     }
 
     func load() async {
@@ -333,6 +372,89 @@ enum DetailsTitlePolicy {
     }
 }
 
+/// The cover a details page zooms out of. The id carries the section it is in, since one work is often shown in
+/// several sections of a page at once.
+struct DetailsZoom {
+    let id: String
+    let namespace: Namespace.ID
+
+    static func sourceID(scope: String, key: String) -> String { "\(scope):\(key)" }
+}
+
+private struct DetailsZoomKey: EnvironmentKey {
+    static var defaultValue: DetailsZoom? { nil }
+}
+
+extension EnvironmentValues {
+    /// Set by [DetailsZoomLink]; nil for every other way into the details page, which keeps the default transition.
+    var detailsZoom: DetailsZoom? {
+        get { self[DetailsZoomKey.self] }
+        set { self[DetailsZoomKey.self] = newValue }
+    }
+}
+
+/// A link whose destination zooms out of the cover its label marks with `detailsZoomSource`.
+struct DetailsZoomLink<Destination: View, Cover: View>: View {
+    let scope: String
+    let key: String
+    @ViewBuilder let destination: () -> Destination
+    @ViewBuilder let label: () -> Cover
+    @Namespace private var namespace
+
+    var body: some View {
+        let zoom = DetailsZoom(id: DetailsZoom.sourceID(scope: scope, key: key), namespace: namespace)
+        NavigationLink {
+            destination().environment(\.detailsZoom, zoom)
+        } label: {
+            label().environment(\.detailsZoom, zoom)
+        }
+    }
+}
+
+private struct DetailsZoomSource: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.detailsZoom) private var zoom
+
+    func body(content: Content) -> some View {
+        if let zoom {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            content.matchedTransitionSource(id: zoom.id, in: zoom.namespace) {
+                $0.clipShape(shape)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct DetailsZoomTransition: ViewModifier {
+    let zoom: DetailsZoom?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Held from the first appearance: switching branches later would rebuild the open page and lose its state.
+    @State private var reducedAtOpen: Bool?
+
+    func body(content: Content) -> some View {
+        Group {
+            if let zoom, !(reducedAtOpen ?? reduceMotion) {
+                content.navigationTransition(.zoom(sourceID: zoom.id, in: zoom.namespace))
+            } else {
+                content
+            }
+        }
+        .onAppear { if reducedAtOpen == nil { reducedAtOpen = reduceMotion } }
+    }
+}
+
+extension View {
+    /// Marks a cover as what [DetailsZoomLink] zooms from; does nothing outside such a link.
+    func detailsZoomSource(cornerRadius: CGFloat) -> some View { modifier(DetailsZoomSource(cornerRadius: cornerRadius)) }
+
+    /// The trackpad and pencil hover of a cover card, rounded like the card.
+    func coverHover(cornerRadius: CGFloat) -> some View {
+        contentShape(.hoverEffect, .rect(cornerRadius: cornerRadius, style: .continuous)).hoverEffect(.lift)
+    }
+}
+
 /// The one details page of a work. Opened with a source work it lists its chapters at once; opened with a tracking-site
 /// work it shows the site's details straight away, then converges in place on a source work — the one already bound to
 /// that entry, or the source the reader picks from the background matches — without pushing another page. Either way
@@ -340,6 +462,7 @@ enum DetailsTitlePolicy {
 struct SourceDetailsView: View {
     @Environment(LibraryModel.self) private var library
     @Environment(SourcesModel.self) private var sources
+    @Environment(\.detailsZoom) private var zoom
     @StateObject private var entry: SourceDetailsEntry
     private let runtime: IosSources?
     private let autoResume: Bool
@@ -371,6 +494,9 @@ struct SourceDetailsView: View {
         .onDisappear {
             if entry.takeBoundChange() { Task { await library.refresh() } }
         }
+        // Pages pushed from this one must not take over its cover.
+        .environment(\.detailsZoom, nil)
+        .modifier(DetailsZoomTransition(zoom: zoom))
     }
 
     static func chapterSubtitle(_ chapter: IosSourceChapter) -> String? { SourceWorkDetailsView.chapterSubtitle(chapter) }
@@ -391,13 +517,19 @@ struct SourceWorkDetailsView: View {
     @State private var playing: PlaybackRequest?
     @State private var reading: PlaybackRequest?
     @State private var previewingCover = false
+    /// Every author of the shown work in full, from the authors' menu.
+    @State private var showingAuthors = false
+    /// A search chosen in the full list, run when the list has closed.
+    @State private var pendingAuthorSearch: (author: String, allSources: Bool)?
     @State private var toastMessage: String?
     @State private var destinationBrowse: IosSource?
     @State private var destinationDetails: IosSourceContent?
     @State private var browseInitialQuery: String?
     @State private var destinationGlobalSearchQuery: String?
+    @State private var globalSearchQuery = ""
     @State private var isFavourite = false
     @State private var savedElsewhere: IosSourceContent?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private struct FavouriteLookup: Equatable {
         let id: String
@@ -522,6 +654,8 @@ struct SourceWorkDetailsView: View {
     /// Opened from "continue reading": go straight on with the chapter being read, once.
     private let autoResume: Bool
     @State private var resumed = false
+    @State private var previewOffline = ChapterOfflineIndex()
+    @Environment(\.scenePhase) private var previewScenePhase
 
     init(runtime: IosSources, content: IosSourceContent, autoResume: Bool, entry: SourceDetailsEntry) {
         _model = StateObject(wrappedValue: SourceDetailsModel(runtime: runtime, content: content))
@@ -938,6 +1072,16 @@ struct SourceWorkDetailsView: View {
         .sheet(isPresented: $previewingCover) {
             CoverPreviewSheet(runtime: model.runtime, content: shownContent)
         }
+        .sheet(isPresented: $showingAuthors, onDismiss: {
+            // Navigates once the list is gone, so the push does not race the sheet's dismissal.
+            guard let search = pendingAuthorSearch else { return }
+            pendingAuthorSearch = nil
+            searchAuthor(search.author, in: shownContent, allSources: search.allSources)
+        }) {
+            DetailsAuthorsSheet(authors: shownContent.authors) { author, allSources in
+                pendingAuthorSearch = (author, allSources)
+            }
+        }
         .navigationDestination(item: $destinationBrowse) { src in
             SourceBrowseView(runtime: model.runtime, source: src, initialQuery: browseInitialQuery)
         }
@@ -964,8 +1108,8 @@ struct SourceWorkDetailsView: View {
             entry.bindNote = nil
             withAnimation { toastMessage = note }
         }
-        .navigationDestination(item: $destinationGlobalSearchQuery) { q in
-            GlobalSearchView(query: .constant(q))
+        .navigationDestination(item: $destinationGlobalSearchQuery) { _ in
+            GlobalSearchView(query: $globalSearchQuery, autoSubmit: true, embedded: true)
         }
         .onChange(of: reading == nil) { _, closed in if closed { Task { await refreshRecords() } } }
         .navigationDestination(isPresented: $showingAllChapters) {
@@ -1046,30 +1190,36 @@ struct SourceWorkDetailsView: View {
         } catch { recordError = error.localizedDescription }
     }
 
+    /// The header row and its heavy blocks are built behind `DetailsDeferredView`s: inlined into one generic type, the
+    /// whole page overflowed the main thread's stack while opening (2.7.3, iOS 27.3).
     private var header: some View {
-        let shown = shownContent
-        return Section {
-            VStack(alignment: .leading, spacing: 14) {
-                if model.isVideo {
-                    videoHeroHeader(shown)
-                    summaryContent(shown, showHeader: false)
-                        .padding(.top, 2)
-                } else {
-                    coverRow(shown)
-                    primaryPlayRow
-                        .onScrollVisibilityChange(threshold: 0.01) { headerReadVisible = $0 }
-                    metaStrip(shown)
-                    summaryContent(shown, showHeader: true)
-                }
-                TrackingSyncBanner(content: model.details ?? model.content, tracking: library.library?.tracking,
-                                   model: library.trackingAccounts)
-                sourceSwitch
-            }
-            .padding(.vertical, 6)
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+        Section {
+            DetailsDeferredView { AnyView(headerContent) }
+                .padding(.vertical, 6)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
         }
         .listRowSeparator(.hidden)
+    }
+
+    private var headerContent: some View {
+        let shown = shownContent
+        return VStack(alignment: .leading, spacing: 14) {
+            if model.isVideo {
+                DetailsDeferredView { AnyView(videoHeroHeader(shown)) }
+                summaryContent(shown, showHeader: false)
+                    .padding(.top, 2)
+            } else {
+                DetailsDeferredView { AnyView(coverRow(shown)) }
+                primaryPlayRow
+                    .onScrollVisibilityChange(threshold: 0.01) { headerReadVisible = $0 }
+                DetailsDeferredView { AnyView(metaStrip(shown)) }
+                summaryContent(shown, showHeader: true)
+            }
+            TrackingSyncBanner(content: model.details ?? model.content, tracking: library.library?.tracking,
+                               model: library.trackingAccounts)
+            sourceSwitch
+        }
     }
 
     private var primaryPlayRow: some View {
@@ -1162,22 +1312,36 @@ struct SourceWorkDetailsView: View {
     }
 
     private func videoMetadataLine(_ shown: IosSourceContent) -> some View {
-        HStack(spacing: 12) {
-            stateItem(shown).layoutPriority(1)
-            chapterInfo.layoutPriority(1)
-            if !shown.authors.isEmpty {
-                authorItem(shown)
-            }
+        // One row with every author while it fits; then one row with the first author and how many others; else
+        // each item on its own line (the authors still on one).
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { videoMetadataItems(shown, compact: false) }
+                .lineLimit(1)
+            HStack(spacing: 12) { videoMetadataItems(shown, compact: true) }
+                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 8) { videoMetadataItems(shown, compact: false) }
+                .fixedSize(horizontal: false, vertical: true)
         }
         .labelStyle(DetailsInfoLabelStyle())
         .font(.subheadline)
         .foregroundStyle(.secondary)
-        .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
+    @ViewBuilder
+    private func videoMetadataItems(_ shown: IosSourceContent, compact: Bool) -> some View {
+        stateItem(shown)
+        chapterInfo
+        if !shown.authors.isEmpty {
+            authorItem(shown, compact: compact)
+        }
+    }
+
     private func coverRow(_ shown: IosSourceContent) -> some View {
-        HStack(alignment: .top, spacing: 14) {
+        // Beside the cover the column is too narrow for accessibility sizes, so it moves below.
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 14))
+        return layout {
             CoverImage(runtime: model.runtime, content: shown)
                 .frame(width: 112, height: 168)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1344,28 +1508,22 @@ struct SourceWorkDetailsView: View {
         .accessibilityIdentifier("details.favourite")
     }
 
-    private func authorItem(_ shown: IosSourceContent) -> some View {
+    /// [compact] in the one-row form of the video header, so the authors' full width does not push them onto
+    /// lines of their own; either way they keep to one line.
+    private func authorItem(_ shown: IosSourceContent, compact: Bool) -> some View {
         Group {
             if !shown.authors.isEmpty {
                 Menu {
-                    ForEach(shown.authors, id: \.self) { author in
-                        Section(author) {
-                            Button("在当前源搜索【\(author)】") {
-                                if let src = sources.source(named: shown.sourceName) {
-                                    destinationBrowse = src
-                                    browseInitialQuery = author
-                                }
-                            }
-                            Button("在全部源搜索【\(author)】") {
-                                destinationGlobalSearchQuery = author
-                            }
-                        }
-                    }
+                    authorMenu(shown)
                 } label: {
-                    Label(shown.authors.joined(separator: "、"), systemImage: "person.circle")
-                        .lineLimit(1)
+                    Label {
+                        DetailsAuthorsText(authors: shown.authors, compact: compact)
+                    } icon: {
+                        Image(systemName: "person.circle")
+                    }
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("details.header.author")
             } else {
                 Label("佚名", systemImage: "person.circle").foregroundStyle(.secondary)
             }
@@ -1433,36 +1591,51 @@ struct SourceWorkDetailsView: View {
     private var metaDivider: some View { DetailsMetaDivider() }
 
     private func metaColumn<Detail: View>(_ caption: LocalizedStringKey, value: String, opensList: Bool = false,
-                                          valueLines: Int = 1,
                                           @ViewBuilder detail: @escaping () -> Detail) -> some View {
-        DetailsMetaColumn(caption: caption, value: value, opensList: opensList, valueLines: valueLines, detail: detail)
+        DetailsMetaColumn(caption: caption, value: value, opensList: opensList, detail: detail)
     }
 
+    /// One line whatever the names (see `DetailsAuthorsText`); its menu searches each author by the full name and
+    /// opens the whole list.
     @ViewBuilder
     private func authorColumn(_ shown: IosSourceContent) -> some View {
-        let value = shown.authors.isEmpty ? String(localized: "佚名") : shown.authors.joined(separator: String(localized: "、"))
         if shown.authors.isEmpty {
-            metaColumn("作者", value: value) { EmptyView() }
+            metaColumn("作者", value: String(localized: "佚名")) { EmptyView() }
         } else {
             Menu {
-                ForEach(shown.authors, id: \.self) { author in
-                    Section(author) {
-                        Button("在当前源搜索【\(author)】") {
-                            if let src = sources.source(named: shown.sourceName) {
-                                destinationBrowse = src
-                                browseInitialQuery = author
-                            }
-                        }
-                        Button("在全部源搜索【\(author)】") {
-                            destinationGlobalSearchQuery = author
-                        }
-                    }
-                }
+                authorMenu(shown)
             } label: {
-                metaColumn("作者", value: value, valueLines: 2) { EmptyView() }
+                DetailsMetaColumn(caption: "作者", value: "", opensList: true, authors: shown.authors) { EmptyView() }
             }
             .buttonStyle(.plain)
+            .detailsMetaFlexible()
             .accessibilityIdentifier("details.meta.author")
+        }
+    }
+
+    /// The authors' menu, in the strip and in the video header: the whole list, then each author's searches.
+    @ViewBuilder
+    private func authorMenu(_ shown: IosSourceContent) -> some View {
+        // Typed, so both titles are looked up in the string catalog rather than shown as they are.
+        let title: LocalizedStringKey = shown.authors.count > 1 ? "查看全部 \(shown.authors.count) 位作者" : "查看完整作者名"
+        Button(title, systemImage: "person.2") { showingAuthors = true }
+            .accessibilityIdentifier("details.authors.all")
+        // A few authors' searches here; everyone else's in the full list, so the menu stays short.
+        ForEach(DetailsAuthorsSummary.menuAuthors(shown.authors), id: \.self) { author in
+            Section(author) {
+                Button("在当前源搜索【\(author)】") { searchAuthor(author, in: shown, allSources: false) }
+                Button("在全部源搜索【\(author)】") { searchAuthor(author, in: shown, allSources: true) }
+            }
+        }
+    }
+
+    private func searchAuthor(_ author: String, in shown: IosSourceContent, allSources: Bool) {
+        if allSources {
+            globalSearchQuery = author
+            destinationGlobalSearchQuery = author
+        } else if let src = sources.source(named: shown.sourceName) {
+            destinationBrowse = src
+            browseInitialQuery = author
         }
     }
 
@@ -1578,7 +1751,9 @@ struct SourceWorkDetailsView: View {
                 // One line: stacking the chapter under the title made this button taller than the
                 // options circle beside it, so the pair read as two different thicknesses. The
                 // chapter keeps its place inline and truncates instead of wrapping.
-                HStack(spacing: 6) {
+                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 2))
+                    : AnyLayout(HStackLayout(spacing: 6))
+                layout {
                     Text(title).font(.headline)
                     if let chapter = resumeChapter() {
                         Text(chapter.title).font(.caption).opacity(0.85)
@@ -1589,8 +1764,9 @@ struct SourceWorkDetailsView: View {
                             .font(.caption.weight(.semibold)).monospacedDigit().opacity(0.85)
                     }
                 }
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(typeSize.isAccessibilitySize ? 1 : 0.85)
+                .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .center)
             } else {
                 Label(title, systemImage: model.isVideo ? "play.fill" : "book.fill")
@@ -1682,11 +1858,14 @@ struct SourceWorkDetailsView: View {
                             DetailsChapterLabel(chapter: chapter, resume: resume,
                                                 isRead: model.isBeforeResume(chapter, resume: resume), isVideo: model.isVideo,
                                                 book: details.bookOf(chapter: chapter)?.title,
-                                                offline: model.isVideo ? nil : ChapterOfflineMark.of(details, chapter))
+                                                offline: model.isVideo ? nil : ChapterOfflineMark(previewOffline.states[chapter.id]))
                                 .padding(.vertical, 4)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("chapter.\(chapter.id)")
+                        .tracksOffline(model.isVideo ? nil
+                                       : ChapterOfflineMark.candidate(details, chapter, marksBookChapters: true),
+                                       in: previewOffline)
                     }
                 }
             }
@@ -1709,6 +1888,7 @@ struct SourceWorkDetailsView: View {
                 .accessibilityIdentifier("details.chapters.showAll")
             }
         }
+        .task(id: previewOfflineRefreshKey(details)) { previewOffline.refresh(details) }
         return Section {
             Group {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1722,6 +1902,11 @@ struct SourceWorkDetailsView: View {
             .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 10, trailing: 0))
         }
         .listRowSeparator(.hidden)
+    }
+
+    private func previewOfflineRefreshKey(_ details: IosSourceContent) -> String {
+        let revision = downloads.downloaded.chapterRevision(source: details.sourceName, contentID: details.id)
+        return "\(details.sourceName)|\(details.id)|\(revision)|\(model.chaptersRevision)|\(previewScenePhase == .active)"
     }
 
     private func episodeButton(_ chapter: IosSourceChapter, from details: IosSourceContent) -> some View {
@@ -1922,13 +2107,170 @@ struct DetailsTitleText: View {
     }
 }
 
+/// Where the items of the details information strip go: one row while every item fits uncompressed, otherwise two
+/// columns (an item wider than a column takes a whole line), and one item per line at accessibility sizes.
+///
+/// A [flexible] item (the authors) shortens itself on one line to the width it gets, so its full width never splits
+/// the strip: the row holds while the other items fit uncompressed beside an equal share for it, and in two columns it
+/// fits whichever cell it lands in.
+enum DetailsMetaArrangement: Equatable {
+    case strip(widths: [CGFloat])
+    case rows([[Int]])
+
+    static func resolve(ideals: [CGFloat], width: CGFloat, divider: CGFloat, stacked: Bool,
+                        flexible: Set<Int> = []) -> DetailsMetaArrangement {
+        if stacked { return .rows(ideals.indices.map { [$0] }) }
+        let count = CGFloat(ideals.count)
+        let available = width - divider * max(count - 1, 0)
+        let needed = ideals.reduce(0, +)
+        let equal = available / max(count, 1)
+        if needed <= available {
+            // Equal columns, as long as that squeezes no value; else each value plus an equal share of the rest.
+            if ideals.allSatisfy({ $0 <= equal }) { return .strip(widths: ideals.map { _ in equal }) }
+            let spare = (available - needed) / count
+            return .strip(widths: ideals.map { $0 + spare })
+        }
+        let flexibles = ideals.indices.filter(flexible.contains)
+        if !flexibles.isEmpty {
+            // The other items keep their own width; the flexible ones share what is left, at least an equal share.
+            let fixed = ideals.indices.reduce(CGFloat(0)) { flexible.contains($1) ? $0 : $0 + ideals[$1] }
+            let share = (available - fixed) / CGFloat(flexibles.count)
+            if share >= equal {
+                return .strip(widths: ideals.indices.map { flexible.contains($0) ? share : ideals[$0] })
+            }
+        }
+        let column = width / 2
+        var rows: [[Int]] = []
+        var open = false
+        for (index, full) in ideals.enumerated() {
+            let ideal = flexible.contains(index) ? min(full, column) : full
+            if ideal > column {
+                rows.append([index])
+                open = false
+            } else if open {
+                rows[rows.count - 1].append(index)
+                open = false
+            } else {
+                rows.append([index])
+                open = true
+            }
+        }
+        return .rows(rows)
+    }
+}
+
+private struct DetailsMetaDividerKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
+/// Marks the information strip's item that shortens itself to the width it gets (see `DetailsMetaArrangement`).
+private struct DetailsMetaFlexibleKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
+extension View {
+    /// On the strip's direct item (the menu or button around a `DetailsMetaColumn` too): the item shortens its value
+    /// on one line, so its full width does not decide where the items go.
+    func detailsMetaFlexible() -> some View { layoutValue(key: DetailsMetaFlexibleKey.self, value: true) }
+}
+
+private struct DetailsMetaArrangementLayout: Layout {
+    let stacked: Bool
+
+    /// Dividers follow the row's axis, as in an `HStack`.
+    static var layoutProperties: LayoutProperties {
+        var properties = LayoutProperties()
+        properties.stackOrientation = .horizontal
+        return properties
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+            ?? subviews.reduce(0) { $0 + $1.sizeThatFits(.unspecified).width }
+        return CGSize(width: width, height: arrange(width: width, subviews: subviews).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let arranged = arrange(width: bounds.width, subviews: subviews)
+        for index in subviews.indices {
+            // A divider without a frame is not part of this arrangement and gets no size.
+            let frame = arranged.items[index] ?? .zero
+            subviews[index].place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                                  proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> (items: [Int: CGRect], height: CGFloat) {
+        let columns = subviews.indices.filter { !subviews[$0][DetailsMetaDividerKey.self] }
+        let dividers = subviews.indices.filter { subviews[$0][DetailsMetaDividerKey.self] }
+        let divider = dividers.first.map { subviews[$0].sizeThatFits(.unspecified).width } ?? 0
+        let ideals = columns.map { subviews[$0].sizeThatFits(.unspecified).width }
+        let flexible = Set(columns.indices.filter { subviews[columns[$0]][DetailsMetaFlexibleKey.self] })
+        let arrangement = DetailsMetaArrangement.resolve(
+            ideals: ideals, width: width, divider: divider, stacked: stacked, flexible: flexible)
+        func height(_ column: Int, _ width: CGFloat) -> CGFloat {
+            subviews[columns[column]].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        }
+        var items: [Int: CGRect] = [:]
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        switch arrangement {
+        case .strip(let widths):
+            for (column, columnWidth) in widths.enumerated() {
+                if column > 0, dividers.indices.contains(column - 1) {
+                    items[dividers[column - 1]] = CGRect(x: x, y: 0, width: divider, height: 36)
+                    x += divider
+                }
+                let columnHeight = height(column, columnWidth)
+                items[columns[column]] = CGRect(x: x, y: 0, width: columnWidth, height: columnHeight)
+                x += columnWidth
+                y = max(y, columnHeight)
+            }
+        case .rows(let rows):
+            for (line, row) in rows.enumerated() {
+                if line > 0 { y += 10 }
+                // An item alone on its line takes the whole line when it needs more than half, or can use it.
+                let single = row.count == 1 && (stacked || flexible.contains(row[0]) || ideals[row[0]] > width / 2)
+                let cell = single ? width : width / 2
+                var rowHeight: CGFloat = 0
+                for (position, column) in row.enumerated() {
+                    let columnHeight = height(column, cell)
+                    items[columns[column]] = CGRect(x: CGFloat(position) * cell, y: y, width: cell, height: columnHeight)
+                    rowHeight = max(rowHeight, columnHeight)
+                }
+                y += rowHeight
+            }
+        }
+        return (items, y)
+    }
+}
+
+/// Content built in this view's own body, behind a type-erased view.
+///
+/// Not generic on purpose: the view around it then names only this type, not the content's, and the content's type is
+/// looked up, built and laid out on the stack only when SwiftUI evaluates this body, not inside the outer body. One
+/// generic type for the whole details page overflowed the main thread's 1 MB stack while opening it: the runtime
+/// demangled that type recursively on top of the page's own large stack-allocated values (2.7.3 on iOS 27.3).
+/// Keep the closure's `AnyView(...)` at the call site, so the content's type is only needed inside the closure.
+struct DetailsDeferredView: View {
+    let content: () -> AnyView
+
+    init(_ content: @escaping () -> AnyView) {
+        self.content = content
+    }
+
+    var body: some View { content() }
+}
+
 /// The information strip under the primary action: columns split by hairlines between two rules.
 struct DetailsMetaStripLayout<Content: View>: View {
     @ViewBuilder let content: () -> Content
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         // Top-aligned so a column without a detail line keeps its caption on the others' baseline.
-        HStack(alignment: .top, spacing: 0, content: content)
+        DetailsMetaArrangementLayout(stacked: typeSize.isAccessibilitySize) { content() }
+            .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .overlay(alignment: .top) { Divider() }
             .overlay(alignment: .bottom) { Divider() }
@@ -1936,39 +2278,174 @@ struct DetailsMetaStripLayout<Content: View>: View {
 }
 
 struct DetailsMetaDivider: View {
-    var body: some View { Divider().frame(height: 36) }
+    var body: some View {
+        Divider().frame(maxHeight: 36).layoutValue(key: DetailsMetaDividerKey.self, value: true)
+    }
 }
 
-/// [valueLines] lets a long value such as several authors wrap under its caption before it shrinks.
+/// Values are never shrunk; a value takes up to two lines (any number at accessibility sizes). [authors], when not
+/// empty, replace [value] with `DetailsAuthorsText`, which keeps to one line whatever the names. At accessibility
+/// sizes caption and value pair up on one line, or stack when they do not fit.
 struct DetailsMetaColumn<Detail: View>: View {
     let caption: LocalizedStringKey
     let value: String
     var opensList = false
-    var valueLines = 1
+    var authors: [String] = []
     @ViewBuilder let detail: () -> Detail
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(spacing: 3) {
-            HStack(spacing: 2) {
-                Text(caption)
-                if opensList {
-                    Image(systemName: "chevron.right").imageScale(.small).fontWeight(.semibold)
+        Group {
+            if typeSize.isAccessibilitySize {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 0) {
+                        captionLine
+                        Spacer(minLength: 12)
+                        VStack(alignment: .trailing, spacing: 3) { valueLine }
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        captionLine
+                        valueLine
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            } else {
+                VStack(spacing: 3) {
+                    captionLine
+                    valueLine
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
             }
-            .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 4)
+        .frame(minHeight: 44, alignment: .top)
+        .contentShape(.rect)
+    }
+
+    private var captionLine: some View {
+        HStack(spacing: 2) {
+            Text(caption)
+            if opensList {
+                Image(systemName: "chevron.right").imageScale(.small).fontWeight(.semibold)
+            }
+        }
+        .font(.caption2).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var valueLine: some View {
+        if authors.isEmpty {
             Text(verbatim: value)
                 .font(.headline)
-                .lineLimit(valueLines)
-                .multilineTextAlignment(.center)
-                .minimumScaleFactor(0.7)
-            detail()
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+        } else {
+            DetailsAuthorsText(authors: authors).font(.headline)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 4)
-        .contentShape(.rect)
+        detail()
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+    }
+}
+
+/// The forms a list of authors takes on one line, from the most complete: every name, then the first few names with
+/// the number of the others ("甲、乙 +3"). The last form is the one cut short when nothing fits: its leading name is
+/// truncated, never the count.
+enum DetailsAuthorsSummary {
+    struct Form: Hashable {
+        let names: String
+        /// The authors not named; shown as "+N".
+        let others: Int
+    }
+
+    static func forms(_ authors: [String], separator: String, leading: Int = 3) -> [Form] {
+        guard let first = authors.first else { return [] }
+        guard authors.count > 1 else { return [Form(names: first, others: 0)] }
+        let partial = stride(from: min(leading, authors.count - 1), through: 1, by: -1).map { count in
+            Form(names: authors.prefix(count).joined(separator: separator), others: authors.count - count)
+        }
+        return [Form(names: authors.joined(separator: separator), others: 0)] + partial
+    }
+
+    /// The authors whose searches the authors' menu offers directly: the first [limit] distinct names, in order.
+    static func menuAuthors(_ authors: [String], limit: Int = 5) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for author in authors where result.count < limit && seen.insert(author).inserted {
+            result.append(author)
+        }
+        return result
+    }
+}
+
+/// Authors on one line, in the longest form that fits the width given (see `DetailsAuthorsSummary`). Its ideal width
+/// is that of every name, or with [compact] that of the shortest form, for a row that should keep the authors beside
+/// other items. VoiceOver reads every name.
+struct DetailsAuthorsText: View {
+    let authors: [String]
+    var compact = false
+
+    var body: some View {
+        let separator = String(localized: "、")
+        let forms = DetailsAuthorsSummary.forms(authors, separator: separator)
+        let shown = compact ? Array(forms.suffix(1)) : forms
+        ViewThatFits(in: .horizontal) {
+            ForEach(shown, id: \.self) { form in
+                HStack(spacing: 4) {
+                    Text(verbatim: form.names)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if form.others > 0 {
+                        Text(verbatim: "+\(form.others)")
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: authors.joined(separator: separator)))
+    }
+}
+
+/// Every author in full, from the authors of a details page: the strip and the video header show them on one line.
+/// With [search], each name offers the source's own search and the search across all sources; [search] only records
+/// the choice, which the presenter runs once the sheet is dismissed.
+struct DetailsAuthorsSheet: View {
+    let authors: [String]
+    var search: ((_ author: String, _ allSources: Bool) -> Void)?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(authors.indices, id: \.self) { index in
+                let author = authors[index]
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(verbatim: author)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let search {
+                        // Borderless: only the icon opens the menu, the name stays free for selecting text.
+                        Menu {
+                            Button("在当前源搜索【\(author)】") { search(author, false); dismiss() }
+                            Button("在全部源搜索【\(author)】") { search(author, true); dismiss() }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(Text("搜索【\(author)】"))
+                    }
+                }
+            }
+            .accessibilityIdentifier("details.authors.list")
+            .navigationTitle(Text("作者（\(authors.count)）"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -1982,8 +2459,15 @@ struct DetailsSummaryView: View {
     @State private var heights = (folded: CGFloat(0), full: CGFloat(0))
     @AppStorage(TagFilterStore.warningsKey) private var tagWarnings = true
 
+    /// Sources can expose the same title as both a category and a tag; keep one chip per title.
+    private var uniqueTags: [String] {
+        var seen = Set<String>()
+        return tags.filter { seen.insert($0).inserted }
+    }
+
     var body: some View {
-        if !summary.isEmpty || !tags.isEmpty {
+        let shownTags = uniqueTags
+        if !summary.isEmpty || !shownTags.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 if showHeader {
                     Text("简介")
@@ -2025,9 +2509,9 @@ struct DetailsSummaryView: View {
                     }
                 }
 
-                if !tags.isEmpty {
+                if !shownTags.isEmpty {
                     FlowLayout(spacing: 6) {
-                        ForEach(tags, id: \.self) { tag in
+                        ForEach(Array(shownTags.enumerated()), id: \.offset) { _, tag in
                             // Android's sensitive-category highlight; a long press hides works with the tag.
                             let warned = tagWarnings && IosTags.shared.isWarned(title: tag)
                             Text(tag)
@@ -2293,14 +2777,14 @@ struct PageThumbnailCard: View {
             loadFailed = false
             do {
                 let img = try await ReaderDownloads.image(runtime: runtime, content: content, chapter: chapter, page: page, index: index, cropMargins: false)
+                guard !Task.isCancelled else { return }
                 PageThumbnailStore.shared.putImage(img, key: cacheKey)
                 self.image = img
                 self.isLoading = false
             } catch {
-                if !Task.isCancelled {
-                    self.isLoading = false
-                    self.loadFailed = true
-                }
+                guard !Task.isCancelled else { return }
+                self.isLoading = false
+                self.loadFailed = true
             }
         }
     }
@@ -2319,9 +2803,24 @@ struct ChapterThumbnailsView: View {
 
     @State private var selectedChapter: IosSourceChapter?
     @State private var pages: [IosSourcePage] = []
+    /// The chapter [pages] belong to, which trails [selectedChapter] until its pages start loading.
+    @State private var pagesChapter: IosSourceChapter?
     @State private var isLoading = false
     @State private var errorText: String?
-    @State private var taskToken = UUID()
+
+    /// A grid cell's identity: another chapter's page at the same position must not reuse its card and task.
+    private struct ThumbnailSlot: Identifiable {
+        let id: String
+        let index: Int
+        let page: IosSourcePage
+    }
+
+    private var thumbnailSlots: [ThumbnailSlot] {
+        let chapterID = pagesChapter?.id ?? ""
+        return pages.enumerated().map {
+            ThumbnailSlot(id: "\(chapterID)_\($0.offset)_\($0.element.url)", index: $0.offset, page: $0.element)
+        }
+    }
 
     private var currentChapterIndex: Int {
         guard let selected = selectedChapter else { return 0 }
@@ -2357,7 +2856,7 @@ struct ChapterThumbnailsView: View {
                         .padding(.horizontal, 24)
                     Button("重试") {
                         if let selected = selectedChapter {
-                            loadPages(for: selected)
+                            Task { await loadPages(for: selected) }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -2383,9 +2882,9 @@ struct ChapterThumbnailsView: View {
                         ],
                         spacing: 10
                     ) {
-                        ForEach(pages.indices, id: \.self) { index in
-                            let page = pages[index]
-                            if let chapter = selectedChapter {
+                        ForEach(thumbnailSlots) { slot in
+                            let index = slot.index
+                            if let chapter = pagesChapter {
                                 let isCurrent = currentReadingPage != nil
                                     ? (chapter.id == initialChapter?.id && index == currentReadingPage)
                                     : (resume?.chapterId == chapter.id && resume?.index == Int32(index))
@@ -2393,7 +2892,7 @@ struct ChapterThumbnailsView: View {
                                     runtime: runtime,
                                     content: details,
                                     chapter: chapter,
-                                    page: page,
+                                    page: slot.page,
                                     index: index,
                                     isCurrent: isCurrent,
                                     initialImage: chapter.id == initialChapter?.id ? memoryImages?[index] : nil,
@@ -2441,17 +2940,12 @@ struct ChapterThumbnailsView: View {
         }
         .onAppear {
             if selectedChapter == nil {
-                let initial = initialChapter ?? chapters.first
-                selectedChapter = initial
-                if let initial {
-                    loadPages(for: initial)
-                }
+                selectedChapter = initialChapter ?? chapters.first
             }
         }
-        .onChange(of: selectedChapter?.id) { _, _ in
-            if let chapter = selectedChapter {
-                loadPages(for: chapter)
-            }
+        .task(id: selectedChapter?.id) {
+            guard let chapter = selectedChapter else { return }
+            await loadPages(for: chapter)
         }
     }
 
@@ -2520,29 +3014,28 @@ struct ChapterThumbnailsView: View {
         selectedChapter = chapters[nextIndex]
     }
 
-    private func loadPages(for chapter: IosSourceChapter) {
+    private func loadPages(for chapter: IosSourceChapter) async {
+        guard !Task.isCancelled, selectedChapter?.id == chapter.id else { return }
         if let initialChapter, chapter.id == initialChapter.id, let initialPages, !initialPages.isEmpty {
             self.pages = initialPages
+            self.pagesChapter = chapter
             self.isLoading = false
             self.errorText = nil
             return
         }
-        let token = UUID()
-        taskToken = token
         isLoading = true
         errorText = nil
         pages = []
-        Task {
-            do {
-                let result = try await ReaderDownloads.pages(runtime: runtime, content: details, chapter: chapter)
-                guard taskToken == token else { return }
-                self.pages = result
-                self.isLoading = false
-            } catch {
-                guard taskToken == token else { return }
-                self.errorText = SourceErrorText.describe(error)
-                self.isLoading = false
-            }
+        do {
+            let result = try await ReaderDownloads.pages(runtime: runtime, content: details, chapter: chapter)
+            guard !Task.isCancelled, selectedChapter?.id == chapter.id else { return }
+            self.pages = result
+            self.pagesChapter = chapter
+            self.isLoading = false
+        } catch {
+            guard !Task.isCancelled, selectedChapter?.id == chapter.id else { return }
+            self.errorText = SourceErrorText.describe(error)
+            self.isLoading = false
         }
     }
 }

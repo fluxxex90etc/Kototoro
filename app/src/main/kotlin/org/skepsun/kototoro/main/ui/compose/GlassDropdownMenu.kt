@@ -16,7 +16,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import org.skepsun.kototoro.core.ui.glass.LocalGlassPrefs
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
@@ -61,6 +65,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.MaterialTheme
 import kotlin.math.roundToInt
 import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.CachedGlassShape
+import org.skepsun.kototoro.core.ui.glass.dismissOnGlassCornerTap
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
@@ -73,6 +79,7 @@ import org.skepsun.kototoro.core.ui.glass.GlassDefaults
 import org.skepsun.kototoro.core.ui.glass.GlassComponentRole
 import org.skepsun.kototoro.core.ui.glass.GlassStyle
 import org.skepsun.kototoro.core.ui.glass.GlassSurface
+import org.skepsun.kototoro.core.ui.glass.autoCompositingBackdrop
 import org.skepsun.kototoro.core.ui.compose.LocalLiquidGlassBackdrop
 
 @Stable
@@ -86,6 +93,9 @@ internal val LocalRootGlassMenuHost = staticCompositionLocalOf<RootGlassMenuHost
 // buttons behind it legible between the menu's own rows, so the defaults stay on the dense side.
 private const val DefaultMenuSurfaceAlpha = 0.62f
 private val DefaultMenuBlurRadius = 16.dp
+private val DefaultMenuGlassShape = CachedGlassShape(RoundedRectangle(20.dp))
+
+internal fun menuPanelBackdrop(base: Backdrop): Backdrop = autoCompositingBackdrop(base)
 
 /** Shared frosted glass plate parameters used by full-control filter panels (Favourites & Search). */
 internal val FilterPanelGlassBlurRadius = DefaultMenuBlurRadius
@@ -114,6 +124,7 @@ internal data class RootGlassMenuRequest(
     // the screen (the navigation rail) - on a remote that means losing your place in the top bar.
     // Anchors that care pass their requester and get the ring back when the menu closes.
     val anchorFocusRequester: FocusRequester? = null,
+    val openBesideAnchor: Boolean = false,
 )
 
 @Composable
@@ -122,6 +133,8 @@ internal fun RootGlassMenuOverlay(
     modifier: Modifier = Modifier,
 ) {
     val request = host.request ?: return
+    val prefs = LocalGlassPrefs.current
+    val useBlur = prefs?.isGlassEffectEnabled != false && prefs?.isReducedVisualEffectsEnabled != true
     val dismissClick: () -> Unit = {
         host.request = null
         request.onDismissRequest()
@@ -160,6 +173,8 @@ internal fun RootGlassMenuOverlay(
             anchorBounds = request.anchorBounds,
             gapPx = menuGapPx,
             openAboveAnchor = request.openAboveAnchor,
+            openBesideAnchor = request.openBesideAnchor,
+            rtl = LocalLayoutDirection.current == LayoutDirection.Rtl,
             edgeInsetPx = if (isTvPresentation) {
                 with(density) { TV_MENU_EDGE_INSET_DP.dp.roundToPx() }
             } else {
@@ -188,7 +203,7 @@ internal fun RootGlassMenuOverlay(
                 if (w > 0 && h > 0) {
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(x, y) }
+                            .align(AbsoluteAlignment.TopLeft).absoluteOffset { IntOffset(x, y) }
                             .width(with(density) { w.toDp() })
                             .height(with(density) { h.toDp() })
                             .then(scrimModifier),
@@ -208,9 +223,13 @@ internal fun RootGlassMenuOverlay(
                     .then(scrimModifier),
             )
         }
+        val menuBackdrop = remember(request.backdrop) { menuPanelBackdrop(request.backdrop) }
+        val borderColor = Color.White.copy(alpha = 0.22f)
+        val basePlateColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = FilterPanelGlassBaseAlpha)
         Box(
             modifier = Modifier
-                .offset { menuOffset }
+                .align(AbsoluteAlignment.TopLeft)
+                .absoluteOffset { menuOffset }
                 .alpha(if (measuredMenuWidthPx > 0 && measuredMenuHeightPx > 0) 1f else 0f)
                 // The menu is composed after the key press that opened it, so a single request
                 // misses it; this keeps asking until the first item holds the focus, and starts
@@ -225,25 +244,45 @@ internal fun RootGlassMenuOverlay(
                     measuredMenuWidthPx = it.size.width
                     measuredMenuHeightPx = it.size.height
                 }
-                .background(
-                    MaterialTheme.colorScheme.surfaceContainer.copy(alpha = FilterPanelGlassBaseAlpha),
-                    request.shape,
+                .then(
+                    if (useBlur && request.shape is CachedGlassShape) {
+                        Modifier.dismissOnGlassCornerTap(request.shape, dismissClick)
+                    } else Modifier,
                 )
-                .drawBackdrop(
-                    backdrop = request.backdrop,
-                    shape = { request.shape },
-                    effects = {
-                        vibrancy()
-                        blur(request.blurRadius.toPx())
+                .then(
+                    if (!useBlur) {
+                        Modifier
+                            .background(basePlateColor, request.shape)
+                            .background(surfaceColor, request.shape)
+                            .border(1.dp, borderColor, request.shape)
+                    } else {
+                        Modifier
+                            .drawBackdrop(
+                                backdrop = menuBackdrop,
+                                shape = { request.shape },
+                                effects = {
+                                    vibrancy()
+                                    blur(request.blurRadius.toPx())
+                                },
+                                // Menus are passive floating containers (not a press target
+                                // themselves); like sheets they render without any highlight.
+                                highlight = null,
+                                onDrawBehind = {
+                                    drawRect(basePlateColor)
+                                },
+                                onDrawSurface = {
+                                    drawRect(surfaceColor.copy(alpha = request.surfaceAlpha))
+                                },
+                            )
+                            .then(
+                                if (request.shape is CachedGlassShape) {
+                                    request.shape.foreground(borderColor)
+                                } else {
+                                    Modifier.border(1.dp, borderColor, request.shape)
+                                },
+                            )
                     },
-                    // Menus are passive floating containers (not a press target
-                    // themselves); like sheets they render without any highlight.
-                    highlight = null,
-                    onDrawSurface = {
-                        drawRect(surfaceColor.copy(alpha = request.surfaceAlpha))
-                    },
-                )
-                .border(1.dp, Color.White.copy(alpha = 0.22f), request.shape),
+                ),
         ) {
             CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
                 CompactMenuContent(request.scrollState, request.content)
@@ -274,17 +313,24 @@ internal fun calculateRootGlassMenuOffset(
     gapPx: Int,
     openAboveAnchor: Boolean,
     edgeInsetPx: Int = 0,
+    openBesideAnchor: Boolean = false,
+    rtl: Boolean = false,
 ): IntOffset {
     // A television cuts roughly 5% off each edge as overscan, so a menu pinned to x = 0 or to the
     // right edge loses its plate border and the end of its labels. Keep the whole panel between the
     // insets instead; off TV the inset is zero and this is the old clamp.
     val maxX = (rootSize.width - menuSize.width - edgeInsetPx).coerceAtLeast(0)
     val minX = edgeInsetPx.coerceAtMost(maxX)
-    val x = (anchorBounds.right.toInt() - menuSize.width).coerceIn(minX, maxX)
-    val preferredY = if (openAboveAnchor) {
-        anchorBounds.top.toInt() - menuSize.height - gapPx
-    } else {
-        anchorBounds.bottom.toInt() + gapPx
+    val x = when {
+        !openBesideAnchor && rtl -> anchorBounds.left.toInt()
+        !openBesideAnchor -> anchorBounds.right.toInt() - menuSize.width
+        anchorBounds.center.x < rootSize.width / 2 -> anchorBounds.right.toInt() + gapPx
+        else -> anchorBounds.left.toInt() - menuSize.width - gapPx
+    }.coerceIn(minX, maxX)
+    val preferredY = when {
+        openBesideAnchor -> anchorBounds.center.y.toInt() - menuSize.height / 2
+        openAboveAnchor -> anchorBounds.top.toInt() - menuSize.height - gapPx
+        else -> anchorBounds.bottom.toInt() + gapPx
     }
     val maxY = (rootSize.height - menuSize.height - edgeInsetPx).coerceAtLeast(0)
     val minY = edgeInsetPx.coerceAtMost(maxY)
@@ -303,11 +349,12 @@ fun GlassDropdownMenu(
     anchorTapThrough: Boolean = false,
     anchorBounds: Rect? = null,
     openAboveAnchor: Boolean = false,
-    shape: Shape = RoundedRectangle(20.dp),
+    shape: Shape = DefaultMenuGlassShape,
     style: GlassStyle = GlassDefaults.prominentStyle(),
     anchorFocusRequester: FocusRequester? = null,
     surfaceAlpha: Float = DefaultMenuSurfaceAlpha,
     blurRadius: Dp = DefaultMenuBlurRadius,
+    openBesideAnchor: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scrollState = rememberScrollState()
@@ -348,6 +395,7 @@ fun GlassDropdownMenu(
                 anchorBounds = anchorBounds!!,
                 shape = shape,
                 openAboveAnchor = openAboveAnchor,
+                openBesideAnchor = openBesideAnchor,
                 scrollState = scrollState,
                 onDismissRequest = onDismissRequest,
                 content = content,

@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
@@ -40,6 +41,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -60,7 +62,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
@@ -194,7 +195,7 @@ fun KototoroBottomNav(
     val isIosStyle = LocalInterfaceStyle.current == InterfaceStyle.IOS
     // Full-width floating navigation bar: the AndroidLiquidGlass LiquidBottomTabs
     // layout spans the full screen width with evenly weighted tabs. It is now an
-    // independent toggle (default off) that combines with either label
+    // independent toggle (on for fresh installs) that combines with either label
     // arrangement instead of being the implicit look of a "full-width capsule
     // indicator" flag.
     val useFullWidthIndicator = prefs.isNavFullWidth
@@ -578,7 +579,7 @@ fun KototoroBottomNav(
                         onItemSelected = onItemSelected,
                         onItemReselected = onItemReselected,
                         barStyle = navContainerStyle,
-                        barShape = RoundedRectangle(28.dp),
+                        barShape = FloatingNavBarShape,
                         modifier = Modifier
                             .wrapContentWidth()
                             .height(currentExplicitHeight),
@@ -598,7 +599,7 @@ fun KototoroBottomNav(
             MainNavBottomContainer(
                 modifier = Modifier.weight(1f),
                 style = navContainerStyle,
-                shape = RoundedRectangle(0.dp),
+                shape = RectangleShape,
             ) {
                 NavigationBar(
                     containerColor = Color.Transparent,
@@ -684,24 +685,25 @@ private fun MainNavBottomContainer(
     )
 }
 
+private val FloatingNavBarShape = RoundedRectangle(28.dp)
+private val NavIndicatorCapsuleShape = Capsule()
+
 @Composable
 private fun rememberBottomNavShellBackdrop(
-    pressProgress: Float,
+    pressProgress: () -> Float,
     indicatorOffset: IntOffset,
     indicatorSize: IntSize,
 ): LayerBackdrop {
-    val progress by rememberUpdatedState(pressProgress)
+    val latestPressProgress by rememberUpdatedState(pressProgress)
     val indicatorCenter by rememberUpdatedState(
         Offset(indicatorOffset.x + indicatorSize.width / 2f, indicatorOffset.y + indicatorSize.height / 2f),
     )
     val drawShell: ContentDrawScope.() -> Unit = remember {
         capture@{
             // Use the catalog's 8dp height difference to set a uniform scale around the lens.
-            val inset = 8.dp.toPx() * progress.coerceIn(0f, 1f)
+            val inset = 8.dp.toPx() * latestPressProgress().coerceIn(0f, 1f)
             val shellScale = 1f - (inset / size.height.coerceAtLeast(1f)).coerceAtMost(1f)
-            val center = indicatorCenter
-            val pivot = if (layoutDirection == LayoutDirection.Rtl) center.copy(x = size.width - center.x) else center
-            scale(scaleX = shellScale, scaleY = shellScale, pivot = pivot) { this@capture.drawContent() }
+            scale(scaleX = shellScale, scaleY = shellScale, pivot = indicatorCenter) { this@capture.drawContent() }
         }
     }
     return rememberLayerBackdrop(onDraw = drawShell)
@@ -1100,8 +1102,14 @@ private fun FloatingBottomNavRow(
         snapOnContainerResize = snapIndicatorOnResize,
         labelPrefix = "bottomNavGlassPill",
     )
-    val pillEffectProgress = maxOf(pillSelectPulse.value, pillPressProgress.value)
-    val navigationShellBackdrop = rememberBottomNavShellBackdrop(pillEffectProgress, indicatorOffset, indicatorSize)
+    val pillEffectProgressProvider = remember(pillSelectPulse, pillPressProgress) {
+        { maxOf(pillSelectPulse.value, pillPressProgress.value) }
+    }
+    val navigationShellBackdrop = rememberBottomNavShellBackdrop(
+        pressProgress = pillEffectProgressProvider,
+        indicatorOffset = indicatorOffset,
+        indicatorSize = indicatorSize,
+    )
     val navigationContentBackdrop = rememberLayerBackdrop()
     val indicatorBackdrop = if (useSharedLiquidGlassPill && backdrop != null &&
         currentGlassSurfaceRoute(backdrop, GlassComponentRole.BottomBar) == GlassSurfaceRoute.Live
@@ -1125,11 +1133,11 @@ private fun FloatingBottomNavRow(
             shellBackdrop = navigationShellBackdrop.takeIf { indicatorBackdrop != null },
         ) {}
         if (useSharedLiquidGlassPill && targetIndicatorSize != IntSize.Zero) {
-            val indicatorShape = Capsule()
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .offset { indicatorOffset }
+                    // positionInRoot and pointer input are both relative to the physical left edge.
+                    .align(AbsoluteAlignment.TopLeft)
+                    .absoluteOffset { indicatorOffset }
                     .size(
                         width = with(density) { indicatorSize.width.toDp() },
                         height = with(density) { indicatorSize.height.toDp() },
@@ -1139,11 +1147,11 @@ private fun FloatingBottomNavRow(
                     }
                     .zIndex(2f)
                     .mainNavBackdrop(
-                        shape = indicatorShape,
+                        shape = NavIndicatorCapsuleShape,
                         enabled = indicatorBackdrop != null,
                         backdrop = indicatorBackdrop,
                         selectionTint = pillSelectionTint,
-                        pressProgress = { pillEffectProgress },
+                        pressProgress = pillEffectProgressProvider,
                         magnifyScale = pillMagnifyScale,
                     ),
             )
@@ -1535,8 +1543,14 @@ private fun FullWidthFloatingBottomNavRow(
         snapOnContainerResize = snapIndicatorOnResize,
         labelPrefix = "bottomNavFullWidthGlassPill",
     )
-    val pillEffectProgress = maxOf(pillSelectPulse.value, pillPressProgress.value)
-    val navigationShellBackdrop = rememberBottomNavShellBackdrop(pillEffectProgress, indicatorOffset, indicatorSize)
+    val pillEffectProgressProvider = remember(pillSelectPulse, pillPressProgress) {
+        { maxOf(pillSelectPulse.value, pillPressProgress.value) }
+    }
+    val navigationShellBackdrop = rememberBottomNavShellBackdrop(
+        pressProgress = pillEffectProgressProvider,
+        indicatorOffset = indicatorOffset,
+        indicatorSize = indicatorSize,
+    )
     val navigationContentBackdrop = rememberLayerBackdrop()
     val indicatorBackdrop = if (capsuleEnabled && backdrop != null &&
         currentGlassSurfaceRoute(backdrop, GlassComponentRole.BottomBar) == GlassSurfaceRoute.Live
@@ -1561,8 +1575,9 @@ private fun FullWidthFloatingBottomNavRow(
         if (capsuleEnabled && targetIndicatorSize != IntSize.Zero) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .offset { indicatorOffset }
+                    // positionInRoot and pointer input are both relative to the physical left edge.
+                    .align(AbsoluteAlignment.TopLeft)
+                    .absoluteOffset { indicatorOffset }
                     .size(
                         width = with(density) { indicatorSize.width.toDp() },
                         height = with(density) { indicatorSize.height.toDp() },
@@ -1572,11 +1587,11 @@ private fun FullWidthFloatingBottomNavRow(
                     }
                     .zIndex(2f)
                     .mainNavBackdrop(
-                        shape = Capsule(),
+                        shape = NavIndicatorCapsuleShape,
                         enabled = indicatorBackdrop != null,
                         backdrop = indicatorBackdrop,
                         selectionTint = pillSelectionTint,
-                        pressProgress = { pillEffectProgress },
+                        pressProgress = pillEffectProgressProvider,
                         magnifyScale = pillMagnifyScale,
                     ),
             )

@@ -2585,6 +2585,11 @@
     <string name="video_download_size_unknown">大小未知</string>
     <string name="video_download_size_estimated">預估大小：%1$s</string>
     <string name="video_download_external_subtitles">下載外掛字幕</string>
+    <string name="external_download">外部應用程式</string>
+    <string name="external_download_note">外部應用程式：只分享影片連結、標題和檔案名稱，不會傳出 Cookie 或登入資訊；字幕和下載進度不在此處管理。</string>
+    <string name="external_download_fallback">沒有應用程式能安全接收此影片串流，已改用內建下載器。</string>
+    <string name="external_download_preferred">首選外部下載器</string>
+    <string name="external_download_preferred_summary">下載單集時點「外部應用程式」會開啟它；預設仍使用內建下載器。</string>
     <string name="video_quality_line">線路%1$d</string>
     <string name="video_reload">重載</string>
     <string name="video_renderer_auto">自動（GPU）</string>
@@ -2611,6 +2616,13 @@
     <string name="video_subtitle_off">關閉</string>
     <string name="video_subtitle_embedded">內嵌字幕</string>
     <string name="video_subtitle_external">外掛字幕</string>
+    <string name="video_subtitle_local">本機檔案</string>
+    <string name="video_subtitle_local_fallback">本機字幕</string>
+    <string name="video_subtitle_pick_local">選擇本機字幕檔案</string>
+    <string name="video_subtitle_local_torrent_unsupported">種子播放不支援選擇本機字幕</string>
+    <string name="video_subtitle_file_unreadable">無法讀取所選字幕檔案</string>
+    <string name="video_subtitle_file_empty">所選字幕檔案為空</string>
+    <string name="video_subtitle_unsupported_file">不支援的字幕檔案，請選擇 .vtt 或 .srt 檔案</string>
     <string name="video_subtitle_track">字幕軌道</string>
     <string name="video_super_resolution">超分辨率</string>
     <string name="video_super_resolution_advanced">高級</string>
@@ -4072,6 +4084,8 @@
     <string name="migration_migrating">正在換源…</string>
     <string name="migration_run_in_background">在背景繼續</string>
     <string name="migration_result">完成：成功 %1$d，失敗 %2$d</string>
+    <string name="migration_follow_up_warning">%1$d 項本地遷移已完成，但追蹤服務或更新重新整理失敗。無需重新遷移。</string>
+    <string name="migration_follow_up_failed">遷移已完成，但追蹤服務或更新重新整理失敗，無需重新遷移。</string>
     <string name="migration_exit_title">放棄這次換源？</string>
     <string name="migration_exit_message">匹配結果將會丟失。</string>
     <string name="migration_abandon">放棄</string>
@@ -4786,4 +4800,68 @@
     <string name="details_anilist_episode_unavailable">須綁定已完結的 追蹤網站 TV 動畫，且分集數一致。未變更。</string>
     <string name="tracker_two_way_progress_experimental">雙向同步追蹤進度（實驗）</string>
     <string name="tracker_two_way_progress_experimental_summary">開啟後，可在作品的追蹤面板手動比較並同步進度。不會在背景自動同步。</string>
+    <string name="selection_clear_all">清除選取</string>
+    <string name="selection_favourite">收藏</string>
+    <string name="selection_loaded">已載入 %1$d 項</string>
+    <string name="selection_start">選取</string>
+    <string name="selection_review">檢視</string>
+    <string name="selection_review_description">檢視已選作品</string>
+    <string name="selection_review_hint">輕點封面取消選取</string>
+    <string name="selection_deselect">取消選取%1$s</string>
+    <plurals name="selection_count">
+        <item quantity="one">已選 %1$d 項</item>
+        <item quantity="other">已選 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_categories_changed">
+        <item quantity="other">已更新 %1$d 部作品的收藏分類</item>
+    </plurals>
+    <plurals name="selection_added">
+        <item quantity="one">已將 %1$d 項加入%2$s</item>
+        <item quantity="other">已將 %1$d 項加入%2$s</item>
+    </plurals>
+    <plurals name="selection_removed">
+        <item quantity="one">已從收藏移除 %1$d 項</item>
+        <item quantity="other">已從收藏移除 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_removed_category">
+        <item quantity="one">已從%2$s移除 %1$d 項</item>
+        <item quantity="other">已從%2$s移除 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_pinned">
+        <item quantity="one">已置頂 %1$d 項</item>
+        <item quantity="other">已置頂 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_unpinned">
+        <item quantity="one">已取消置頂 %1$d 項</item>
+        <item quantity="other">已取消置頂 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_moved">
+        <item quantity="one">已移動 %1$d 項</item>
+        <item quantity="other">已移動 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_completed">
+        <item quantity="one">已將 %1$d 項標記為已讀</item>
+        <item quantity="other">已將 %1$d 項標記為已讀</item>
+    </plurals>
+    <plurals name="selection_history">
+        <item quantity="one">已從歷史記錄移除 %1$d 項</item>
+        <item quantity="other">已從歷史記錄移除 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_deleted">
+        <item quantity="one">已刪除 %1$d 項</item>
+        <item quantity="other">已刪除 %1$d 項</item>
+    </plurals>
+    <plurals name="selection_updates">
+        <item quantity="one">已清除 %1$d 項更新</item>
+        <item quantity="other">已清除 %1$d 項更新</item>
+    </plurals>
+    <string name="tracker_title_language">追蹤網站標題語言</string>
+    <string name="tracker_title_desktop_summary">僅用於追蹤網站綁定預覽。沒有對應譯名時顯示網站預設標題。</string>
+    <string name="tracker_title_fallback">沒有對應譯名時顯示站點預設標題。</string>
+    <string name="tracker_title_default">網站預設</string>
+    <string name="tracker_title_system">跟隨應用程式語言</string>
+    <string name="tracker_title_en">英文</string>
+    <string name="tracker_title_native">原文</string>
+    <string name="tracker_title_romaji">羅馬字</string>
+    <string name="tracker_title_zh">中文</string>
 </resources>

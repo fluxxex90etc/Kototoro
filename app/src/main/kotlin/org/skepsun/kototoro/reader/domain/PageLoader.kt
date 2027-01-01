@@ -119,6 +119,10 @@ class PageLoader @Inject constructor(
     )
 
     private val tasks = LongSparseArray<PageTaskRecord>()
+    // Per-page render version incremented on every completed translation render, guarded by [tasks].
+    private val renderVersions = LongSparseArray<Long>()
+    // Display changes should not resolve a fresh signed URL while the original file is still available.
+    private val originalFiles = androidx.collection.LruCache<Long, Uri>(128)
     private val downloadPermits = PriorityPermitPool(settings.readerThreads)
     private val convertLock = Mutex()
     private val prefetchLock = Mutex()
@@ -146,6 +150,7 @@ class PageLoader @Inject constructor(
         val identityTask: ProgressDeferred<PageUriIdentity, Float>,
         val uriTask: Lazy<ProgressDeferred<Uri, Float>>,
         val translationWorkSignature: String,
+        val renderVersion: Long,
         val ticket: PriorityPermitPool.Ticket,
         val isPrefetch: Boolean,
         val consumers: AtomicInteger,
@@ -190,7 +195,9 @@ class PageLoader @Inject constructor(
                 prefetchQueue.clear()
                 for (page in pages.asReversed()) {
                     val contentPage = page.toContentPage()
-                    if (synchronized(tasks) { tasks.containsKey(contentPage.taskKey()) }) {
+                    val taskKey = contentPage.taskKey()
+                    val signature = currentTaskSignature()
+                    if (synchronized(tasks) { tasks[taskKey]?.let { canReuseTask(it, taskKey, signature) } == true }) {
                         continue
                     }
                     prefetchQueue.offerFirst(contentPage)
@@ -218,6 +225,23 @@ class PageLoader @Inject constructor(
         }
     }
 
+    private fun canReuseTask(
+        record: PageTaskRecord,
+        taskKey: Long,
+        currentSignature: String,
+    ): Boolean = record.translationWorkSignature == currentSignature &&
+        record.renderVersion == (renderVersions[taskKey] ?: 0L) &&
+        record.identityTask.isValid()
+
+    private fun onPageTranslationRendered(taskKey: Long, expectedRecord: PageTaskRecord?) {
+        synchronized(tasks) {
+            // Bump render version even when expectedRecord is null or replaced so a concurrent task that
+            // captured the original URI while translation was in flight is never reused afterwards.
+            renderVersions.put(taskKey, (renderVersions[taskKey] ?: 0L) + 1L)
+            removeTaskIfMatches(tasks, taskKey, expectedRecord)
+        }
+    }
+
     fun loadPageIdentityAsync(
         page: ContentPage,
         force: Boolean,
@@ -230,9 +254,7 @@ class PageLoader @Inject constructor(
             if (force) {
                 existing?.cancel()
             } else {
-                val record = existing
-                    ?.takeIf { it.translationWorkSignature == currentSignature }
-                    ?.takeIf { it.identityTask.isValid() }
+                val record = existing?.takeIf { canReuseTask(it, taskKey, currentSignature) }
                 if (record?.identityTask?.isCancelled == false) {
                     record.consumers.incrementAndGet()
                     downloadPermits.promote(record.ticket, LOAD_PRIORITY_VISIBLE)
@@ -265,9 +287,7 @@ class PageLoader @Inject constructor(
             if (force) {
                 existing?.cancel()
             } else {
-                val record = existing
-                    ?.takeIf { it.translationWorkSignature == currentSignature }
-                    ?.takeIf { it.identityTask.isValid() }
+                val record = existing?.takeIf { canReuseTask(it, taskKey, currentSignature) }
                 if (record?.identityTask?.isCancelled == false) {
                     record.consumers.incrementAndGet()
                     downloadPermits.promote(record.ticket, LOAD_PRIORITY_VISIBLE)
@@ -323,6 +343,23 @@ class PageLoader @Inject constructor(
                 tasks.remove(taskKey)
             }
         }
+    }
+
+    /** Process one page at a time, keeping its current image visible until the replacement is ready. */
+    suspend fun retranslate(page: ContentPage) = coroutineScope {
+        val taskKey = page.taskKey()
+        val expectedRecord = synchronized(tasks) { tasks[taskKey] }
+        enhancementController.scheduleTranslation(
+            page = page,
+            scope = this,
+            forceRefresh = true,
+            source = {
+                val original = loadOriginalPage(page, force = false)
+                if (original.isZipUri() || original.isContentZipUri()) convertBimap(original) else original
+            },
+        ) {
+            onPageTranslationRendered(taskKey, expectedRecord)
+        }?.join()
     }
 
     /** Loads the cached source image without reader translation or super-resolution stages. */
@@ -486,6 +523,9 @@ class PageLoader @Inject constructor(
         error.printStackTraceDebug()
     }.getOrNull()
 
+    /** Probe only the known URL. Resolving an opaque source page can itself make a network request. */
+    internal suspend fun cachedPageUri(url: String): Uri? = cache[url]?.toUri()
+
     suspend fun getPageUrl(page: ContentPage): String {
         val uri = page.url.toUri()
         if (
@@ -503,6 +543,8 @@ class PageLoader @Inject constructor(
         prefetchLock.withLock { prefetchQueue.clear() }
         synchronized(tasks) {
             tasks.clear()
+            renderVersions.clear()
+            originalFiles.evictAll()
         }
         enhancementController.cancelAllTranslationTasks()
         // Cancel and join every in-flight load before releasing the engines: releasing under a running
@@ -538,7 +580,7 @@ class PageLoader @Inject constructor(
                     val taskKey = page.taskKey()
                     val signature = currentTaskSignature()
                     val existing = tasks[taskKey]
-                    if (existing?.translationWorkSignature == signature && existing.identityTask.isValid()) {
+                    if (existing != null && canReuseTask(existing, taskKey, signature)) {
                         return@synchronized
                     }
                     tasks[taskKey] = createPageTask(
@@ -591,6 +633,7 @@ class PageLoader @Inject constructor(
             identityTask = identityTask,
             uriTask = uriTask,
             translationWorkSignature = translationWorkSignature,
+            renderVersion = renderVersions[page.taskKey()] ?: 0L,
             ticket = ticket,
             isPrefetch = isPrefetch,
             consumers = AtomicInteger(initialConsumers),
@@ -670,15 +713,15 @@ class PageLoader @Inject constructor(
         )
 
         if (preparedPage.shouldScheduleTranslation) {
+            val taskKey = page.taskKey()
+            val expectedRecord = synchronized(tasks) { tasks[taskKey] }
             Log.d("ReaderTranslate", "PageLoader debug: scheduling translation for page=${page.id} (show=${settings.isReaderTranslationShowTranslated})")
             enhancementController.scheduleTranslation(
                 page = page,
-                sourceUri = preparedPage.translationSourceUri,
+                source = { preparedPage.translationSourceUri },
                 scope = loaderScope,
             ) {
-                synchronized(tasks) {
-                    tasks.remove(page.taskKey())
-                }
+                onPageTranslationRendered(taskKey, expectedRecord)
             }
         }
         return identity
@@ -692,6 +735,12 @@ class PageLoader @Inject constructor(
         pageUrlOverride: String?,
         ticket: PriorityPermitPool.Ticket,
     ): Uri {
+        val key = page.taskKey()
+        if (skipCache || pageUrlOverride != null) {
+            originalFiles.remove(key)
+        } else {
+            originalFiles[key]?.takeIf { it.isExistingNonEmptyTarget() }?.let { return it }
+        }
         if (isPrefetch) {
             downloadSlowdownDispatcher.delay(page.source)
         }
@@ -791,6 +840,7 @@ class PageLoader @Inject constructor(
                         }
                     }
                 }
+                if (sourceUri.isFileUri() && pageUrlOverride == null) originalFiles.put(key, sourceUri)
                 sourceUri
             }
         } finally {
@@ -917,3 +967,20 @@ internal fun isPageIdentityDisplayValid(
     identity: PageLoader.PageUriIdentity,
     targetAvailable: (Uri) -> Boolean,
 ): Boolean = targetAvailable(identity.displayUri)
+
+/**
+ * Removes [taskKey] from [tasks] only if it still holds the [expected] entry captured when translation started.
+ * Prevents a stale `onRendered` callback (invoked outside `translationLock`) from deleting a newer task record.
+ */
+internal fun <T : Any> removeTaskIfMatches(
+    tasks: LongSparseArray<T>,
+    taskKey: Long,
+    expected: T?,
+): Boolean = synchronized(tasks) {
+    if (expected != null && tasks[taskKey] === expected) {
+        tasks.remove(taskKey)
+        true
+    } else {
+        false
+    }
+}

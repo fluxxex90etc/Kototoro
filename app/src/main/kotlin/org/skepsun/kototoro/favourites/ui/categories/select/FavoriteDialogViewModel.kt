@@ -3,11 +3,14 @@ package org.skepsun.kototoro.favourites.ui.categories.select
 import androidx.collection.MutableLongObjectMap
 import androidx.collection.MutableLongSet
 import android.content.Context
-import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.google.android.material.checkbox.MaterialCheckBox
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.skepsun.kototoro.favourites.domain.FavouriteSelectionChange
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -19,8 +22,6 @@ import kotlinx.coroutines.plus
 import org.skepsun.kototoro.R
 import org.skepsun.kototoro.core.model.FavouriteCategory
 import org.skepsun.kototoro.core.model.ids
-import org.skepsun.kototoro.core.model.parcelable.ParcelableContent
-import org.skepsun.kototoro.core.nav.AppRouter
 import org.skepsun.kototoro.core.parser.ContentDataRepository
 import org.skepsun.kototoro.core.prefs.AppSettings
 import org.skepsun.kototoro.core.prefs.observeAsFlow
@@ -39,7 +40,6 @@ import javax.inject.Inject
 
 @HiltViewModel
 class FavoriteDialogViewModel @Inject constructor(
-    savedStateHandle: SavedStateHandle,
     private val favouritesRepository: FavouritesRepository,
     private val contentDataRepository: ContentDataRepository,
     settings: AppSettings,
@@ -48,11 +48,8 @@ class FavoriteDialogViewModel @Inject constructor(
     @LocalizedAppContext private val context: Context,
 ) : BaseViewModel() {
 
-    private val initialManga = savedStateHandle.get<List<ParcelableContent>>(AppRouter.KEY_MANGA_LIST)?.map { it.manga }.orEmpty()
-    private val initialMangaIds = savedStateHandle.get<LongArray>(AppRouter.KEY_ID)?.toList().orEmpty()
-    private val mangaState = MutableStateFlow(
-        initialManga,
-    )
+    // Filled by initialize(): the dialog shares the host Activity's extras, whose "id" is not a content list.
+    private val mangaState = MutableStateFlow(emptyList<Content>())
 
     /** Categories hidden by the Space the dialog was opened from; empty outside a Space. */
     private val hiddenCategoryIds: Flow<Set<Long>> = spaceBrowseScope.currentSpaceId?.let {
@@ -69,14 +66,13 @@ class FavoriteDialogViewModel @Inject constructor(
         val hasHiddenCategories: Boolean = false,
     )
 
-    private val refreshTrigger = MutableStateFlow(Any())
     val content = mangaState.flatMapLatest { currentManga ->
         if (currentManga.isEmpty()) {
             flowOf(FavoriteDialogContent())
         } else {
             combine(
                 favouritesRepository.observeCategories(),
-                refreshTrigger,
+                contentDataRepository.observeFavoritesTrigger(emitInitialState = true),
                 hiddenCategoryIds,
                 showAllCategories,
                 settings.observeAsFlow(AppSettings.KEY_TRACKER_ENABLED) { isTrackerEnabled },
@@ -91,21 +87,13 @@ class FavoriteDialogViewModel @Inject constructor(
             }
         }
     }.withErrorHandling()
-        .stateIn(viewModelScope + Dispatchers.Default, SharingStarted.Eagerly, FavoriteDialogContent())
-
-    init {
-        launchJob(Dispatchers.Default) {
-            if (initialMangaIds.isEmpty()) return@launchJob
-            val resolved = initialMangaIds.mapNotNull { id ->
-                contentDataRepository.findContentById(id, withChapters = false)
-                    ?: contentDataRepository.findPreferredLocalContentById(id, withChapters = false)
-                    ?: initialManga.firstOrNull { it.id == id }
-            }
-            if (resolved.isNotEmpty()) {
-                mangaState.value = resolved
-            }
-        }
-    }
+        // Activity-scoped dialog models survive dismissal. Stop querying for closed dialogs
+        // and never replay checkmarks from before a removal or Undo when reopening one.
+        .stateIn(
+            viewModelScope + Dispatchers.Default,
+            SharingStarted.WhileSubscribed(replayExpirationMillis = 0),
+            FavoriteDialogContent(),
+        )
 
     fun initialize(manga: Collection<Content>) {
         if (manga.isEmpty() || mangaState.value == manga) {
@@ -119,18 +107,29 @@ class FavoriteDialogViewModel @Inject constructor(
         showAllCategories.value = value
     }
 
+    private val writes = Mutex()
+
+    fun applySelection(manga: List<Content>, choices: Map<Long, Boolean>, feedback: (FavouriteSelectionChange) -> Unit) {
+        launchJob {
+            val change = writes.withLock {
+                withContext(Dispatchers.Default) { favouritesRepository.applySelectionCategories(manga, choices) }
+            }
+            feedback(change)
+        }
+    }
+
     fun setChecked(categoryId: Long, isChecked: Boolean) {
         val snapshot = mangaState.value
         if (snapshot.isEmpty()) {
             return
         }
-        launchJob(Dispatchers.Default) {
-            if (isChecked) {
-                favouritesRepository.addToCategory(categoryId, snapshot)
-            } else {
-                favouritesRepository.removeFromCategory(categoryId, snapshot.ids())
+        launchJob {
+            writes.withLock {
+                withContext(Dispatchers.Default) {
+                    if (isChecked) favouritesRepository.addToCategory(categoryId, snapshot)
+                    else favouritesRepository.removeFromCategory(categoryId, snapshot.ids())
+                }
             }
-            refreshTrigger.value = Any()
         }
     }
 
@@ -155,9 +154,10 @@ class FavoriteDialogViewModel @Inject constructor(
         }
         val cats = MutableLongObjectMap<MutableLongSet>(categories.size)
         categories.forEach { cats[it.id] = MutableLongSet(manga.size) }
-        for (m in manga) {
-            val ids = favouritesRepository.getCategoriesIds(m.id)
-            ids.forEach { id -> cats[id]?.add(m.id) }
+        for (batch in manga.chunked(900)) {
+            for ((mangaId, categoriesForTitle) in favouritesRepository.getCategoriesIds(batch.ids())) {
+                categoriesForTitle.forEach { id -> cats[id]?.add(mangaId) }
+            }
         }
         // Categories this content already belongs to stay listed so they can be unchecked.
         val memberCategoryIds = buildSet(categories.size) {

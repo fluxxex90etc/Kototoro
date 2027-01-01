@@ -39,6 +39,10 @@ private struct CategoryEditor: Identifiable {
 struct LibraryView: View {
     var library: LibraryModel
     var sources: SourcesModel
+    /// The chosen category chip, owned by the tab container.
+    @Binding var category: Int32?
+    /// Set for a sidebar entry, which shows this one category without chips or paging.
+    var fixedCategory: IosCategory? = nil
     @AppStorage("listMode.library") private var mode = ContentListMode.grid
     @AppStorage("list.gridSize.library") private var gridSize = ContentGridSize.legacyDefault
     @AppStorage("library.sort") private var sort = LibrarySort.updated
@@ -49,10 +53,9 @@ struct LibraryView: View {
     /// Observed so the result count follows the same rule as the cards [ContentCollection] draws.
     @ObservedObject private var tagFilter = TagFilterStore.shared
     @ObservedObject private var customSpaces = CustomSpaceStore.shared
-    @State private var selectedPage: LibraryCategoryPageID = .all
     private var selectedCategory: Int32? {
-        get { selectedPage.categoryID }
-        nonmutating set { selectedPage = LibraryCategoryPageID(newValue) }
+        get { fixedCategory?.id ?? category }
+        nonmutating set { if fixedCategory == nil { category = newValue } }
     }
     @State private var query = ""
     @State private var editor: CategoryEditor?
@@ -71,6 +74,9 @@ struct LibraryView: View {
     @State private var migrationSubset: [IosSourceContent]?
     @State private var confirmingUnfavourite = false
     @State private var deletingWithWorks: IosCategory?
+    /// Where the next category's works come in from: the trailing edge when moving forward.
+    @State private var swipeEdge: Edge = .trailing
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private final class ItemCache {
         var revision = ""
         var pages: [LibraryCategoryPageID: LibraryResults] = [:]
@@ -114,11 +120,22 @@ struct LibraryView: View {
 
     var body: some View {
         NavigationStack {
-            categoryPager
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    categoryBody(selectedCategory)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+                .padding(.bottom, 24)
+            }
+            .refreshable { await library.refresh() }
+            // Swiping sideways over the works moves to the previous / next category, like the chips do.
+            .gesture(HorizontalSwipeGesture(canMove: canSwipe, onEnded: swipe))
             // The selection's actions take the bottom bar; the tabs come back when it ends.
             .batchSelectionChrome(selecting)
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(selecting ? String(localized: "已选择 \(selected.count) 部") : String(localized: "作品库"))
+            .navigationTitle(selecting ? String(localized: "已选择 \(selected.count) 部")
+                             : fixedCategory?.title ?? String(localized: "作品库"))
             .navigationBarTitleDisplayMode(.inline)
             .incognitoNavigationSubtitle()
             // The system search field under the title; the search tab stays the app-wide search.
@@ -164,7 +181,7 @@ struct LibraryView: View {
                                     selected.removeAll()
                                     selecting = true
                                 }
-                                .disabled(items.isEmpty)
+                                .disabled(visibleItems(selectedCategory).isEmpty)
                                 .accessibilityIdentifier("library.select")
                                 Button("换源 / 迁移", systemImage: "arrow.triangle.swap") {
                                     migrationSubset = nil
@@ -172,9 +189,9 @@ struct LibraryView: View {
                                 }
                                 .accessibilityIdentifier("library.migrate")
                                 Button("批量关联追踪网站", systemImage: "link") {
-                                    trackingScope = LibraryTrackingScope(works: items.map { $0.content })
+                                    trackingScope = LibraryTrackingScope(works: visibleItems(selectedCategory).map(\.content))
                                 }
-                                .disabled(items.isEmpty || library.library == nil)
+                                .disabled(visibleItems(selectedCategory).isEmpty || library.library == nil)
                                 .accessibilityIdentifier("library.linkTracker")
                                 Button("查找重复", systemImage: "square.on.square") { findingDuplicates = true }
                                     .accessibilityIdentifier("library.duplicates")
@@ -244,36 +261,36 @@ struct LibraryView: View {
         }
     }
 
-    private var categoryPager: some View {
-        TabView(selection: $selectedPage) {
-            ForEach(categoryPages) { page in
-                categoryPage(page)
-                    .tag(page)
-                    .accessibilityHidden(selectedPage != page)
-            }
-        }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-    }
-
-    private func categoryPage(_ page: LibraryCategoryPageID) -> some View {
-        LibraryCategoryPage(library: library) { categoryBody(page.categoryID) }
-    }
-
     @ViewBuilder
     private func categoryBody(_ category: Int32?) -> some View {
-        // Keep the chip bar inside each page's vertical scroll view: it scrolls
+        // Keep the chip bar at the top of the vertical scroll view: it scrolls
         // away with the works, and its own horizontal scroll is independent.
-        if library.schemaVersion != nil { categoryBar(category) }
+        if library.schemaVersion != nil && fixedCategory == nil { categoryBar(category) }
         if isNarrowed && !library.favourites.isEmpty && !kindFavourites.isEmpty { activeFilterBar(category) }
         MissingSourcesNotice().padding(.horizontal)
         if !spacesEnabled && ContentKindPicker.isShown(availableKinds) {
             ContentKindPicker(selection: $pageKind, available: availableKinds).padding(.horizontal)
+        }
+        if selecting {
+            let scope = LibrarySelectionScope.summary(visible: visibleItems(category), selected: selected) {
+                ContentMarks.key($0.content)
+            }
+            if scope.other > 0 {
+                Text("本页 \(scope.selected) 部，其他范围已选 \(scope.other) 部")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 15)
+                    .accessibilityIdentifier("library.selection.scope")
+            }
         }
         if let error = library.error, !library.favourites.isEmpty {
             Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.red)
                 .padding(.horizontal)
         }
         content(category)
+            .id(category)
+            .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: swipeEdge), removal: .opacity))
     }
 
     // MARK: Batch selection
@@ -295,7 +312,9 @@ struct LibraryView: View {
     /// Selection temporarily replaces the top bar's buttons, as a source's list does.
     @ToolbarContentBuilder
     private var selectionToolbar: some ToolbarContent {
-        let visibleKeys = Set(items.map { ContentMarks.key($0.content) })
+        let visibleKeys = LibrarySelectionScope.keys(visibleItems(selectedCategory)) {
+            ContentMarks.key($0.content)
+        }
         let allSelected = !visibleKeys.isEmpty && visibleKeys.isSubset(of: selected)
         ToolbarItem(placement: .topBarLeading) {
             Button("退出多选", systemImage: "xmark") { endSelection() }
@@ -342,10 +361,31 @@ struct LibraryView: View {
 
     // MARK: Categories
 
-    /// The native pager is keyed by category identity, not the category's
-    /// position, so reordering never changes the selected category.
-    private var categoryPages: [LibraryCategoryPageID] {
-        [.all] + visibleCategories.map { .category($0.id) }
+    /// All followed by the visible categories, in chip order.
+    private var categoryOrder: [Int32?] {
+        if let fixedCategory { return [Optional(fixedCategory.id)] }
+        return [nil] + visibleCategories.map { Optional($0.id) }
+    }
+
+    private func canSwipe(_ forward: Bool) -> Bool {
+        guard fixedCategory == nil, categoryOrder.count > 1,
+              let index = categoryOrder.firstIndex(of: selectedCategory) else { return false }
+        return categoryOrder.indices.contains(index + (forward ? 1 : -1))
+    }
+
+    private func swipe(_ forward: Bool) {
+        guard canSwipe(forward), let index = categoryOrder.firstIndex(of: selectedCategory) else { return }
+        let next = index + (forward ? 1 : -1)
+        withAnimation(.snappy) { select(categoryOrder[next]) }
+    }
+
+    /// Works slide in from the side the category lies on, so chips and swipes read the same way.
+    private func select(_ category: Int32?) {
+        guard fixedCategory == nil else { return }
+        let from = categoryOrder.firstIndex(of: selectedCategory) ?? 0
+        let to = categoryOrder.firstIndex(of: category) ?? 0
+        swipeEdge = to >= from ? .trailing : .leading
+        selectedCategory = category
     }
 
     /// Visible categories in one scrollable row with counts; long-press a chip to rename or delete it.
@@ -354,12 +394,12 @@ struct LibraryView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
-                        chip(String(localized: "全部收藏"), count: kindFavourites.count, selected: categoryID == nil) { selectedCategory = nil }
+                        chip(String(localized: "全部收藏"), count: kindFavourites.count, selected: categoryID == nil) { select(nil) }
                             .accessibilityIdentifier("category.all")
                             .id(Int32?.none)
                         ForEach(visibleCategories, id: \.id) { category in
                             chip(category.title, count: count(category.id), selected: categoryID == category.id) {
-                                selectedCategory = categoryID == category.id ? nil : category.id
+                                select(categoryID == category.id ? nil : category.id)
                             }
                             .accessibilityIdentifier("category.\(category.id)")
                             .id(Optional(category.id))
@@ -414,7 +454,7 @@ struct LibraryView: View {
 
     private func computeResults(for category: Int32?) -> LibraryResults {
         let text = query.trimmingCharacters(in: .whitespaces)
-        let categoryEntries = category.flatMap { collection.byCategory[$0] } ?? kindFavourites
+        let categoryEntries = collection.entries(in: category)
         var baseEntries = categoryEntries
         let updates = library.updateChapterCounts
         if shelf.count > 0 {
@@ -472,9 +512,13 @@ struct LibraryView: View {
     /// The cards the collection will actually draw, by its own visibility rule (tag blacklist, the favourites' adult
     /// target and a custom Space's sources), so "N results" never disagrees with the grid.
     private func visibleCount(_ category: Int32?) -> Int {
+        visibleItems(category).count
+    }
+
+    private func visibleItems(_ category: Int32?) -> [ContentItem] {
         let custom = ContentSpace.isCustom(space) ? ContentSpace.activeCustom() : nil
-        return ContentVisibility.shown(results(for: category).items, hideAdult: hideAdultFavourites, tagFilter: tagFilter, custom: custom,
-                                       sources: sources).count
+        return ContentVisibility.shown(results(for: category).items, hideAdult: hideAdultFavourites,
+                                       tagFilter: tagFilter, custom: custom, sources: sources)
     }
 
     /// The active conditions as removable chips, bound to the same selection as the filter sheet, and the count.
@@ -778,23 +822,6 @@ private enum LibraryCategoryPageID: Hashable, Identifiable {
     var categoryID: Int32? {
         if case .category(let id) = self { return id }
         return nil
-    }
-}
-
-/// Don't build category results until SwiftUI hosts the page. Each category
-/// owns its vertical scroll, so the outer pager only handles horizontal drags.
-private struct LibraryCategoryPage<Content: View>: View {
-    let library: LibraryModel
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14, content: content)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 4)
-                .padding(.bottom, 24)
-        }
-        .refreshable { await library.refresh() }
     }
 }
 
@@ -1146,6 +1173,124 @@ private struct LibraryTrackingSheet: View {
             } catch {
                 failure = error.localizedDescription
             }
+        }
+    }
+}
+
+/// A horizontal page swipe that wins over the cells' taps. A SwiftUI drag runs beside the cells' navigation links,
+/// so lifting the finger at the end of a swipe still opened the work under it; a UIKit pan cancels the touches it
+/// takes, so the links never see that touch end. Vertical drags, the chip bar's horizontal scroll and segmented
+/// controls are left alone.
+struct HorizontalSwipeGesture: UIGestureRecognizerRepresentable {
+    /// A swipe back that starts this close to the window's leading edge is left to the navigation's back swipe.
+    var edgeInset: CGFloat = 0
+    let canMove: (_ forward: Bool) -> Bool
+    let onEnded: (_ forward: Bool) -> Void
+
+    init(edgeInset: CGFloat = 0, canMove: @escaping (_ forward: Bool) -> Bool = { _ in true },
+         onEnded: @escaping (_ forward: Bool) -> Void) {
+        self.edgeInset = edgeInset
+        self.canMove = canMove
+        self.onEnded = onEnded
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        context.coordinator.canMove = canMove
+        context.coordinator.onEnded = onEnded
+        context.coordinator.edgeInset = edgeInset
+        pan.delegate = context.coordinator
+        pan.cancelsTouchesInView = true
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.canMove = canMove
+        coordinator.onEnded = onEnded
+        coordinator.edgeInset = edgeInset
+        coordinator.rightToLeft = recognizer.view.map { $0.effectiveUserInterfaceLayoutDirection == .rightToLeft } ?? false
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        guard recognizer.state == .ended else { return }
+        let dx = recognizer.translation(in: recognizer.view).x
+        guard abs(dx) > 60 else { return }
+        let coordinator = context.coordinator
+        let rightToLeft = recognizer.view.map { $0.effectiveUserInterfaceLayoutDirection == .rightToLeft }
+            ?? coordinator.rightToLeft
+        let forward = rightToLeft ? dx > 0 : dx < 0
+        guard coordinator.canMove(forward) else { return }
+        coordinator.onEnded(forward)
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var canMove: (_ forward: Bool) -> Bool = { _ in true }
+        var onEnded: (_ forward: Bool) -> Void = { _ in }
+        var rightToLeft = false
+        var edgeInset: CGFloat = 0
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            // The pan begins after a few points of movement; that movement says more than an instantaneous velocity.
+            var motion = pan.translation(in: pan.view)
+            if motion == .zero { motion = pan.velocity(in: pan.view) }
+            guard abs(motion.x) > abs(motion.y) * 1.5 else { return false }
+            let rightToLeft = pan.view.map { $0.effectiveUserInterfaceLayoutDirection == .rightToLeft }
+                ?? self.rightToLeft
+            self.rightToLeft = rightToLeft
+            let forward = rightToLeft ? motion.x > 0 : motion.x < 0
+            if !forward, edgeInset > 0, let window = pan.view?.window {
+                let start = pan.location(in: window).x - pan.translation(in: window).x
+                let fromEdge = rightToLeft ? window.bounds.width - start : start
+                if fromEdge < edgeInset { return false }
+            }
+            return canMove(forward)
+        }
+
+        /// Touches in a horizontally scrolling view (the category chips), a segmented control or a switch use that
+        /// control: dragging a switch's knob does not turn the page.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view = touch.view
+            while let current = view {
+                if current is UISegmentedControl || current is UISwitch { return false }
+                if let scroll = current as? UIScrollView,
+                   scroll.contentSize.width > scroll.bounds.width + 1 { return false }
+                view = current.superview
+            }
+            return true
+        }
+
+        /// The page's vertical scroll keeps running; any other gesture (a cell's tap) gives way.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            // Only the scroll view's own scrolling pan; other pans attached to a scroll view keep their exclusivity.
+            guard let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer
+        }
+
+        /// When a previous page exists, the edge back swipe waits for this page swipe and moves to that page.
+        /// On the first page the back swipe is left to the navigation controller.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard canMove(false), let navigation = Self.navigationController(for: gestureRecognizer.view) else {
+                return false
+            }
+            return other === navigation.interactivePopGestureRecognizer ||
+                other === navigation.interactiveContentPopGestureRecognizer
+        }
+
+        private static func navigationController(for view: UIView?) -> UINavigationController? {
+            var responder: UIResponder? = view
+            while let current = responder {
+                if let navigation = current as? UINavigationController { return navigation }
+                if let controller = current as? UIViewController,
+                   let navigation = controller.navigationController { return navigation }
+                responder = current.next
+            }
+            return nil
         }
     }
 }

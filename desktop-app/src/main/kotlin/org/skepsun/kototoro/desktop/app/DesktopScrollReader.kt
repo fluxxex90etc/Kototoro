@@ -73,7 +73,9 @@ internal fun DesktopScrollReader(controller: DesktopController, state: DesktopAp
         // while keeping the reader's relative zoom. The restore key stays on the window width, so zooming keeps the
         // position instead of replaying the saved one.
         val verticalStrip = !horizontal
-        val baseZoom = if (verticalStrip) state.readerSettings.webtoonWidthScale else 1f
+        val baseZoom = if (verticalStrip) {
+            state.readerSettings.webtoonWidthScale(width, with(density) { AUTO_WEBTOON_MAX_WIDTH_DP.dp.roundToPx() })
+        } else 1f
         val minZoom = if (verticalStrip) MIN_WEBTOON_WIDTH_PERCENT / 100f else 1f
         var zoom by remember { mutableFloatStateOf(1f) }
         // The middle button grabs the strip: while it is held the pointer pans the content and shows a hand cursor.
@@ -144,13 +146,14 @@ internal fun DesktopScrollReader(controller: DesktopController, state: DesktopAp
                 list.scrollBy(step)
             }
         }
-        // Scroll offsets are pixels at the current scale: when the scale changes, scaling the offset by the same ratio
-        // keeps the reading position on screen. This also runs when the width setting changes the base scale.
-        var appliedZoom by remember { mutableFloatStateOf(totalZoom) }
-        LaunchedEffect(totalZoom) {
-            if (totalZoom == appliedZoom) return@LaunchedEffect
-            val ratio = totalZoom / appliedZoom
-            appliedZoom = totalZoom
+        // Extents scale with the cross-axis size, not the zoom percentage. Widening a window around
+        // an already capped column changes the percentage but leaves its page extents unchanged.
+        val pageBreadth = if (horizontal) totalZoom else contentWidth.toFloat()
+        var appliedBreadth by remember { mutableFloatStateOf(pageBreadth) }
+        LaunchedEffect(pageBreadth) {
+            if (pageBreadth == appliedBreadth) return@LaunchedEffect
+            val ratio = pageBreadth / appliedBreadth
+            appliedBreadth = pageBreadth
             list.scrollToItem(list.firstVisibleItemIndex, (list.firstVisibleItemScrollOffset * ratio).roundToInt())
         }
         val panState = rememberScrollState()
@@ -174,7 +177,8 @@ internal fun DesktopScrollReader(controller: DesktopController, state: DesktopAp
             focus.requestFocus()
         }
         val prediction = remember { org.skepsun.kototoro.reader.core.ReaderPrediction() }
-        LaunchedEffect(chapterId, state.readerNavigation, width, horizontal) {
+        val viewportNavigation = state.readerNavigation
+        LaunchedEffect(chapterId, viewportNavigation, width, horizontal) {
             snapshotFlow {
                 val info = list.layoutInfo
                 val geometry = currentLayout
@@ -199,7 +203,7 @@ internal fun DesktopScrollReader(controller: DesktopController, state: DesktopAp
                     controller.prefetchPages(chapterId, prediction.predict(geometry.scene, frame)
                         .filter { it.priority != org.skepsun.kototoro.reader.core.PrefetchPriority.IMMEDIATE }
                         .map { geometry.scene.indexOf(it.pageId) }.filter { it >= 0 && it !in viewport.indices })
-                    if (viewport.loaded) controller.continuousProgress(chapterId, viewport.first, viewport.offset,
+                    if (viewport.loaded) controller.continuousProgress(chapterId, viewportNavigation, viewport.first, viewport.offset,
                         viewport.last, viewport.atEnd)
                 }
             }

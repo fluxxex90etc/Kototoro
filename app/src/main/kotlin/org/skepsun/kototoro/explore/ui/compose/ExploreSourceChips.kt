@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.skepsun.kototoro.R
+import org.skepsun.kototoro.core.model.ContentSourceAvailability
 import org.skepsun.kototoro.core.model.getTitle
 import org.skepsun.kototoro.core.prefs.ListMode
 import org.skepsun.kototoro.core.ui.adaptive.LocalUiPresentationConfig
@@ -53,6 +55,7 @@ import org.skepsun.kototoro.core.ui.compose.LocalArtworkBackdrop
 import org.skepsun.kototoro.core.ui.glass.GlassComponentRole
 import org.skepsun.kototoro.core.ui.glass.GlassDefaults
 import org.skepsun.kototoro.core.ui.glass.GlassSurface
+import org.skepsun.kototoro.core.ui.glass.rememberGlassControlPressIndication
 import org.skepsun.kototoro.core.ui.source.TabletSourceTile
 import org.skepsun.kototoro.core.ui.theme.LocalMaterialExpressiveComponentsEnabled
 import org.skepsun.kototoro.explore.ui.model.ContentSourceItem
@@ -95,7 +98,6 @@ internal fun rememberSourceChipRows(
     isExpanded: Boolean,
     listMode: ListMode,
     gridScale: Float,
-    confirmedEmptySources: Set<String>,
     tileMetrics: SourceQuickAccessMetrics?,
     collapsedLines: Int = SOURCE_CHIPS_COLLAPSED_LINES,
 ): SourceChipSection {
@@ -106,7 +108,7 @@ internal fun rememberSourceChipRows(
     val emptyBadge = stringResource(R.string.source_empty_badge_short)
 
     return remember(
-        groups, availableWidth, isExpanded, listMode, gridScale, collapsedLines, confirmedEmptySources,
+        groups, availableWidth, isExpanded, listMode, gridScale, collapsedLines,
         tileMetrics, context, density, measurer, badgeStyle, emptyBadge,
     ) {
         if (groups.isEmpty() || availableWidth <= 0.dp) return@remember SourceChipSection(emptyList(), 0, false)
@@ -137,14 +139,15 @@ internal fun rememberSourceChipRows(
                     tileMetrics = tileMetrics,
                     heading = group.title.takeIf { row.start == 0 },
                     chips = group.sources.subList(row.start, row.end).map { source ->
-                        val confirmedEmpty = source.source.mangaSource.name in confirmedEmptySources
+                        // Same persisted verdict that "Hide empty sources" filters on (#1200).
+                        val isEmpty = source.source.availability == ContentSourceAvailability.EMPTY
                         val showPin = source.source.isPinned && baseWidth + pinWidth + nameSpace <= cellWidth
                         val used = baseWidth + if (showPin) pinWidth else 0
                         SourceChipEntry(
                             source = source,
                             title = source.source.mangaSource.getTitle(context),
                             width = cellWidth.toDp(),
-                            emptyMarker = emptySourceMarker(confirmedEmpty, cellWidth - used - nameSpace, badgeWidth),
+                            emptyMarker = emptySourceMarker(isEmpty, cellWidth - used - nameSpace, badgeWidth),
                             showPin = showPin,
                         )
                     },
@@ -295,11 +298,8 @@ private fun SourceChip(
     }
 
     val shape = if (expressive && isSelected) RoundedCornerShape(14.dp) else CircleShape
-    val action = Modifier.width(entry.width)
+    val baseModifier = Modifier.width(entry.width)
         .tvFocusable(shape = shape, borderWidth = 2.dp, addFocusTarget = false)
-        .clip(shape)
-        .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
-        .then(semantics)
     // Draw above either glass or solid surfaces without taking space from the title or pin.
     val marker = if (entry.emptyMarker == EmptySourceMarker.TINT) {
         Modifier.border(1.dp, colors.error, shape)
@@ -345,16 +345,37 @@ private fun SourceChip(
     }
     if (isSelected || expressive) {
         val fill = if (isSelected) colors.secondaryContainer else colors.surfaceContainerHigh
-        Box(action.background(fill)) { content() }
+        val solidAction = baseModifier
+            .clip(shape)
+            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
+            .then(semantics)
+        Box(solidAction.background(fill)) { content() }
     } else {
+        val artworkBackdrop = LocalArtworkBackdrop.current
+        val pressIndication = rememberGlassControlPressIndication(
+            componentRole = GlassComponentRole.PillControl,
+            backdropOverride = artworkBackdrop,
+        )
         GlassSurface(
-            modifier = action,
+            modifier = Modifier.width(entry.width),
             shape = shape,
             style = GlassDefaults.subtleStyle(),
             componentRole = GlassComponentRole.PillControl,
-            backdropOverride = LocalArtworkBackdrop.current,
+            backdropOverride = artworkBackdrop,
         ) {
-            content()
+            Box(
+                modifier = baseModifier
+                    .combinedClickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = pressIndication,
+                        role = Role.Button,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
+                    .then(semantics),
+            ) {
+                content()
+            }
         }
     }
 }

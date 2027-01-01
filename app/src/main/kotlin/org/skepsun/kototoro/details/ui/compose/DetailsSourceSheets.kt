@@ -33,6 +33,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.layout.ContentScale
+import org.skepsun.kototoro.parsers.model.ContentSource
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import org.skepsun.kototoro.core.util.ext.mangaSourceExtra
+import org.skepsun.kototoro.core.util.ext.takeIfUsableImageUri
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,6 +77,7 @@ import org.skepsun.kototoro.parsers.model.Content
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblingStatus
 import org.skepsun.kototoro.scrobbling.common.domain.model.ScrobblerService
 import org.skepsun.kototoro.tracking.discovery.domain.TrackingSiteItem
+import org.skepsun.kototoro.tracking.discovery.domain.displayTitle
 
 @Composable
 fun MetadataSourceSheet(
@@ -141,6 +148,7 @@ fun MetadataSourceSheet(
             key = "original", label = stringResource(R.string.details_tracking_original),
             title = original.title ?: currentContent?.title ?: unavailableText,
             usesMetadata = original.isSelected, isOriginal = true,
+            coverUrl = original.coverUrl ?: currentContent?.coverUrl,
         ))
         services.forEach { service ->
             val linked = linkedTrackingItems.firstOrNull { it.service == service }
@@ -156,6 +164,7 @@ fun MetadataSourceSheet(
                 communityScore = linked?.communityScore?.let { "%.1f".format(it) },
                 status = linked?.status?.ordinal, rating = linked?.rating ?: 0f,
                 progress = linked?.progress ?: 0,
+                coverUrl = linked?.coverUrl ?: option?.coverUrl,
             ))
         }
     }
@@ -202,6 +211,12 @@ fun MetadataSourceSheet(
                 },
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
                 headerModifier = panelDragModifier,
+                cover = { slot ->
+                    TrackingSlotCoverImage(
+                        url = slot.coverUrl,
+                        source = if (slot.isOriginal) currentContent?.source else null,
+                    )
+                },
                 searchContent = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SourceSearchField(value = searchQuery, onValueChange = onSearchQueryChange,
@@ -713,8 +728,27 @@ internal fun ConfirmTrackingLink(item: TrackingSiteItem, onDismiss: () -> Unit, 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.tracking_suggestion_confirm, stringResource(item.service.titleResId))) },
-        text = { Text(item.title) },
+        text = { Text(item.displayTitle()) },
         confirmButton = { TvTextButton(onClick = onConfirm) { Text(stringResource(R.string.details_tracking_link)) } },
         dismissButton = { TvTextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) } },
+    )
+}
+
+/** A tracker slot's cover; the original source's cover carries its source so its headers apply. */
+@Composable
+private fun TrackingSlotCoverImage(url: String?, source: ContentSource?) {
+    val context = LocalContext.current
+    val usable = url?.takeIfUsableImageUri() ?: return
+    val request = remember(usable, source) {
+        ImageRequest.Builder(context)
+            .data(usable)
+            .mangaSourceExtra(source)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = null,
+        modifier = Modifier.fillMaxSize(),
+        contentScale = ContentScale.Crop,
     )
 }

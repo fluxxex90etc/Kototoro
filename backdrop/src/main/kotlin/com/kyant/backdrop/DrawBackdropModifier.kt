@@ -256,16 +256,28 @@ private class DrawBackdropNode(
     private val effectScope =
         object : BackdropEffectScopeImpl() {
 
-            override val shape: Shape get() = shapeProvider.innerShape
+            override val shape: Shape get() {
+                val shape = shapeProvider.innerShape
+                return (shape as? CachedGlassShape)?.original ?: shape
+            }
         }
 
     private var graphicsLayer: GraphicsLayer? = null
 
     private val layoutLayerBlock: GraphicsLayerScope.() -> Unit = {
         clip = true
-        shape = shapeProvider.shape
+        val cached = shapeProvider.innerShape as? CachedGlassShape
+        shape = if (cached != null && cached.fits(size, this)) {
+            androidx.compose.ui.graphics.RectangleShape
+        } else {
+            shapeProvider.shape
+        }
         // Surfaces whose foreground uses ordinary source-over drawing only need the outline clip.
-        compositingStrategy = if (backdrop.prefersAutoCompositing) CompositingStrategy.Auto else CompositingStrategy.Offscreen
+        compositingStrategy = if (backdrop.prefersAutoCompositing) {
+            CompositingStrategy.Auto
+        } else {
+            CompositingStrategy.Offscreen
+        }
     }
 
     private var layoutCoordinates: LayoutCoordinates? by mutableStateOf(null, neverEqualPolicy())
@@ -299,26 +311,32 @@ private class DrawBackdropNode(
         val padding = padding
         val scale = resolutionScale
 
-        if (padding != 0f) {
-            canvas.translate(padding, padding)
-        }
-        if (scale != 1f) {
-            canvas.scale(1f / scale, 1f / scale)
-        }
+        // Run onDrawBackdrop in the full recording layer's coordinates (matching DrawScope.size,
+        // including blur padding) so backdrop base fills cover the entire input texture regardless
+        // of resolutionScale; translate and scale only the captured backdrop draw itself.
         onDrawBackdrop {
-            with(backdrop) {
-                drawBackdrop(
-                    density = if (scale != 1f) drawDensity else effectScope,
-                    coordinates = layoutCoordinates,
-                    layerBlock = layerBlock
-                )
+            if (padding != 0f) {
+                canvas.translate(padding, padding)
             }
-        }
-        if (scale != 1f) {
-            canvas.scale(scale, scale)
-        }
-        if (padding != 0f) {
-            canvas.translate(-padding, -padding)
+            if (scale != 1f) {
+                canvas.scale(1f / scale, 1f / scale)
+            }
+            try {
+                with(backdrop) {
+                    drawBackdrop(
+                        density = if (scale != 1f) drawDensity else effectScope,
+                        coordinates = layoutCoordinates,
+                        layerBlock = layerBlock
+                    )
+                }
+            } finally {
+                if (scale != 1f) {
+                    canvas.scale(scale, scale)
+                }
+                if (padding != 0f) {
+                    canvas.translate(-padding, -padding)
+                }
+            }
         }
     }
 
@@ -371,18 +389,50 @@ private class DrawBackdropNode(
             updateEffects()
         }
 
-        onDrawBehind?.invoke(this)
-        drawBackdropLayer()
-        onDrawSurface?.invoke(this)
-        drawContent()
-        onDrawFront?.invoke(this)
-
-        exportedBackdrop?.graphicsLayer?.let { layer ->
-            recordLayer(layer) {
+        val cached = shapeProvider.innerShape as? CachedGlassShape
+        val clipCorners = cached != null && cached.fits(size, this)
+        val visibleHeightPx = (backdrop as? BottomClippedBackdrop)?.visibleHeightPx
+        if (clipCorners) {
+            val canvas = drawContext.canvas
+            canvas.save()
+            try {
+                cached.applyCornerClip(canvas, size, this, visibleHeightPx)
                 onDrawBehind?.invoke(this)
                 drawBackdropLayer()
                 onDrawSurface?.invoke(this)
+                drawContent()
                 onDrawFront?.invoke(this)
+            } finally {
+                canvas.restore()
+            }
+        } else {
+            onDrawBehind?.invoke(this)
+            drawBackdropLayer()
+            onDrawSurface?.invoke(this)
+            drawContent()
+            onDrawFront?.invoke(this)
+        }
+
+        exportedBackdrop?.graphicsLayer?.let { layer ->
+            recordLayer(layer) {
+                if (clipCorners) {
+                    val canvas = drawContext.canvas
+                    canvas.save()
+                    try {
+                        cached.applyCornerClip(canvas, size, this, visibleHeightPx)
+                        onDrawBehind?.invoke(this)
+                        drawBackdropLayer()
+                        onDrawSurface?.invoke(this)
+                        onDrawFront?.invoke(this)
+                    } finally {
+                        canvas.restore()
+                    }
+                } else {
+                    onDrawBehind?.invoke(this)
+                    drawBackdropLayer()
+                    onDrawSurface?.invoke(this)
+                    onDrawFront?.invoke(this)
+                }
             }
         }
     }

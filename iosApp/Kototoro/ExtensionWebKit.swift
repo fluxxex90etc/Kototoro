@@ -56,6 +56,11 @@ final class ExtensionWebKit: NSObject {
                     done(value as? String)
                 }
             }
+        case "browser.present":
+            openLegadoBrowser(payload, completion: nil)
+            return "ok"
+        case "browser.await":
+            return openLegadoBrowserWaiting(payload)
         case "create":
             return onMain { () -> String in
                 let id = self.nextView
@@ -203,6 +208,202 @@ final class ExtensionWebKit: NSObject {
         let line = "\(Date()) \(text())\n"
         diagnosticsQueue.async { diagnostics.seekToEndOfFile(); diagnostics.write(Data(line.utf8)) }
     }
+
+    // MARK: In-app browser for Legado scripts (java.startBrowser / java.startBrowserAwait)
+
+    /// Presents a visible browser on the main thread. When `completion` is given, it fires once the user finishes or closes.
+    private func openLegadoBrowser(_ payload: [String: Any], completion: ((String?) -> Void)?) {
+        DispatchQueue.main.async {
+            let target = payload["url"] as? String ?? ""
+            let title = (payload["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let html = payload["html"] as? String
+            let agent = payload["userAgent"] as? String
+            guard let address = Self.url(target), let window = UIApplication.shared.foregroundWindow else {
+                completion?(nil)
+                return
+            }
+            var top = window.rootViewController
+            while let presented = top?.presentedViewController { top = presented }
+            guard let presenter = top else {
+                completion?(nil)
+                return
+            }
+            let controller = LegadoBrowserController(url: address, title: title, html: html, userAgent: agent) { result in
+                completion?(result)
+            }
+            let navigation = UINavigationController(rootViewController: controller)
+            navigation.modalPresentationStyle = .pageSheet
+            controller.navigationItem.leftBarButtonItem = UIBarButtonItem(
+                title: String(localized: "关闭"), style: .plain, target: controller, action: #selector(LegadoBrowserController.cancelTapped))
+            controller.navigationItem.rightBarButtonItem = UIBarButtonItem(
+                title: String(localized: "完成"), style: .done, target: controller, action: #selector(LegadoBrowserController.doneTapped))
+            presenter.present(navigation, animated: true)
+        }
+    }
+
+    private func openLegadoBrowserWaiting(_ payload: [String: Any]) -> String? {
+        if Thread.isMainThread { return nil }
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var answer: String?
+        var finished = false
+        openLegadoBrowser(payload) { result in
+            lock.lock()
+            if finished {
+                lock.unlock()
+                return
+            }
+            finished = true
+            answer = result
+            lock.unlock()
+            semaphore.signal()
+        }
+        // A user may take minutes on a login or challenge; five minutes matches Android's BrowserLauncher.
+        if semaphore.wait(timeout: .now() + 300) == .timedOut {
+            lock.lock()
+            finished = true
+            lock.unlock()
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return answer
+    }
+}
+
+/// The visible in-app browser a Legado script opens: a WKWebView in a navigation controller with 关闭 / 完成, using
+/// WebKit's shared cookie store so cookies obtained here reach the source's requests.
+private final class LegadoBrowserController: UIViewController, WKNavigationDelegate, UIAdaptivePresentationControllerDelegate {
+    private let requestURL: URL
+    private let initialTitle: String
+    private let html: String?
+    private let userAgent: String?
+    private let completion: (String?) -> Void
+    private let webView = WKWebView(frame: .zero, configuration: {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        return configuration
+    }())
+    private let progress = UIProgressView(progressViewStyle: .bar)
+    private var finished = false
+    private var progressObservation: NSKeyValueObservation?
+
+    init(url: URL, title: String, html: String?, userAgent: String?, completion: @escaping (String?) -> Void) {
+        requestURL = url
+        initialTitle = title
+        self.html = html
+        self.userAgent = userAgent
+        self.completion = completion
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.title = initialTitle.isEmpty ? (requestURL.host() ?? String(localized: "浏览器")) : initialTitle
+        navigationItem.largeTitleDisplayMode = .never
+        webView.navigationDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        if let userAgent, !userAgent.isEmpty { webView.customUserAgent = userAgent }
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        progress.translatesAutoresizingMaskIntoConstraints = false
+        progress.isHidden = true
+        view.addSubview(webView)
+        view.addSubview(progress)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            progress.topAnchor.constraint(equalTo: webView.topAnchor),
+            progress.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            progress.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        progressObservation = webView.observe(\.estimatedProgress) { [weak self] view, _ in
+            DispatchQueue.main.async {
+                self?.progress.progress = Float(view.estimatedProgress)
+                self?.progress.isHidden = view.estimatedProgress >= 1.0
+            }
+        }
+        if let html, !html.isEmpty {
+            webView.loadHTMLString(html, baseURL: requestURL)
+        } else {
+            webView.load(URLRequest(url: requestURL))
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        navigationController?.presentationController?.delegate = self
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if (isBeingDismissed || navigationController?.isBeingDismissed == true) && !finished { finish(nil) }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        if !finished { finish(nil) }
+    }
+
+    @objc func cancelTapped() {
+        finish(nil)
+    }
+
+    @objc func doneTapped() {
+        navigationItem.rightBarButtonItem?.isEnabled = false
+        webView.evaluateJavaScript("document.documentElement.outerHTML") { [weak self] value, _ in
+            guard let self else { return }
+            let pageURL = self.webView.url?.absoluteString ?? self.requestURL.absoluteString
+            let pageHTML = value as? String ?? ""
+            self.finish(ExtensionWebKit.json(["url": pageURL, "html": pageHTML]))
+        }
+    }
+
+    private func finish(_ answer: String?) {
+        guard !finished else { return }
+        finished = true
+        progressObservation = nil
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        let completion = self.completion
+        if isBeingDismissed {
+            completion(answer)
+        } else if let navigation = navigationController, navigation.presentingViewController != nil {
+            navigation.dismiss(animated: true) { completion(answer) }
+        } else if presentingViewController != nil {
+            dismiss(animated: true) { completion(answer) }
+        } else {
+            completion(answer)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if navigationItem.title == String(localized: "浏览器") || navigationItem.title?.isEmpty == true,
+           let title = webView.title, !title.isEmpty {
+            navigationItem.title = title
+        }
+    }
+}
+
+extension UIApplication {
+    /// Where web views that need a window go: the scene the user is using first, then one that is only visible, then
+    /// any other; within a scene its key window, or else its first visible one.
+    var foregroundWindow: UIWindow? {
+        func rank(_ scene: UIWindowScene) -> Int {
+            switch scene.activationState {
+            case .foregroundActive: return 0
+            case .foregroundInactive: return 1
+            default: return 2
+            }
+        }
+        return connectedScenes.compactMap { $0 as? UIWindowScene }
+            .sorted { rank($0) < rank($1) }
+            .lazy.compactMap { $0.keyWindow ?? $0.windows.first { !$0.isHidden } }
+            .first
+    }
 }
 
 /// C entry point for `IosWebKit.nativeCommand`.
@@ -260,8 +461,7 @@ private final class BridgedWebView: NSObject, WKNavigationDelegate, WKUIDelegate
         webView.alpha = 0.01
         webView.isUserInteractionEnabled = false
         webView.accessibilityElementsHidden = true
-        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?
-            .insertSubview(webView, at: 0)
+        UIApplication.shared.foregroundWindow?.insertSubview(webView, at: 0)
         observations = [
             webView.observe(\.title) { [id] view, _ in
                 let title = view.title ?? ""
@@ -292,9 +492,8 @@ private final class BridgedWebView: NSObject, WKNavigationDelegate, WKUIDelegate
                     guard let width = payload["width"] as? Double, let height = payload["height"] as? Double,
                           let dpi = payload["densityDpi"] as? Double,
                           width > 0, height > 0, dpi > 0, width <= 16384, height <= 16384,
-                          let window = UIApplication.shared.connectedScenes.compactMap({
-                              ($0 as? UIWindowScene)?.keyWindow
-                          }).first else { return "unavailable:Native browser presentation has no window" }
+                          let window = UIApplication.shared.foregroundWindow
+                    else { return "unavailable:Native browser presentation has no window" }
                     webView.frame = CGRect(x: 0, y: 0, width: width * 160 / dpi, height: height * 160 / dpi)
                     if webView.superview !== window { window.insertSubview(webView, at: 0) }
                     webView.setNeedsLayout()

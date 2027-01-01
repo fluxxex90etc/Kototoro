@@ -1,5 +1,6 @@
 package org.skepsun.kototoro.favourites.ui.list
 
+import org.skepsun.kototoro.favourites.domain.FavouriteSelectionChange
 import org.skepsun.kototoro.list.ui.ListDisplaySection
 import androidx.paging.PagingData
 import kotlinx.coroutines.Dispatchers
@@ -127,7 +128,8 @@ class FavouritesListHost internal constructor(
         libraryState,
         container.observeListModeWithTriggers(),
         container.libraryQuery,
-    ) { library, mode, query ->
+        container.detailsCoverChanges,
+    ) { library, mode, query, _ ->
         buildCards(library, mode, cardMapper, foldFolders = query.isBlank())
     }.flowOn(Dispatchers.Default)
         .stateIn(
@@ -143,7 +145,8 @@ class FavouritesListHost internal constructor(
     val shelf: StateFlow<FavouritesShelfState> = combine(
         libraryState,
         container.isShelfEnabled,
-    ) { library, isEnabled ->
+        container.detailsCoverChanges,
+    ) { library, isEnabled, _ ->
         buildShelf(library, isEnabled, cardMapper)
     }.flowOn(Dispatchers.Default)
         .stateIn(
@@ -184,7 +187,8 @@ class FavouritesListHost internal constructor(
 
     fun isInFolder(ids: Collection<Long>): Boolean = container.isInFolder(categoryId, ids)
 
-    fun moveToFolder(ids: Set<Long>, folder: String?) = container.moveToFolder(categoryId, ids, folder)
+    fun moveToFolder(ids: Set<Long>, folder: String?, feedback: ((FavouriteSelectionChange) -> Unit)? = null) =
+        container.moveToFolder(categoryId, ids, folder, feedback)
 
     fun renameFolder(oldName: String, newName: String) = container.renameFolder(categoryId, oldName, newName)
 
@@ -207,7 +211,8 @@ class FavouritesListHost internal constructor(
     fun observeFolderCards(name: String): Flow<List<ContentGridModel>> = combine(
         libraryState,
         container.folderSortPrefs,
-    ) { library, folderPrefs ->
+        container.detailsCoverChanges,
+    ) { library, folderPrefs, _ ->
         val rawMembers = folderEntries(library).filterIsInstance<FavouriteFolderEntry.Folder>()
             .firstOrNull { it.name == name }?.ids.orEmpty()
         val pinnedIds = library.pinnedIdsByCategory[categoryId].orEmpty()
@@ -228,7 +233,8 @@ class FavouritesListHost internal constructor(
         ).filterIsInstance<ContentGridModel>()
     }.flowOn(Dispatchers.Default)
 
-    fun removeFromFavourites(ids: Set<Long>) = container.removeFromFavourites(categoryId, ids)
+    fun removeFromFavourites(ids: Set<Long>, feedback: ((FavouriteSelectionChange) -> Unit)? = null) =
+        container.removeFromFavourites(categoryId, ids, feedback)
 
     fun resolveSelectionToMangaIds(ids: Set<Long>): Set<Long> = container.resolveSelectionToMangaIds(ids)
 
@@ -237,11 +243,13 @@ class FavouritesListHost internal constructor(
 
     suspend fun isPinned(ids: Set<Long>): Boolean = container.isPinned(ids)
 
-    fun setPinned(ids: Set<Long>, isPinned: Boolean) = container.setPinned(ids, isPinned)
+    fun setPinned(ids: Set<Long>, isPinned: Boolean, feedback: ((FavouriteSelectionChange) -> Unit)? = null) =
+        container.setPinned(ids, isPinned, feedback)
 
     fun togglePinned(ids: Set<Long>) = container.togglePinned(ids)
 
-    fun markAsRead(entityIds: Collection<Long>) = container.markAsRead(entityIds)
+    fun markAsRead(entityIds: Collection<Long>, onChanged: ((Int) -> Unit)? = null) =
+        container.markAsRead(entityIds, onChanged)
 
     fun checkForUpdates() = container.checkForUpdates()
 

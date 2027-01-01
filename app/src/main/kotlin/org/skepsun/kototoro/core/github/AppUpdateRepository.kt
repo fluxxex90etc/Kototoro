@@ -196,7 +196,8 @@ private fun parseVersionId(versionName: String): VersionId {
         val nightlyBuild = normalized.filter { it.isDigit() }.toIntOrNull() ?: 0
         return VersionId(0, 0, nightlyBuild, "n", 0)
     }
-    val parts = normalized.substringBeforeLast('-').split('.')
+    val semver = Regex("""\d+\.\d+\.\d+""").find(normalized)?.value ?: normalized
+    val parts = semver.split('.')
     val variant = normalized.substringAfterLast('-', "")
     return VersionId(
         major = parts.getOrNull(0)?.toIntOrNull() ?: 0,

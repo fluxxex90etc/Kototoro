@@ -4,7 +4,7 @@ final class SourceRuntimeTests: XCTestCase {
     /// Browse → 内容源 → a source → back must land on the source list, then the browse home (one push each).
     @MainActor
     func testSourceCatalogBackStackHasOneEntryPerPush() throws {
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         let source = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "source.")).firstMatch
@@ -21,7 +21,7 @@ final class SourceRuntimeTests: XCTestCase {
     @MainActor
     func testMangaKBrowsingThroughPackagedRuntime() throws {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchEnvironment["KOTOTORO_SOURCE_DIAGNOSTICS"] = "1"
         app.launchArguments += ["-space.enabled", "YES", "-space.kind", "MANGA", "-sources.showAdult", "YES"]
         app.launch()
@@ -67,7 +67,7 @@ final class SourceRuntimeTests: XCTestCase {
     @MainActor
     func testPackagedExtensionRuntimeStartsWithoutLinkageErrors() throws {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launchEnvironment["KOTOTORO_SOURCE_DIAGNOSTICS"] = "1"
         app.launchArguments += ["-space.enabled", "YES", "-space.kind", "MANGA"]
         app.launch()
@@ -84,14 +84,14 @@ final class SourceRuntimeTests: XCTestCase {
 
     func testFixtureRuntimeExplainsAndBlocksRealExtensionInstallation() throws {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         if !app.staticTexts["独立测试源，仅用于运行时验证"].waitForExistence(timeout: 10) {
             throw XCTSkip("Select the independent fixture preview profile to run this test")
         }
         XCTAssertTrue(app.buttons["source.MIHON_9007199254740993"].waitForExistence(timeout: 90))
-        app.buttons["sources.repositories"].tap()
+        app.openManagementTab("扩展")
         XCTAssertTrue(app.descendants(matching: .any)["repository.fixtureRuntime"].waitForExistence(timeout: 10))
         app.buttons["repository.actions"].tap()
         let install = app.buttons["repository.importFile"]
@@ -107,7 +107,7 @@ final class SourceRuntimeTests: XCTestCase {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         if !app.staticTexts["独立测试源，仅用于运行时验证"].waitForExistence(timeout: 10) {
@@ -179,7 +179,7 @@ final class SourceRuntimeTests: XCTestCase {
     }
 
     func testIndependentSourceRunsThroughEmbeddedJVM() throws {
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 10) {
@@ -304,7 +304,7 @@ final class SourceRuntimeTests: XCTestCase {
     /// reach the native controls; its search reports the resulting native state as the item title.
     func testExtensionFilterControlsReachNativeFilterList() throws {
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         if !app.staticTexts["独立测试源，仅用于运行时验证"].waitForExistence(timeout: 10) {
@@ -391,7 +391,7 @@ final class SourceRuntimeTests: XCTestCase {
     }
 
     func testConvertedRealMihonApkRunsOnSimulator() throws {
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 10) ||
@@ -458,7 +458,7 @@ final class SourceRuntimeTests: XCTestCase {
     /// while the source is asked again.
     @MainActor
     func testReopenedLongChapterListShowsAtOnce() throws {
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         let source = "TSUNDOKU_3273374795580060030"
         func openFirstWork() -> XCUIElement {
             app.openSourceCatalog()
@@ -506,7 +506,7 @@ final class SourceRuntimeTests: XCTestCase {
     /// Chapters follow the source's order by default; numbers declared by the extension are an opt-in order.
     @MainActor
     func testChapterOrderMenuDefaultsToSourceOrder() throws {
-        let app = XCUIApplication()
+        let app = XCUIApplication.isolated()
         app.launch()
         app.openSourceCatalog()
         if !app.staticTexts["sources.extensionRuntime"].waitForExistence(timeout: 15) ||

@@ -612,6 +612,7 @@ internal fun ComposeReaderActivityScaffold(
             topInset = topInset,
             bottomInset = bottomInset,
             blurEnabled = !state.eInkModeEnabled && !glassPrefs.isReducedVisualEffectsEnabled,
+            hideMenuBlur = state.options.hideMenuBlur,
             animationsEnabled = !state.eInkModeEnabled,
             content = content,
         )
@@ -1059,6 +1060,7 @@ private fun ReaderProgressControl(
         animationsEnabled = animationsEnabled,
         value = state.sliderValue,
         max = state.sliderMax.toFloat(),
+        onValueChangeStarted = callbacks.onSliderValueChangeStarted,
         onValueChange = callbacks.onSliderValueChanged,
         onValueChangeFinished = callbacks.onSliderValueChangeFinished,
         onPreviousChapter = callbacks.onPreviousChapter,
@@ -1069,7 +1071,8 @@ private fun ReaderProgressControl(
         nextEnabled = state.nextEnabled,
         isIosStyle = isIosStyle,
         vertical = vertical,
-        preview = callbacks.sliderPreview,
+        onLiveSeek = if (state.liveSeek) callbacks.onLiveSeek else null,
+        preview = if (state.sliderPreviewEnabled) callbacks.sliderPreview else null,
     )
 }
 

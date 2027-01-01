@@ -60,6 +60,7 @@ import org.skepsun.kototoro.details.ui.pager.chapters.ChapterGroupsManager
 import org.skepsun.kototoro.details.ui.missingChapterTotal
 import org.skepsun.kototoro.details.ui.withVolumeHeaders
 import org.skepsun.kototoro.local.ui.LocalChaptersRemoveService
+import org.skepsun.kototoro.video.data.ExternalDownloadHelper
 import org.skepsun.kototoro.video.domain.formatVideoSize
 import org.skepsun.kototoro.video.player.MeasuredVideoSize
 import org.skepsun.kototoro.parsers.model.ContentChapter
@@ -82,37 +83,36 @@ fun ChaptersScreenRoot(
     handleSelectionBackPressInternally: Boolean = true,
     onSelectionStateChange: (ChapterSelectionUiState?) -> Unit = {},
     dragModifier: Modifier = Modifier,
+    settings: AppSettings? = null,
 ) {
     val context = LocalContext.current
-    val isGridView by viewModel.isChaptersInGridView.collectAsStateWithLifecycle(initialValue = false)
-    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle(initialValue = false)
+    val isGridView by viewModel.isChaptersInGridView.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val quickFilter by viewModel.quickFilter.collectAsStateWithLifecycle(initialValue = emptyList())
-    val emptyReason by viewModel.emptyReason.collectAsStateWithLifecycle(initialValue = null)
-    val chapters by viewModel.chapters.collectAsStateWithLifecycle(initialValue = emptyList())
-    val selectedBranch by viewModel.selectedBranch.collectAsStateWithLifecycle(initialValue = null)
-    val contentDetails by viewModel.mangaDetails.collectAsStateWithLifecycle(initialValue = null)
+    val emptyReason by viewModel.emptyReason.collectAsStateWithLifecycle()
+    val chapters by viewModel.chapters.collectAsStateWithLifecycle()
+    val selectedBranch by viewModel.selectedBranch.collectAsStateWithLifecycle()
+    val contentDetails by viewModel.mangaDetails.collectAsStateWithLifecycle()
     val contentType = contentDetails?.toContent()?.source?.getContentType()
     val canTranslateChapters = contentType != ContentType.VIDEO && contentType != ContentType.HENTAI_VIDEO
     // Super resolution upscales page images, so it only applies to downloaded image chapters.
     val isImageContent = canTranslateChapters && contentType != ContentType.NOVEL &&
         contentType != ContentType.HENTAI_NOVEL
-    val activeTranslationChapterIds by viewModel.activeTranslationChapterIds.collectAsStateWithLifecycle(
-        initialValue = emptySet(),
-    )
+    val activeTranslationChapterIds by viewModel.activeTranslationChapterIds.collectAsStateWithLifecycle()
     var qualityProbeResult by remember { mutableStateOf<ChaptersPagesViewModel.QualityProbeResult?>(null) }
     var pendingRemoteTranslationConsent by remember { mutableStateOf<PendingRemoteTranslationConsent?>(null) }
 
     val appContext = context.applicationContext
-    val settings = remember(appContext) { AppSettings(appContext) }
+    val resolvedSettings = settings ?: remember(appContext) { AppSettings(appContext) }
     val rowActions = rememberChapterRowActionPrefs()
-    val gridSize by settings.observeAsState(AppSettings.KEY_GRID_SIZE_CHAPTERS) { gridSizeChapters }
-    val showMissingChapters by settings.observeAsState(AppSettings.KEY_MISSING_CHAPTER_INDICATORS) {
+    val gridSize by resolvedSettings.observeAsState(AppSettings.KEY_GRID_SIZE_CHAPTERS) { gridSizeChapters }
+    val showMissingChapters by resolvedSettings.observeAsState(AppSettings.KEY_MISSING_CHAPTER_INDICATORS) {
         isMissingChapterIndicatorsEnabled
     }
 
     val gridScale = (gridSize / 100f)
 
-    val chaptersWithHeaders = remember(chapters) {
+    val chaptersWithHeaders = remember(chapters, showMissingChapters) {
         chapters.withVolumeHeaders(context, showMissingChapters)
     }
     val missingChapterTotal = remember(chaptersWithHeaders) { chaptersWithHeaders.missingChapterTotal() }
@@ -225,7 +225,7 @@ fun ChaptersScreenRoot(
         context,
         isImageContent,
         router,
-        settings,
+        resolvedSettings,
         viewModel,
     ) {
         { chapterIds, isRetranslation ->
@@ -234,13 +234,13 @@ fun ChaptersScreenRoot(
                     viewModel.translate(chapterIds, allow, isRetranslation)
                 }
             }
-            val isConfigured = settings.readerTranslationApiEndpoint.isNotBlank() ||
-                settings.readerTranslationOnnxModelId.isNotBlank()
+            val isConfigured = resolvedSettings.readerTranslationApiEndpoint.isNotBlank() ||
+                resolvedSettings.readerTranslationOnnxModelId.isNotBlank()
             if (!isConfigured) {
                 proceed()
             } else {
                 when (
-                    val decision = settings.evaluateRemoteTranslationConsent(
+                    val decision = resolvedSettings.evaluateRemoteTranslationConsent(
                         isNovel = !isImageContent,
                         customProviderLabel = context.getString(R.string.ai_api_provider_custom),
                     )
@@ -337,7 +337,7 @@ fun ChaptersScreenRoot(
                 isBookmarkRemoveAction = selectedItems.isNotEmpty() && selectedItems.all { it.isBookmarked },
                 canTranslate = canTranslateChapters && selectedItems.isNotEmpty(),
                 canCancelTranslation = activeTranslationChapterIds.isNotEmpty(),
-                canPrepareSuperResolution = isImageContent && settings.isReaderSuperResolutionEnabled,
+                canPrepareSuperResolution = isImageContent && resolvedSettings.isReaderSuperResolutionEnabled,
                 onClearSelection = { selectedItemIds.clear() },
                 onSelectAll = {
                     selectedItemIds.clear()
@@ -371,14 +371,30 @@ fun ChaptersScreenRoot(
 
     qualityProbeResult?.let { result ->
         val qualitySizes by viewModel.videoQualitySizes.collectAsStateWithLifecycle()
+        val close = {
+            qualityProbeResult = null
+            viewModel.cancelVideoQualityMeasurement()
+        }
+        val downloadInternally: (String?, String?) -> Unit = { quality, subtitleSelection ->
+            close()
+            router.askForDownloadOverMeteredNetwork { allow ->
+                viewModel.download(result.snapshot, allow, quality, subtitleSelection)
+            }
+        }
         VideoQualityDialog(
             result = result,
             sizes = qualitySizes,
-            onDismissRequest = { qualityProbeResult = null },
-            onConfirm = { quality, subtitleSelection ->
-                qualityProbeResult = null
-                router.askForDownloadOverMeteredNetwork { allow ->
-                    viewModel.download(result.snapshot, allow, quality, subtitleSelection)
+            onDismissRequest = close,
+            onConfirm = downloadInternally,
+            onExternalDownload = { quality, subtitleSelection ->
+                val isOpened = ExternalDownloadHelper.open(
+                    context, result.externalByQuality?.get(quality), resolvedSettings.externalDownloaderPackage,
+                )
+                if (isOpened) {
+                    close()
+                } else {
+                    Toast.makeText(context, R.string.external_download_fallback, Toast.LENGTH_LONG).show()
+                    downloadInternally(quality, subtitleSelection)
                 }
             },
         )
@@ -388,7 +404,7 @@ fun ChaptersScreenRoot(
         RemoteTranslationConsentDialog(
             request = pending.request,
             onConfirm = {
-                settings.recordRemoteTranslationConsent(pending.request.consentKey)
+                resolvedSettings.recordRemoteTranslationConsent(pending.request.consentKey)
                 pendingRemoteTranslationConsent = null
                 pending.onConfirm()
             },
@@ -518,18 +534,20 @@ private fun resolveVisibleSelectionRange(
 @Composable
 private fun VideoQualityDialog(
     result: ChaptersPagesViewModel.QualityProbeResult,
-    sizes: Map<String, MeasuredVideoSize>,
+    sizes: Map<String, MeasuredVideoSize?>,
     onDismissRequest: () -> Unit,
     onConfirm: (String?, String?) -> Unit,
+    onExternalDownload: (String?, String?) -> Unit,
 ) {
     val activity = LocalContext.current.findActivity() as? BaseComposeActivity
     if (activity == null) {
-        VideoQualityAlertDialog(result, sizes, onDismissRequest, onConfirm)
+        VideoQualityAlertDialog(result, sizes, onDismissRequest, onConfirm, onExternalDownload)
         return
     }
     val latestSizes by rememberUpdatedState(sizes)
     val latestDismiss by rememberUpdatedState(onDismissRequest)
     val latestConfirm by rememberUpdatedState(onConfirm)
+    val latestExternalDownload by rememberUpdatedState(onExternalDownload)
     DisposableEffect(activity, result) {
         val key = "video-quality-dialog"
         activity.showComposeModal(key) {
@@ -538,18 +556,21 @@ private fun VideoQualityDialog(
                 sizes = latestSizes,
                 onDismissRequest = { latestDismiss() },
                 onConfirm = { quality, subtitles -> latestConfirm(quality, subtitles) },
+                onExternalDownload = { quality, subtitles -> latestExternalDownload(quality, subtitles) },
             )
         }
         onDispose { activity.dismissComposeModal(key) }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VideoQualityPanel(
     result: ChaptersPagesViewModel.QualityProbeResult,
-    sizes: Map<String, MeasuredVideoSize>,
+    sizes: Map<String, MeasuredVideoSize?>,
     onDismissRequest: () -> Unit,
     onConfirm: (String?, String?) -> Unit,
+    onExternalDownload: (String?, String?) -> Unit,
 ) {
     var quality by remember(result) { mutableStateOf<String?>(null) }
     var subtitleSelection by remember(result, quality) { mutableStateOf<String?>(null) }
@@ -563,11 +584,16 @@ private fun VideoQualityPanel(
             result, sizes, quality, subtitleSelection, { quality = it }, { subtitleSelection = it },
             modifier = Modifier.padding(top = 16.dp).weight(1f, fill = false),
         )
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
             horizontalArrangement = Arrangement.End,
         ) {
             TvTextButton(onClick = onDismissRequest) { Text(stringResource(android.R.string.cancel)) }
+            if (result.externalByQuality != null) {
+                TvTextButton(onClick = { onExternalDownload(quality, subtitleSelection) }) {
+                    Text(stringResource(R.string.external_download))
+                }
+            }
             TvTextButton(onClick = { onConfirm(quality, subtitleSelection) }) { Text(stringResource(R.string.download)) }
         }
     }
@@ -577,7 +603,7 @@ private fun VideoQualityPanel(
 @Composable
 private fun VideoDownloadChoices(
     result: ChaptersPagesViewModel.QualityProbeResult,
-    sizes: Map<String, MeasuredVideoSize>,
+    sizes: Map<String, MeasuredVideoSize?>,
     quality: String?,
     subtitleSelection: String?,
     onQualityChange: (String?) -> Unit,
@@ -594,6 +620,7 @@ private fun VideoDownloadChoices(
         val stream = quality ?: result.defaultQuality
         val measured = stream?.let(sizes::get)
         val summarySize = when {
+            stream != null && stream !in sizes -> stringResource(R.string.loading_)
             measured == null -> stringResource(R.string.video_download_size_unknown)
             measured.isEstimated -> stringResource(R.string.video_download_size_estimated, formatVideoSize(measured.bytes))
             else -> formatVideoSize(measured.bytes)
@@ -648,14 +675,22 @@ private fun VideoDownloadChoices(
         }
         Column(modifier = Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             choices.forEach { option ->
-                val optionSize = option?.takeIf { result.snapshot.size == 1 }?.let(sizes::get)
                 VideoQualityOptionCard(
                     label = option ?: defaultName,
-                    size = optionSize?.let { (if (it.isEstimated) "~" else "") + formatVideoSize(it.bytes) },
+                    size = option?.takeIf { result.snapshot.size == 1 && it in sizes }?.let {
+                        sizes[it]?.label ?: stringResource(R.string.video_download_size_unknown)
+                    },
                     selected = quality == option,
                     onClick = { onQualityChange(option) },
                 )
             }
+        }
+        if (result.externalByQuality != null) {
+            Text(
+                text = stringResource(R.string.external_download_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         if (result.snapshot.size > 1 || subtitles.isNotEmpty()) {
             Text(
@@ -766,9 +801,10 @@ private fun VideoQualityOptionCard(
 @Composable
 private fun VideoQualityAlertDialog(
     result: ChaptersPagesViewModel.QualityProbeResult,
-    sizes: Map<String, MeasuredVideoSize>,
+    sizes: Map<String, MeasuredVideoSize?>,
     onDismissRequest: () -> Unit,
     onConfirm: (String?, String?) -> Unit,
+    onExternalDownload: (String?, String?) -> Unit,
 ) {
     var quality by remember(result) { mutableStateOf<String?>(null) }
     var subtitleSelection by remember(result, quality) { mutableStateOf<String?>(null) }
@@ -783,6 +819,11 @@ private fun VideoQualityAlertDialog(
             )
         },
         confirmButton = {
+            if (result.externalByQuality != null) {
+                TvTextButton(onClick = { onExternalDownload(quality, subtitleSelection) }) {
+                    Text(text = stringResource(R.string.external_download))
+                }
+            }
             TvTextButton(onClick = { onConfirm(quality, subtitleSelection) }) {
                 Text(text = stringResource(R.string.download))
             }

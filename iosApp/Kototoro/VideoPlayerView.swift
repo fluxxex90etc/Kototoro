@@ -1,9 +1,42 @@
 import AVFoundation
 import AVKit
+import CryptoKit
 import MediaPlayer
 import Combine
 import KototoroShared
+import Observation
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Playback time lives outside the model's published state so a 0.5 s tick only invalidates the small views that
+/// draw time. Equal samples are ignored, so repeated duration reports never reach SwiftUI.
+@MainActor
+@Observable
+final class VideoPlaybackClock {
+    private(set) var position: Double = 0
+    private(set) var duration: Double = 0
+
+    func setPosition(_ seconds: Double) {
+        guard seconds.isFinite, seconds != position else { return }
+        position = seconds
+    }
+
+    func setDuration(_ seconds: Double) {
+        guard seconds.isFinite, seconds > 0, seconds != duration else { return }
+        duration = seconds
+    }
+
+    func update(position seconds: Double, duration total: Double?) {
+        setPosition(seconds)
+        if let total { setDuration(total) }
+    }
+
+    func reset() {
+        setPosition(0)
+        guard duration != 0 else { return }
+        duration = 0
+    }
+}
 
 /// Resolves an episode through the shared runtime for AVPlayerLayer and the app's controls, with system AirPlay
 /// and Picture in Picture support. Advances to the next episode of the same line at the end.
@@ -18,12 +51,17 @@ final class VideoPlayerModel: ObservableObject {
     @Published private(set) var chapter: IosSourceChapter
     @Published private(set) var player: AVPlayer?
     @Published private(set) var error: String?
+    /// The last failure was a browser challenge (Cloudflare): offer the in-app verification flow.
+    @Published private(set) var challenge: IosChallenge?
     @Published private(set) var isLoading = false
-    @Published private(set) var position: Double = 0
+    let clock = VideoPlaybackClock()
+    /// Read-only forwarding accessors for callers that only need the current value. SwiftUI views observe `clock`
+    /// instead, so periodic playhead updates do not invalidate the player hierarchy.
+    var position: Double { clock.position }
+    var duration: Double { clock.duration }
     /// Every playable stream of the episode (Aniyomi qualities/hosters, CMS single stream); the preferred one first.
     @Published private(set) var streams: [IosSourcePage] = []
     @Published private(set) var streamIndex = 0
-    @Published private(set) var duration: Double = 0
     @Published private(set) var isPlaying = false
     @Published private(set) var isBuffering = false
     @Published private(set) var rate: Float = 1
@@ -41,8 +79,20 @@ final class VideoPlayerModel: ObservableObject {
     @Published private(set) var failedExternal: Set<Int> = []
     @Published private(set) var subtitleText: String?
     private var cues: IosSubtitles?
+    @Published private(set) var subtitleOffsetMillis: Int64 = 0
+    @Published private(set) var currentExternalFile: IosOnlineSubtitleFile?
+    @Published private(set) var subtitleNeedsEncoding = false
+    private var externalOffsets: [String: Int64] = [:]
+    private var currentSubtitleTimingKey: String?
+    private var currentSubtitleSessionKey: String?
+    private var externalOriginals: [Int: URL] = [:]
+    private var externalNames: [Int: String] = [:]
+    private var pendingSubtitle: (raw: IosRawSubtitle, lang: String?, index: Int?, context: UUID)?
     private var cueObserver: Any?
     private var subtitleTask: Task<Void, Never>?
+    /// Results from a prior episode/stream/player are never allowed to attach to a replacement player.
+    @Published private(set) var subtitleContextID = UUID()
+    private var onlineSubtitleDirectory: URL?
     /// Playing the copy on disk, not a stream; the viewer is told so the source does not look broken.
     @Published private(set) var isOffline = false
     /// The episode is already downloaded (by this player or from the episode list).
@@ -56,6 +106,7 @@ final class VideoPlayerModel: ObservableObject {
     let chapters: [IosSourceChapter]
     let lines: [String?]
     private var request: UUID?
+    private var downloadCheckGeneration = 0
     private var streamLeases: VideoSourceLeases?
     private var timeObserver: Any?
     private var observers: [AnyCancellable] = []
@@ -65,6 +116,24 @@ final class VideoPlayerModel: ObservableObject {
     /// An incognito session (`IncognitoGate`) records no history, progress, statistics or tracker updates.
     var incognito = false
     private var lastSavedAt = 0.0
+    fileprivate struct ProgressSnapshot {
+        let chapter: IosSourceChapter
+        let seconds: Double
+        let progress: Int
+    }
+
+    fileprivate struct ClosingState {
+        fileprivate let snapshot: ProgressSnapshot?
+        fileprivate let library: IosLibrary?
+        fileprivate let request: UUID?
+        fileprivate let player: AVPlayer?
+        fileprivate let chapterID: String
+    }
+
+    private var playbackGeneration = 0
+    private var isClosing = false
+    private var latestSaveSequence = 0
+    private var persistChain: Task<Void, Never>?
 
     init(runtime: IosSources, content: IosSourceContent, chapter: IosSourceChapter) {
         self.runtime = runtime
@@ -93,16 +162,25 @@ final class VideoPlayerModel: ObservableObject {
     func load() async {
         let request = UUID()
         self.request = request
+        isClosing = false
         let selected = chapter
         isLoading = true
         error = nil
+        challenge = nil
         defer { if self.request == request { isLoading = false } }
-        isDownloaded = VideoDownloads.isDownloaded(content: content, chapter: selected)
+        downloadCheckGeneration += 1
+        let downloadCheck = downloadCheckGeneration
+        // One background read feeds both the download mark and offline playback; corrupt manifests fall through
+        // to the network path below.
+        let offline = await VideoDownloads.offlineAsync(content: content, chapter: selected)
+        guard !Task.isCancelled, self.request == request else { return }
+        // A refresh started while this read was running knows more; keep its answer for the download mark.
+        if downloadCheck == downloadCheckGeneration { isDownloaded = offline != nil }
         do {
             // A finished download plays from disk: no source request, no stale hoster, no subtitles to fetch.
-            if let offline = VideoDownloads.offline(content: content, chapter: selected) {
+            if let offline {
                 if position == 0, let saved = try await library?.position(content: content), saved.chapterId == selected.id {
-                    position = Double(saved.scroll)
+                    clock.setPosition(Double(saved.scroll))
                 }
                 try Task.checkCancellation()
                 guard self.request == request else { return }
@@ -123,12 +201,15 @@ final class VideoPlayerModel: ObservableObject {
             // Retire an older player before replacing its lease. A late resolver must never attach after stop().
             let resume = position
             stop(keepStreams: true)
-            position = saved?.chapterId == selected.id ? Double(saved?.scroll ?? 0) : resume
+            clock.setPosition(saved?.chapterId == selected.id ? Double(saved?.scroll ?? 0) : resume)
             streamLeases = leases
             streams = pages
             select(stream: 0)
         } catch {
-            if !Task.isCancelled, self.request == request { self.error = error.localizedDescription }
+            if !Task.isCancelled, self.request == request {
+                self.error = SourceErrorText.describe(error)
+                self.challenge = SourceErrorText.challenge(error)
+            }
         }
     }
 
@@ -146,7 +227,15 @@ final class VideoPlayerModel: ObservableObject {
 
     /// Re-read the download state after a download finishes while the player is open.
     func refreshDownloadState() {
-        isDownloaded = VideoDownloads.isDownloaded(content: content, chapter: chapter)
+        downloadCheckGeneration += 1
+        let generation = downloadCheckGeneration
+        let selected = chapter
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let offline = await VideoDownloads.offlineAsync(content: self.content, chapter: selected)
+            guard self.downloadCheckGeneration == generation, self.chapter.id == selected.id else { return }
+            self.isDownloaded = offline != nil
+        }
     }
 
     /// Switches stream and resumes from the current position.
@@ -165,13 +254,19 @@ final class VideoPlayerModel: ObservableObject {
     }
 
     func move(to target: IosSourceChapter) async {
+        let expectedPlayer = player
+        let expectedChapterID = chapter.id
         await persist()
+        guard !isClosing, chapter.id == expectedChapterID, player === expectedPlayer else { return }
         stop()
+        // The mark belongs to the old episode until the new one has been read.
+        if target.id != chapter.id { isDownloaded = false }
         chapter = target
         await load()
     }
 
     func stop(keepStreams: Bool = false) {
+        subtitleContextID = UUID()
         activity.setActive(false)
         isOffline = false
         Task { await activity.flush() }
@@ -179,6 +274,10 @@ final class VideoPlayerModel: ObservableObject {
         if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         clearExternalSubtitle()
+        if let directory = onlineSubtitleDirectory {
+            try? FileManager.default.removeItem(at: directory)
+            onlineSubtitleDirectory = nil
+        }
         observers.removeAll()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
@@ -189,13 +288,15 @@ final class VideoPlayerModel: ObservableObject {
             streamLeases = nil
         }
         clearNowPlaying()
-        position = 0
-        duration = 0
+        clock.reset()
         isPlaying = false
         lastSavedAt = 0
         audioOptions = []; subtitleOptions = []; selectedAudio = nil; selectedSubtitle = nil
         audioGroup = nil; subtitleGroup = nil
         externalSubtitles = []
+        externalOffsets = [:]
+        externalOriginals = [:]
+        externalNames = [:]
         failedExternal = []
     }
 
@@ -207,7 +308,7 @@ final class VideoPlayerModel: ObservableObject {
     func seek(to seconds: Double) {
         guard let player else { return }
         let target = max(0, duration > 0 ? min(seconds, duration - 0.5) : seconds)
-        position = target
+        clock.setPosition(target)
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         publishNowPlaying()
     }
@@ -227,19 +328,199 @@ final class VideoPlayerModel: ObservableObject {
 
     func selectSubtitle(_ option: AVMediaSelectionOption?) {
         subtitlesOff = option == nil
-        if option != nil { clearExternalSubtitle() }
+        clearExternalSubtitle()
+        selectedSubtitle = option
         guard let group = subtitleGroup, let item = player?.currentItem else { return }
         item.select(option, in: group)
-        selectedSubtitle = option
     }
 
     func selectExternalSubtitle(_ index: Int) {
         guard externalSubtitles.indices.contains(index) else { return }
         subtitlesOff = false
-        preferredSubtitle = externalSubtitles[index].lang
+        if externalSubtitles[index].displayLabel == nil { preferredSubtitle = externalSubtitles[index].lang }
         if let group = subtitleGroup, let item = player?.currentItem { item.select(nil, in: group) }
         selectedSubtitle = nil
         loadExternalSubtitle(index)
+    }
+
+    /// Provider files have already been downloaded and validated by the shared service. They are never fetched
+    /// through SubtitleFile's source-header network path. Attaching an external overlay does not reload AVPlayer.
+    func loadOnlineSubtitle(_ file: IosOnlineSubtitleFile, candidate: IosOnlineSubtitleCandidate, contextID: UUID) throws {
+        let lang = candidate.language ?? ""
+        let provider = candidate.provider == "OPENSUBTITLES" ? "OpenSubtitles" :
+            (candidate.provider == "SUBDL" ? "SubDL" : candidate.provider)
+        let label = [SubtitleLanguage.title(lang), provider, candidate.releaseLabel ?? candidate.title]
+            .compactMap { $0 }.joined(separator: " · ")
+        try attachExternalFile(file, lang: lang, label: label, contextID: contextID)
+    }
+
+    /// User-selected local files are read only. Never write to the input URL.
+    func importLocalSubtitle(_ url: URL, contextID: UUID) async throws {
+        let data = try await Task.detached(priority: .userInitiated) {
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            return try SubtitleFile.readBounded(url)
+        }.value
+        try Task.checkCancellation()
+        guard !isClosing, subtitleContextID == contextID, player != nil else { throw CancellationError() }
+        guard let raw = IosSubtitleFiles.companion.raw(fileName: url.lastPathComponent, bytes: data) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let result = IosSubtitleFiles.companion.normalize(raw: raw, encoding: nil, languageHint: nil)
+        if let file = result.file {
+            try attachExternalFile(file, lang: "", label: file.fileName, contextID: contextID)
+        } else if result.failure == "ENCODING_REQUIRED" {
+            pendingSubtitle = (raw, nil, nil, contextID)
+            subtitleNeedsEncoding = true
+        } else { throw CocoaError(.fileReadCorruptFile) }
+    }
+
+    func cancelSubtitleEncoding() {
+        if let pending = pendingSubtitle, let index = pending.index, selectedExternal == index, cues == nil {
+            failedExternal.insert(index)
+            selectedExternal = nil
+        }
+        pendingSubtitle = nil
+        subtitleNeedsEncoding = false
+    }
+
+    func chooseSubtitleEncoding(_ encoding: String) throws {
+        guard let pending = pendingSubtitle, pending.context == subtitleContextID, !isClosing else {
+            cancelSubtitleEncoding()
+            throw CancellationError()
+        }
+        let result = IosSubtitleFiles.companion.normalize(raw: pending.raw, encoding: encoding, languageHint: pending.lang)
+        guard let file = result.file else { throw CocoaError(.fileReadCorruptFile) }
+        if let index = pending.index {
+            guard selectedExternal == index else { throw CancellationError() }
+            try applyExternalFile(file, index: index)
+        } else {
+            try attachExternalFile(file, lang: "", label: file.fileName, contextID: pending.context)
+        }
+        pendingSubtitle = nil
+        subtitleNeedsEncoding = false
+    }
+
+    private func parsedFile(_ file: IosOnlineSubtitleFile) throws -> IosSubtitles {
+        let data = file.bytes as Data
+        guard !data.isEmpty, data.count <= 8 * 1024 * 1024,
+              let text = String(data: data, encoding: .utf8),
+              file.cacheKey.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+              ["srt", "vtt", "ass", "ssa"].contains((file.fileName as NSString).pathExtension.lowercased())
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let parsed = IosSubtitles.companion.parse(text: text, name: file.fileName)
+        guard !parsed.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return parsed
+    }
+
+    private func attachExternalFile(_ file: IosOnlineSubtitleFile, lang: String, label: String, contextID: UUID) throws {
+        guard !isClosing, subtitleContextID == contextID, player != nil else { throw CancellationError() }
+        let parsed = try parsedFile(file)
+        let ext = (file.fileName as NSString).pathExtension.lowercased()
+        let directory: URL
+        if let existing = onlineSubtitleDirectory {
+            directory = existing
+        } else {
+            directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kototoro-online-subtitles-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            onlineSubtitleDirectory = directory
+        }
+        // A track's original is immutable. Distinct imports of the same text but different source bytes
+        // must not silently overwrite each other's originals.
+        let originalData = file.originalBytes as Data
+        let existingIndex = externalNames.keys.first { index in
+            guard externalSubtitles.indices.contains(index),
+                  let path = URL(string: externalSubtitles[index].url),
+                  path.lastPathComponent.hasPrefix(file.cacheKey),
+                  let original = externalOriginals[index],
+                  let previous = try? SubtitleFile.readBounded(original)
+            else { return false }
+            return previous == originalData
+        }
+        let count = externalOriginals.count
+        guard existingIndex != nil || count < 8 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let index: Int
+        if let existingIndex {
+            index = existingIndex
+        } else {
+            let name = file.cacheKey + "-" + UUID().uuidString
+            let path = directory.appendingPathComponent(name + "." + ext)
+            let original = directory.appendingPathComponent(name + ".original")
+            do {
+                try (file.bytes as Data).write(to: path, options: .withoutOverwriting)
+                try originalData.write(to: original, options: .withoutOverwriting)
+            } catch {
+                try? FileManager.default.removeItem(at: path)
+                try? FileManager.default.removeItem(at: original)
+                throw error
+            }
+            index = externalSubtitles.count
+            externalSubtitles.append(SubtitleTrack(url: path.absoluteString, lang: lang, headers: [:], displayLabel: label))
+            externalOriginals[index] = original
+            externalNames[index] = file.fileName
+        }
+        clearExternalSubtitle()
+        subtitlesOff = false
+        selectedExternal = index
+        selectedSubtitle = nil
+        if let group = subtitleGroup, let item = player?.currentItem { item.select(nil, in: group) }
+        failedExternal.remove(index)
+        installExternalFile(file, parsed: parsed, index: index)
+    }
+
+    private func applyExternalFile(_ file: IosOnlineSubtitleFile, index: Int) throws {
+        installExternalFile(file, parsed: try parsedFile(file), index: index)
+    }
+
+    private func installExternalFile(_ file: IosOnlineSubtitleFile, parsed: IosSubtitles, index: Int) {
+        currentExternalFile = file
+        cues = parsed
+        let sessionKey = "\(index):\(file.cacheKey)"
+        currentSubtitleSessionKey = sessionKey
+        let timingKey = subtitleTimingKey(file, index: index)
+        currentSubtitleTimingKey = timingKey
+        let remembered = externalOffsets[sessionKey] ?? timingKey.map(SubtitleOffsetStorage.offset) ?? 0
+        subtitleOffsetMillis = parsed.canApplyOffset(offsetMillis: remembered) ? remembered : 0
+        refreshSubtitleText()
+        observeCues()
+    }
+
+    /// Offset applies only to the selected external track in this playback context.
+    /// AVPlayer's embedded track timing is not mutable and is deliberately left alone.
+    @discardableResult
+    func setSubtitleOffset(_ millis: Int64) -> Bool {
+        guard selectedExternal != nil, currentExternalFile != nil, let cues, let sessionKey = currentSubtitleSessionKey else { return false }
+        let offset = min(600_000, max(-600_000, millis))
+        guard cues.canApplyOffset(offsetMillis: offset) else { return false }
+        subtitleOffsetMillis = offset
+        // Retain zero in this session to avoid reloading a stale disk record on a failed reset write.
+        externalOffsets[sessionKey] = offset
+        if let timingKey = currentSubtitleTimingKey { SubtitleOffsetStorage.remember(key: timingKey, offset: offset) }
+        refreshSubtitleText()
+        return true
+    }
+
+    private func subtitleTimingKey(_ file: IosOnlineSubtitleFile, index: Int) -> String? {
+        guard !incognito, externalSubtitles.indices.contains(index),
+              let assetURL = (player?.currentItem?.asset as? AVURLAsset)?.url.absoluteString,
+              !assetURL.isEmpty else { return nil }
+        let stream = streams.indices.contains(streamIndex) ? streams[streamIndex] : nil
+        let rawHash = SHA256.hash(data: file.originalBytes as Data).map { String(format: "%02x", $0) }.joined()
+        let track = externalOriginals[index] == nil ? externalSubtitles[index].url : "manual"
+        return IosSubtitleOffsets.companion.key(parts: [
+            "v1", content.sourceName, content.id, chapter.id,
+            stream?.id ?? "offline", stream?.url ?? assetURL, String(streamIndex),
+            track, file.cacheKey, rawHash
+        ])
+    }
+
+    private func refreshSubtitleText() {
+        guard let cues, let time = player?.currentTime().seconds, time.isFinite else {
+            subtitleText = nil
+            return
+        }
+        subtitleText = cues.textAtOffset(ms: Int64(time * 1000), offsetMillis: subtitleOffsetMillis)
     }
 
     /// Embedded subtitles the stream already turns on win; otherwise the viewer's last language, then theirs.
@@ -255,20 +536,35 @@ final class VideoPlayerModel: ObservableObject {
         selectedExternal = index
         failedExternal.remove(index)
         let track = externalSubtitles[index]
+        let context = subtitleContextID
+        let originalURL = externalOriginals[index]
+        let fileName = externalNames[index]
         let streamHeaders = streams.indices.contains(streamIndex) ? streams[streamIndex].headers : [:]
         subtitleTask = Task { [weak self, leases = streamLeases] in
             // Subtitle URLs can use the same proxy; canceling does not release it until this task unwinds.
             defer { withExtendedLifetime(leases) {} }
             do {
-                let text = try await SubtitleFile.download(track, streamHeaders: streamHeaders)
-                let parsed = IosSubtitles.companion.parse(text: text, name: track.url)
+                let raw = try await SubtitleFile.downloadRaw(track, streamHeaders: streamHeaders, fileName: fileName)
                 try Task.checkCancellation()
-                guard let self, self.selectedExternal == index else { return }
-                guard !parsed.isEmpty else { throw URLError(.cannotParseResponse) }
-                self.cues = parsed
-                self.observeCues()
+                guard let self, self.subtitleContextID == context, self.selectedExternal == index else { return }
+                let normalized = IosSubtitleFiles.companion.normalize(raw: raw, encoding: nil, languageHint: track.lang)
+                if var file = normalized.file {
+                    if let originalURL {
+                        let bytes = try SubtitleFile.readBounded(originalURL)
+                        guard let restored = IosSubtitleFiles.companion.withOriginal(file: file, originalBytes: bytes) else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        file = restored
+                    }
+                    try self.applyExternalFile(file, index: index)
+                } else if normalized.failure == "ENCODING_REQUIRED" {
+                    self.pendingSubtitle = (raw, track.lang, index, context)
+                    self.subtitleNeedsEncoding = true
+                } else {
+                    throw URLError(.cannotParseResponse)
+                }
             } catch {
-                guard !Task.isCancelled, let self, self.selectedExternal == index else { return }
+                guard !Task.isCancelled, let self, self.subtitleContextID == context, self.selectedExternal == index else { return }
                 self.failedExternal.insert(index)
                 self.selectedExternal = nil
             }
@@ -282,7 +578,7 @@ final class VideoPlayerModel: ObservableObject {
             [weak self] time in
             MainActor.assumeIsolated {
                 guard let self, let cues = self.cues, time.seconds.isFinite else { return }
-                let text = cues.textAt(ms: Int64(time.seconds * 1000))
+                let text = cues.textAtOffset(ms: Int64(time.seconds * 1000), offsetMillis: self.subtitleOffsetMillis)
                 if text != self.subtitleText { self.subtitleText = text }
             }
         }
@@ -294,6 +590,12 @@ final class VideoPlayerModel: ObservableObject {
         if let cueObserver, let player { player.removeTimeObserver(cueObserver) }
         cueObserver = nil
         cues = nil
+        currentExternalFile = nil
+        currentSubtitleTimingKey = nil
+        currentSubtitleSessionKey = nil
+        subtitleOffsetMillis = 0
+        pendingSubtitle = nil
+        subtitleNeedsEncoding = false
         selectedExternal = nil
         subtitleText = nil
     }
@@ -309,7 +611,13 @@ final class VideoPlayerModel: ObservableObject {
         subtitleOptions = legible?.options.filter { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? []
         selectedAudio = audio.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
         selectedSubtitle = legible.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
-        selectDefaultExternalSubtitle()
+        // Track discovery can finish after a user has selected an external file. Do not show two tracks.
+        if subtitlesOff || selectedExternal != nil {
+            if let legible { item.select(nil, in: legible) }
+            selectedSubtitle = nil
+        } else {
+            selectDefaultExternalSubtitle()
+        }
     }
 
     /// Saves the current moment as a note (Android's video time-point notes) with its frame when the media
@@ -337,15 +645,102 @@ final class VideoPlayerModel: ObservableObject {
     }
 
     func persist() async {
-        guard !incognito else { return }
-        guard position.isFinite, position > 0, let library else { return }
-        let duration = player?.currentItem?.duration.seconds ?? 0
-        let progress = duration.isFinite && duration > 0 ? min(999, Int(position / duration * 1000)) : 0
-        activity.update(library: library, chapter: chapter, index: progress, count: 1000, scroll: Float(position))
-        await activity.flush()
-        do { try await library.recordPosition(content: content, chapter: chapter, index: Int32(progress),
-                                              count: 1000, scroll: Float(position)) }
-        catch { self.error = error.localizedDescription }
+        guard !incognito, !isClosing, let library,
+              let snapshot = makeSnapshot(chapter: chapter, seconds: position, duration: currentDuration()) else { return }
+        await enqueuePersist(snapshot, library: library).value
+    }
+
+    /// Pauses and captures the final position synchronously; the view saves and cleans up asynchronously.
+    fileprivate func beginClosing() -> ClosingState {
+        let closingRequest = request
+        request = nil
+        let closingPlayer = player
+        let closingChapterID = chapter.id
+        isClosing = true
+        subtitleContextID = UUID()
+        playbackGeneration += 1
+        player?.pause()
+        let seconds = currentPlaybackSeconds()
+        if seconds.isFinite, seconds > 0 { clock.setPosition(seconds) }
+        let snapshot = incognito ? nil
+            : makeSnapshot(chapter: chapter, seconds: seconds, duration: currentDuration())
+        return ClosingState(snapshot: snapshot, library: library, request: closingRequest,
+                            player: closingPlayer, chapterID: closingChapterID)
+    }
+
+    /// Saves the closing snapshot, then stops only if this playback was not replaced meanwhile.
+    @discardableResult
+    fileprivate func finishClosing(_ closing: ClosingState) async -> Bool {
+        guard isCurrent(closing) else { return false }
+        if let snapshot = closing.snapshot, let library = closing.library {
+            await enqueuePersist(snapshot, library: library).value
+        }
+        guard isCurrent(closing) else { return false }
+        await finishReadingActivity()
+        guard isCurrent(closing) else { return false }
+        stop()
+        return true
+    }
+
+    private func isCurrent(_ closing: ClosingState) -> Bool {
+        guard isClosing, (request == nil || request == closing.request),
+              chapter.id == closing.chapterID else { return false }
+        switch (player, closing.player) {
+        case (nil, nil): return true
+        case let (current?, expected?): return current === expected
+        default: return false
+        }
+    }
+
+    private func currentPlaybackSeconds() -> Double {
+        let current = player?.currentTime().seconds ?? .nan
+        return current.isFinite && current > 0 ? current : position
+    }
+
+    private func currentDuration() -> Double {
+        let current = player?.currentItem?.duration.seconds ?? .nan
+        if current.isFinite, current > 0 { return current }
+        return duration.isFinite && duration > 0 ? duration : 0
+    }
+
+    private func makeSnapshot(chapter: IosSourceChapter, seconds: Double, duration: Double) -> ProgressSnapshot? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        let total = duration.isFinite && duration > 0 ? duration : 0
+        let progress = total > 0 ? max(0, min(999, Int(seconds / total * 1000))) : 0
+        return ProgressSnapshot(chapter: chapter, seconds: seconds, progress: progress)
+    }
+
+    private func schedulePersist() {
+        guard !incognito, !isClosing, let library,
+              let snapshot = makeSnapshot(chapter: chapter, seconds: position, duration: currentDuration()) else { return }
+        enqueuePersist(snapshot, library: library)
+    }
+
+    @discardableResult
+    private func enqueuePersist(_ snapshot: ProgressSnapshot, library: IosLibrary) -> Task<Void, Never> {
+        latestSaveSequence += 1
+        let sequence = latestSaveSequence
+        let previous = persistChain
+        let task = Task { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self else { return }
+            defer { if self.latestSaveSequence == sequence { self.persistChain = nil } }
+            self.activity.update(library: library, chapter: snapshot.chapter, index: snapshot.progress,
+                                 count: 1000, scroll: Float(snapshot.seconds))
+            await self.activity.flush()
+            guard sequence == self.latestSaveSequence else { return }
+            do {
+                try await library.recordPosition(content: self.content, chapter: snapshot.chapter,
+                                                 index: Int32(snapshot.progress), count: 1000,
+                                                 scroll: Float(snapshot.seconds))
+            } catch {
+                if sequence == self.latestSaveSequence, self.chapter.id == snapshot.chapter.id {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+        persistChain = task
+        return task
     }
 
     private func play(url: URL, headers: [String: String], from start: Double = 0) {
@@ -355,40 +750,55 @@ final class VideoPlayerModel: ObservableObject {
         let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
+        isClosing = false
+        playbackGeneration += 1
+        let generation = playbackGeneration
+        self.player = player
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
                                                       queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, time.seconds.isFinite else { return }
-                self.position = time.seconds
-                if let seconds = player.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 { self.duration = seconds }
-                if abs(self.position - self.lastSavedAt) >= 5 {
-                    self.lastSavedAt = self.position
-                    Task { await self.persist() }
+                guard let self, self.playbackGeneration == generation, !self.isClosing,
+                      time.seconds.isFinite else { return }
+                self.clock.update(position: time.seconds,
+                                  duration: self.player?.currentItem?.duration.seconds)
+                let current = self.clock.position
+                if abs(current - self.lastSavedAt) >= 5 {
+                    self.lastSavedAt = current
+                    self.schedulePersist()
                 }
             }
         }
         NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification, object: item)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, let next = self.next else { return }
-                Task { await self.move(to: next) }
+                guard let self, self.player === player, self.playbackGeneration == generation,
+                      !self.isClosing, let next = self.next else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.player === player, self.playbackGeneration == generation,
+                          !self.isClosing else { return }
+                    await self.move(to: next)
+                }
             }
             .store(in: &observers)
         player.publisher(for: \.timeControlStatus)
             .receive(on: RunLoop.main)
             .sink { [weak self] status in
-                self?.isPlaying = status != .paused
-                self?.isBuffering = status == .waitingToPlayAtSpecifiedRate
-                self?.publishNowPlaying()
-                self?.activity.setActive(status == .playing)
-                Task { await self?.persist() }
+                guard let self, self.player === player, self.playbackGeneration == generation,
+                      !self.isClosing else { return }
+                self.isPlaying = status != .paused
+                self.isBuffering = status == .waitingToPlayAtSpecifiedRate
+                self.publishNowPlaying()
+                self.activity.setActive(status == .playing)
+                self.schedulePersist()
             }
             .store(in: &observers)
         item.publisher(for: \.status)
             .receive(on: RunLoop.main)
             .sink { [weak self] status in
-                if status == .readyToPlay { Task { await self?.loadTracks(item) } }
-                guard let self, status == .failed else { return }
+                guard let self, self.player === player, self.playbackGeneration == generation,
+                      !self.isClosing else { return }
+                if status == .readyToPlay { Task { await self.loadTracks(item) } }
+                guard status == .failed else { return }
                 // Hosters go stale independently; try the episode's next stream before reporting a failure.
                 if self.streamIndex + 1 < self.streams.count {
                     self.select(stream: self.streamIndex + 1)
@@ -397,7 +807,6 @@ final class VideoPlayerModel: ObservableObject {
                 }
             }
             .store(in: &observers)
-        self.player = player
         registerRemoteCommands()
         if start > 1 { player.seek(to: CMTime(seconds: start, preferredTimescale: 600)) }
         player.playImmediately(atRate: rate)
@@ -467,23 +876,86 @@ final class VideoPlayerModel: ObservableObject {
     }
 }
 
+/// Shared geometry for the overlay controls. The player bar is two 44 pt rows with 12 pt between them, sitting
+/// 8 pt above the safe-area bottom; subtitles sit 12 pt above that bar, never on top of it.
+enum VideoPlayerLayout {
+    static let controlDiameter: CGFloat = 44
+    static let rowSpacing: CGFloat = 12
+    static let bottomMargin: CGFloat = 8
+    static let bottomBarHeight: CGFloat = controlDiameter * 2 + rowSpacing
+    static let subtitleSpacing: CGFloat = 12
+    static let subtitleBaseInset: CGFloat = 20
+    static let centerPlayDiameter: CGFloat = 64
+    static let sideActionSpacing: CGFloat = 12
+    static let centerGap: CGFloat = 12
+    static let compactTopBarWidth: CGFloat = 480
+
+    static func subtitleBottomInset(bottomBarHeight: CGFloat, controlsVisible: Bool) -> CGFloat {
+        guard controlsVisible else { return subtitleBaseInset }
+        return max(0, bottomBarHeight) + bottomMargin + subtitleSpacing
+    }
+
+    static func usesCompactTopBar(width: CGFloat) -> Bool {
+        width > 0 && width < compactTopBarWidth
+    }
+}
+
+/// Slider state. A touch drag previews and commits on release; VoiceOver and keyboard steps have no editing session,
+/// so they seek at once. `change` and `editingChanged` return the position to seek to, if any.
+struct VideoScrub {
+    private(set) var target: Double?
+    private var editing = false
+
+    mutating func change(_ value: Double) -> Double? {
+        target = editing ? value : nil
+        return editing ? nil : value
+    }
+
+    mutating func editingChanged(_ active: Bool) -> Double? {
+        editing = active
+        guard !active else { return nil }
+        defer { target = nil }
+        return target
+    }
+}
+
+enum PlayerControlFocus: Hashable {
+    /// The video itself, outside the control layer.
+    case surface
+    /// Assistive focus on a control holds the controls. VoiceOver also visits labels and menu items that are not
+    /// tracked here, so with it running only focus back on the video restarts the timer.
+    static func allowsAutoHide(_ focus: PlayerControlFocus?, voiceOver: Bool) -> Bool {
+        focus == .surface || (focus == nil && !voiceOver)
+    }
+
+    case close, note, episodes, airPlay, pip, streams, more
+    case previous, back10, playPause, forward10, next
+    case scrubber, rate, tracks, fill, rotate, download
+}
+
 /// One set of controls over the video (no system control bar to collide with): shown on tap, hidden after a few
 /// seconds of playback, always shown while paused. PiP and AirPlay use the system controllers.
 struct VideoPlayerView: View {
-    private let controlDiameter: CGFloat = 44
+    private let controlDiameter: CGFloat = VideoPlayerLayout.controlDiameter
     @Environment(LibraryModel.self) private var library
     @EnvironmentObject private var downloads: ReaderDownloadQueue
     @StateObject private var model: VideoPlayerModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @AccessibilityFocusState private var focusedControl: PlayerControlFocus?
     @Namespace private var chrome
     @State private var controlsVisible = true
     @State private var hideTask: Task<Void, Never>?
-    @State private var scrubbing: Double?
+    @State private var scrub = VideoScrub()
+    @State private var bottomBarHeight: CGFloat = VideoPlayerLayout.bottomBarHeight
+    @State private var topBarWidth: CGFloat = 0
     @State private var fill = false
     @State private var pip = PictureInPicture()
     @State private var screenRotation = PlayerScreenRotation()
     @State private var showingEpisodes = false
+    @State private var subtitleSearch: VideoSubtitleSearchRequest?
+    @State private var subtitleTiming: VideoSubtitleSearchRequest?
     @State private var streamPicker: VideoStreamPickerRequest?
     @State private var highlightedStream = 0
     @State private var downloadError: String?
@@ -492,9 +964,11 @@ struct VideoPlayerView: View {
     @State private var noteMessage: String?
 
     init(runtime: IosSources, content: IosSourceContent, chapter: IosSourceChapter, incognito: Bool = false) {
-        let model = VideoPlayerModel(runtime: runtime, content: content, chapter: chapter)
-        model.incognito = incognito
-        _model = StateObject(wrappedValue: model)
+        _model = StateObject(wrappedValue: {
+            let model = VideoPlayerModel(runtime: runtime, content: content, chapter: chapter)
+            model.incognito = incognito
+            return model
+        }())
     }
 
     var body: some View {
@@ -503,18 +977,11 @@ struct VideoPlayerView: View {
             if let player = model.player {
                 PlayerLayerView(player: player, fill: fill, pip: pip)
                     .ignoresSafeArea()
-                    .accessibilityIdentifier("player.view")
+                    .accessibilityHidden(true)
             }
-            // Taps anywhere toggle the controls at once; pinching switches between fit and fill, as the system player
-            // does. A double-tap recognizer here would hold every single tap until the double-tap window ran out.
-            Color.clear
-                .contentShape(Rectangle())
-                .ignoresSafeArea()
-                .onTapGesture { setControls(!controlsVisible) }
-                .gesture(MagnifyGesture().onEnded { value in
-                    let wanted = value.magnification > 1
-                    if wanted != fill { withAnimation(.snappy) { fill = wanted } }
-                })
+            VideoSurface(clock: model.clock, hasPlayer: model.player != nil, controlsVisible: controlsVisible,
+                         focus: $focusedControl, toggleControls: { setControls(!controlsVisible) },
+                         setFill: { wanted in if wanted != fill { withAnimation(.snappy) { fill = wanted } } })
             if model.isLoading || model.isBuffering { ProgressView().tint(.white).controlSize(.large).allowsHitTesting(false) }
             if let error = model.error {
                 VStack(spacing: 12) {
@@ -522,6 +989,12 @@ struct VideoPlayerView: View {
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .accessibilityIdentifier("player.error")
+                    if let challenge = model.challenge {
+                        ChallengeVerifyButton(challenge: challenge, runtime: model.runtime,
+                                              sourceName: model.content.sourceName) {
+                            await model.move(to: model.chapter)
+                        }
+                    }
                     Button("重试") { Task { await model.move(to: model.chapter) } }.buttonStyle(.glass)
                 }
                 .padding()
@@ -531,19 +1004,20 @@ struct VideoPlayerView: View {
             }
             // Above the controls' gradient, which would otherwise dim it; it never takes touches.
             if let text = model.subtitleText {
-                SubtitleOverlay(text: text, raised: controlsVisible)
+                SubtitleOverlay(text: text, bottomInset: VideoPlayerLayout.subtitleBottomInset(
+                    bottomBarHeight: bottomBarHeight, controlsVisible: controlsVisible))
             }
-            // Playback progress for VoiceOver and UI tests, independent of whether the controls are shown.
-            Text("已播放 \(Int(model.position)) 秒")
-                .font(.caption2).opacity(0.01).allowsHitTesting(false)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .accessibilityIdentifier("player.position")
+            // Progress probe for UI tests; VoiceOver reads the same value from the video surface instead.
+            VideoPlaybackProgressText(clock: model.clock)
+                .accessibilityHidden(voiceOver)
         }
         .background(PlayerRotationWindowProbe(rotation: screenRotation).allowsHitTesting(false))
         .statusBarHidden(!controlsVisible)
         .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
         .task { model.library = library.library; await model.load() }
         .onChange(of: model.isPlaying) { _, playing in if playing { scheduleHide() } else { setControls(true) } }
+        .onChange(of: focusedControl) { _, _ in refreshAutoHide() }
+        .onChange(of: voiceOver) { _, _ in refreshAutoHide() }
         .onChange(of: downloads.completedContentKeys) { _, _ in model.refreshDownloadState() }
         .sheet(isPresented: $showingEpisodes, onDismiss: { setControls(true) }) {
             VideoEpisodesView(model: model)
@@ -562,8 +1036,27 @@ struct VideoPlayerView: View {
             .presentationCompactAdaptation(.sheet)
             .presentationContentInteraction(.scrolls)
         }
+        .sheet(item: $subtitleSearch, onDismiss: { setControls(true) }) { request in
+            OnlineSubtitleSearchView(player: model, contextID: request.id)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationCompactAdaptation(.sheet)
+        }
+        .sheet(item: $subtitleTiming, onDismiss: { setControls(true) }) { request in
+            VideoSubtitleTimingView(model: model, contextID: request.id)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCompactAdaptation(.sheet)
+        }
+        .onChange(of: model.subtitleContextID) { _, _ in subtitleSearch = nil; subtitleTiming = nil }
+        .onChange(of: model.subtitleNeedsEncoding) { _, required in
+            if required && subtitleTiming == nil && subtitleSearch == nil {
+                hideTask?.cancel()
+                subtitleTiming = VideoSubtitleSearchRequest(id: model.subtitleContextID)
+            }
+        }
         .onChange(of: model.streamIndex) { _, index in highlightedStream = index }
-        .onChange(of: model.chapter.id) { _, _ in streamPicker = nil }
+        .onChange(of: model.chapter.id) { _, _ in streamPicker = nil; scrub = VideoScrub() }
         .alert("无法下载", isPresented: Binding(get: { downloadError != nil },
                                             set: { if !$0 { downloadError = nil } })) {
             Button("好") { downloadError = nil }
@@ -577,11 +1070,11 @@ struct VideoPlayerView: View {
             Button("好") { noteMessage = nil }
         }
         .onDisappear {
+            let closing = model.beginClosing()
             screenRotation.restore()
             Task {
-                await model.persist()
-                await model.finishReadingActivity()
-                model.stop()
+                let closed = await model.finishClosing(closing)
+                guard closed else { return }
                 await library.refresh()
                 if !model.incognito {
                     await library.trackingAccounts.syncAfterReading(model.content, tracking: library.library?.tracking)
@@ -605,12 +1098,15 @@ struct VideoPlayerView: View {
                 VStack(spacing: 0) {
                     topBar
                     Spacer(minLength: 0)
-                    centerBar
-                    Spacer(minLength: 0)
                     bottomBar
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.top, VideoPlayerLayout.bottomMargin)
+                .padding(.bottom, VideoPlayerLayout.bottomMargin)
+                centerBar
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .ignoresSafeArea()
             }
             .foregroundStyle(.white)
         }
@@ -626,6 +1122,7 @@ struct VideoPlayerView: View {
                 .glassEffect(.regular.interactive(), in: .circle)
                 .glassEffectID("player.close", in: chrome)
                 .accessibilityIdentifier("player.close")
+                .accessibilityFocused($focusedControl, equals: .close)
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.content.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 6) {
@@ -641,16 +1138,14 @@ struct VideoPlayerView: View {
             }
             Spacer(minLength: 0)
             HStack(spacing: 0) {
-                Button("记笔记", systemImage: "note.text.badge.plus") {
-                    hideTask?.cancel()
-                    model.player?.pause()
-                    noteText = ""
-                    noting = true
+                // A narrow bar keeps episodes, AirPlay and lines direct; notes and PiP share one menu.
+                let collapsed = pip.isPossible && VideoPlayerLayout.usesCompactTopBar(width: topBarWidth)
+                if !collapsed {
+                    noteButton.labelStyle(.iconOnly).font(.title3)
+                        .frame(width: controlDiameter, height: controlDiameter)
+                        .contentShape(Rectangle())
+                        .accessibilityFocused($focusedControl, equals: .note)
                 }
-                .labelStyle(.iconOnly).font(.title3)
-                .frame(width: controlDiameter, height: controlDiameter)
-                .contentShape(Rectangle())
-                .accessibilityIdentifier("player.note")
                 if model.chapters.count > 1 {
                     Button("选集", systemImage: "list.bullet") {
                         hideTask?.cancel()
@@ -660,15 +1155,17 @@ struct VideoPlayerView: View {
                     .frame(width: controlDiameter, height: controlDiameter)
                     .contentShape(Rectangle())
                     .accessibilityIdentifier("player.episodes")
+                    .accessibilityFocused($focusedControl, equals: .episodes)
                 }
                 // The route picker draws its own glyph inside the grouped glass capsule.
-                AirPlayButton().frame(width: controlDiameter, height: controlDiameter)
-                if pip.isPossible {
-                    Button("画中画", systemImage: "pip.enter") { pip.start() }
-                        .labelStyle(.iconOnly).font(.title3)
+                AirPlayButton()
+                    .frame(width: controlDiameter, height: controlDiameter)
+                    .accessibilityFocused($focusedControl, equals: .airPlay)
+                if pip.isPossible, !collapsed {
+                    pipButton.labelStyle(.iconOnly).font(.title3)
                         .frame(width: controlDiameter, height: controlDiameter)
                         .contentShape(Rectangle())
-                        .accessibilityIdentifier("player.pip")
+                        .accessibilityFocused($focusedControl, equals: .pip)
                 }
                 if model.streams.count > 1 {
                     Button {
@@ -679,6 +1176,20 @@ struct VideoPlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("player.streams")
+                    .accessibilityFocused($focusedControl, equals: .streams)
+                }
+                if collapsed {
+                    Menu {
+                        noteButton
+                        pipButton
+                    } label: {
+                        Image(systemName: "ellipsis").font(.title3)
+                            .frame(width: controlDiameter, height: controlDiameter)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("更多")
+                    .accessibilityIdentifier("player.more")
+                    .accessibilityFocused($focusedControl, equals: .more)
                 }
             }
             .padding(.horizontal, 4)
@@ -688,25 +1199,62 @@ struct VideoPlayerView: View {
             .glassEffectTransition(.matchedGeometry)
         }
         .buttonStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            guard width > 0, abs(width - topBarWidth) > 0.5 else { return }
+            topBarWidth = width
+        }
+    }
+
+    private var noteButton: some View {
+        Button("记笔记", systemImage: "note.text.badge.plus") {
+            hideTask?.cancel()
+            model.player?.pause()
+            noteText = ""
+            noting = true
+        }
+        .accessibilityIdentifier("player.note")
+    }
+
+    private var pipButton: some View {
+        Button("画中画", systemImage: "pip.enter") { pip.start() }
+            .accessibilityIdentifier("player.pip")
     }
 
     private var centerBar: some View {
-        HStack(spacing: 16) {
-            if let previous = model.previous {
-                circleButton(String(localized: "上一集"), "backward.end.fill", size: 22) { Task { await model.move(to: previous) } }
+        HStack(spacing: 0) {
+            // Equal flexible side columns keep the play button centered even when an adjacent episode is absent.
+            HStack(spacing: VideoPlayerLayout.sideActionSpacing) {
+                if let previous = model.previous {
+                    circleButton(String(localized: "上一集"), "backward.end.fill", size: 22) {
+                        Task { await model.move(to: previous) }
+                    }
                     .accessibilityIdentifier("player.previous")
+                    .accessibilityFocused($focusedControl, equals: .previous)
+                }
+                circleButton(String(localized: "后退 10 秒"), "gobackward.10", size: 26) { model.skip(by: -10) }
+                    .accessibilityFocused($focusedControl, equals: .back10)
             }
-            circleButton(String(localized: "后退 10 秒"), "gobackward.10", size: 26) { model.skip(by: -10) }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.trailing, VideoPlayerLayout.centerGap)
             circleButton(model.isPlaying ? String(localized: "暂停") : String(localized: "播放"),
                          model.isPlaying ? "pause.fill" : "play.fill", size: 40, tinted: true) {
                 model.togglePlay()
             }
             .accessibilityIdentifier("player.playPause")
-            circleButton(String(localized: "前进 10 秒"), "goforward.10", size: 26) { model.skip(by: 10) }
-            if let next = model.next {
-                circleButton(String(localized: "下一集"), "forward.end.fill", size: 22) { Task { await model.move(to: next) } }
+            .accessibilityFocused($focusedControl, equals: .playPause)
+            HStack(spacing: VideoPlayerLayout.sideActionSpacing) {
+                circleButton(String(localized: "前进 10 秒"), "goforward.10", size: 26) { model.skip(by: 10) }
+                    .accessibilityFocused($focusedControl, equals: .forward10)
+                if let next = model.next {
+                    circleButton(String(localized: "下一集"), "forward.end.fill", size: 22) {
+                        Task { await model.move(to: next) }
+                    }
                     .accessibilityIdentifier("player.next")
+                    .accessibilityFocused($focusedControl, equals: .next)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, VideoPlayerLayout.centerGap)
         }
     }
 
@@ -725,19 +1273,15 @@ struct VideoPlayerView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Text(Self.time(scrubbing ?? model.position)).font(.caption.monospacedDigit()).fixedSize()
-                Slider(value: Binding(get: { scrubbing ?? model.position },
-                                      set: { scrubbing = $0 }),
-                       in: 0...max(model.duration, 1)) { editing in
-                    if !editing, let target = scrubbing { model.seek(to: target); scrubbing = nil; scheduleHide() }
-                    if editing { hideTask?.cancel() }
-                }
-                .tint(.white)
-                .disabled(model.duration <= 0)
-                .accessibilityIdentifier("player.scrubber")
-                Text(Self.time(model.duration)).font(.caption.monospacedDigit()).fixedSize().opacity(0.75)
+            VideoProgressRow(clock: model.clock, preview: scrub.target, focus: $focusedControl) { value in
+                commitSeek(scrub.change(value))
+            } onEditingChanged: { editing in
+                if editing { hideTask?.cancel() }
+                commitSeek(scrub.editingChanged(editing))
+                if !editing { scheduleHide() }
             }
+            // A drag interrupted by the controls leaving must not turn later steps into previews.
+            .onDisappear { scrub = VideoScrub() }
             .padding(.horizontal, 14)
             .frame(height: controlDiameter)
             .glassEffect(.regular, in: .capsule)
@@ -765,7 +1309,9 @@ struct VideoPlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("player.rate")
-                    if !model.audioOptions.isEmpty || !model.subtitleOptions.isEmpty || !model.externalSubtitles.isEmpty {
+                    .accessibilityFocused($focusedControl, equals: .rate)
+                    // Online search must remain available even when the source has no subtitle tracks.
+                    if model.player != nil {
                         Menu {
                             if model.audioOptions.count > 1 {
                                 Picker("音轨", selection: Binding(get: { model.selectedAudio }, set: { model.selectAudio($0) })) {
@@ -782,12 +1328,27 @@ struct VideoPlayerView: View {
                                     }
                                 }
                             }
+                            Button {
+                                hideTask?.cancel()
+                                subtitleSearch = VideoSubtitleSearchRequest(id: model.subtitleContextID)
+                            } label: {
+                                Label("搜索在线字幕", systemImage: "magnifyingglass")
+                            }
+                            .accessibilityIdentifier("player.tracks.online")
+                            Button {
+                                hideTask?.cancel()
+                                subtitleTiming = VideoSubtitleSearchRequest(id: model.subtitleContextID)
+                            } label: {
+                                Label("字幕时间偏移与文件", systemImage: "timer")
+                            }
+                            .accessibilityIdentifier("player.tracks.timing")
                         } label: {
                             Image(systemName: "captions.bubble").font(.title3)
                                 .frame(width: controlDiameter, height: controlDiameter)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityIdentifier("player.tracks")
+                        .accessibilityFocused($focusedControl, equals: .tracks)
                     }
                 }
                 .padding(.horizontal, 4)
@@ -804,11 +1365,13 @@ struct VideoPlayerView: View {
                     .labelStyle(.iconOnly).font(.title3)
                     .frame(width: controlDiameter, height: controlDiameter)
                     .contentShape(Rectangle())
+                    .accessibilityFocused($focusedControl, equals: .fill)
                     Button("旋转屏幕", systemImage: "rotate.right") { screenRotation.toggle() }
                         .labelStyle(.iconOnly).font(.title3)
                         .frame(width: controlDiameter, height: controlDiameter)
                         .contentShape(Rectangle())
                         .accessibilityIdentifier("player.rotate")
+                        .accessibilityFocused($focusedControl, equals: .rotate)
                     downloadButton
                 }
                 .padding(.horizontal, 4)
@@ -818,8 +1381,13 @@ struct VideoPlayerView: View {
                 .glassEffectTransition(.matchedGeometry)
             }
             .font(.caption)
+            .frame(height: controlDiameter)
         }
         .buttonStyle(.plain)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            guard height > 0, abs(height - bottomBarHeight) > 0.5 else { return }
+            bottomBarHeight = height
+        }
     }
 
     /// The progress the download queue shows for this episode, once it has a task.
@@ -852,6 +1420,7 @@ struct VideoPlayerView: View {
         .disabled(done || busy)
         .accessibilityLabel(done ? String(localized: "本集已下载") : String(localized: "下载本集"))
         .accessibilityIdentifier("player.download")
+        .accessibilityFocused($focusedControl, equals: .download)
     }
 
     private var subtitleChoice: Binding<SubtitleChoice> {
@@ -888,14 +1457,30 @@ struct VideoPlayerView: View {
         if visible { scheduleHide() } else { hideTask?.cancel() }
     }
 
+    private func commitSeek(_ target: Double?) {
+        guard let target else { return }
+        model.seek(to: target)
+        scheduleHide()
+    }
+
+    private func refreshAutoHide() {
+        if !PlayerControlFocus.allowsAutoHide(focusedControl, voiceOver: voiceOver) {
+            hideTask?.cancel()
+        } else if controlsVisible, model.isPlaying {
+            scheduleHide()
+        }
+    }
+
     /// Controls fade out after a few seconds of playback; paused playback keeps them on screen.
     private func scheduleHide() {
         hideTask?.cancel()
-        guard streamPicker == nil, !showingEpisodes else { return }
+        guard PlayerControlFocus.allowsAutoHide(focusedControl, voiceOver: voiceOver),
+              streamPicker == nil, !showingEpisodes, subtitleSearch == nil, subtitleTiming == nil else { return }
         hideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(3.5))
-            guard !Task.isCancelled, model.isPlaying, scrubbing == nil,
-                  streamPicker == nil, !showingEpisodes else { return }
+            guard !Task.isCancelled, PlayerControlFocus.allowsAutoHide(focusedControl, voiceOver: voiceOver),
+                  model.isPlaying, scrub.target == nil,
+                  streamPicker == nil, !showingEpisodes, subtitleSearch == nil, subtitleTiming == nil else { return }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) { controlsVisible = false }
         }
     }
@@ -1018,9 +1603,13 @@ extension VideoPlayerView {
     }
 
     static func subtitleName(_ track: SubtitleTrack, _ index: Int, failed: Bool) -> String {
-        let name = SubtitleLanguage.title(track.lang) ?? String(localized: "外挂字幕 \(index + 1)")
+        let name = track.displayLabel ?? SubtitleLanguage.title(track.lang) ?? String(localized: "外挂字幕 \(index + 1)")
         return failed ? String(localized: "\(name)（加载失败）") : name
     }
+}
+
+private struct VideoSubtitleSearchRequest: Identifiable {
+    let id: UUID
 }
 
 private enum SubtitleChoice: Hashable {
@@ -1029,10 +1618,85 @@ private enum SubtitleChoice: Hashable {
     case external(Int)
 }
 
+/// The tap and pinch target over the video, and its one accessibility element: position, duration and a named action
+/// that shows or hides the controls. It reads the clock here so a tick never updates the player layer.
+private struct VideoSurface: View {
+    let clock: VideoPlaybackClock
+    let hasPlayer: Bool
+    let controlsVisible: Bool
+    let focus: AccessibilityFocusState<PlayerControlFocus?>.Binding
+    let toggleControls: () -> Void
+    let setFill: (Bool) -> Void
+
+    var body: some View {
+        // Taps anywhere toggle the controls at once; pinching switches between fit and fill, as the system player
+        // does. A double-tap recognizer here would hold every single tap until the double-tap window ran out.
+        Color.clear
+            .contentShape(Rectangle())
+            .ignoresSafeArea()
+            .onTapGesture(perform: toggleControls)
+            .gesture(MagnifyGesture().onEnded { setFill($0.magnification > 1) })
+            .accessibilityElement()
+            .accessibilityLabel("视频播放区域")
+            .accessibilityValue(Text(verbatim: value))
+            .accessibilityAction(.default, toggleControls)
+            .accessibilityAction(named: Text(controlsVisible ? String(localized: "隐藏控件")
+                                                              : String(localized: "显示控件")), toggleControls)
+            .accessibilityIdentifier("player.view")
+            .accessibilityFocused(focus, equals: .surface)
+            .accessibilityHidden(!hasPlayer)
+    }
+
+    private var value: String {
+        let elapsed = String(localized: "已播放 \(Int(clock.position)) 秒")
+        guard clock.duration > 0 else { return elapsed }
+        return "\(elapsed) / \(VideoPlayerView.time(clock.duration))"
+    }
+}
+
+/// Invisible progress text for UI tests; it subscribes to the clock on its own.
+private struct VideoPlaybackProgressText: View {
+    let clock: VideoPlaybackClock
+
+    var body: some View {
+        Text("已播放 \(Int(clock.position)) 秒")
+            .font(.caption2).opacity(0.01).allowsHitTesting(false)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .accessibilityIdentifier("player.position")
+    }
+}
+
+/// Scrubber row: elapsed time, slider, and duration. The parent never reads the clock, so a periodic tick does not
+/// rebuild the top bar, center controls, or bottom tool rows.
+private struct VideoProgressRow: View {
+    let clock: VideoPlaybackClock
+    let preview: Double?
+    let focus: AccessibilityFocusState<PlayerControlFocus?>.Binding
+    let onChange: (Double) -> Void
+    let onEditingChanged: (Bool) -> Void
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
+    var body: some View {
+        let current = preview ?? clock.position
+        HStack(spacing: 10) {
+            Text(VideoPlayerView.time(current)).font(.caption.monospacedDigit()).fixedSize()
+            Slider(value: Binding(get: { preview ?? clock.position }, set: onChange),
+                   in: 0...max(clock.duration, 1), onEditingChanged: onEditingChanged)
+                .tint(.white)
+                .disabled(clock.duration <= 0)
+                // Seconds for VoiceOver only: UI tests adjust the slider through its default percentage value.
+                .accessibilityValue(Text("已播放 \(Int(current)) 秒"), isEnabled: voiceOver)
+                .accessibilityIdentifier("player.scrubber")
+                .accessibilityFocused(focus, equals: .scrubber)
+            Text(VideoPlayerView.time(clock.duration)).font(.caption.monospacedDigit()).fixedSize().opacity(0.75)
+        }
+    }
+}
+
 /// External subtitle text over the video, above the controls' bottom bar while they are shown.
 private struct SubtitleOverlay: View {
     let text: String
-    let raised: Bool
+    let bottomInset: CGFloat
 
     var body: some View {
         Text(text)
@@ -1043,10 +1707,10 @@ private struct SubtitleOverlay: View {
             .padding(.horizontal, 10).padding(.vertical, 4)
             .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
             .padding(.horizontal, 24)
-            .padding(.bottom, raised ? 96 : 20)
+            .padding(.bottom, bottomInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .allowsHitTesting(false)
-            .animation(.easeInOut(duration: 0.2), value: raised)
+            .animation(.easeInOut(duration: 0.2), value: bottomInset)
             .accessibilityIdentifier("player.subtitle")
     }
 }
@@ -1081,10 +1745,18 @@ enum SubtitleLanguage {
 }
 
 /// A side-loaded subtitle of the current stream, copied out of the shared page model.
-struct SubtitleTrack: Hashable {
+struct SubtitleTrack: Hashable, Sendable {
     let url: String
     let lang: String
     let headers: [String: String]
+    let displayLabel: String?
+
+    init(url: String, lang: String, headers: [String: String], displayLabel: String? = nil) {
+        self.url = url
+        self.lang = lang
+        self.headers = headers
+        self.displayLabel = displayLabel
+    }
 }
 
 extension SubtitleTrack {
@@ -1093,31 +1765,82 @@ extension SubtitleTrack {
 
 /// Downloads a subtitle file with the stream's headers (sites check Referer on every request) plus the track's own.
 enum SubtitleFile {
-    static func download(_ track: SubtitleTrack, streamHeaders: [String: String]) async throws -> String {
-        guard let url = URL(string: track.url) else { throw URLError(.badURL) }
-        // A downloaded episode keeps its subtitles beside it: read the file instead of asking the network.
-        if url.isFileURL {
-            return decode(try await Task.detached(priority: .userInitiated) { try Data(contentsOf: url) }.value)
+    static let maximumBytes = 8 * 1024 * 1024
+
+    static func readBounded(_ url: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: min(64 * 1024, maximumBytes + 1 - data.count)), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
         }
-        var request = URLRequest(url: url, timeoutInterval: 30)
-        for (name, value) in streamHeaders.merging(track.headers, uniquingKeysWith: { _, own in own }) {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw URLError(.badServerResponse)
-        }
-        return decode(data)
+        guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return data
     }
 
-    /// UTF-8 (with or without BOM), UTF-16 with BOM, then GB 18030, common for Chinese SubRip files.
-    static func decode(_ data: Data) -> String {
-        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]),
-           let text = String(data: data, encoding: .utf16) { return text }
-        if let text = String(data: data, encoding: .utf8) { return text }
-        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-        return String(data: data, encoding: gb18030) ?? String(decoding: data, as: UTF8.self)
+    static func downloadRaw(_ track: SubtitleTrack, streamHeaders: [String: String], fileName: String? = nil) async throws -> IosRawSubtitle {
+        guard let url = URL(string: track.url) else { throw URLError(.badURL) }
+        let data: Data
+        if url.isFileURL {
+            data = try await Task.detached(priority: .userInitiated) { try readBounded(url) }.value
+        } else {
+            var request = URLRequest(url: url, timeoutInterval: 30)
+            for (name, value) in streamHeaders.merging(track.headers, uniquingKeysWith: { _, own in own }) {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            let (body, response) = try await URLSession.shared.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            guard response.expectedContentLength <= Int64(maximumBytes) else { throw CocoaError(.fileReadCorruptFile) }
+            var bounded = Data()
+            for try await byte in body {
+                guard bounded.count < maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
+                bounded.append(byte)
+            }
+            data = bounded
+        }
+        guard let raw = IosSubtitleFiles.companion.raw(fileName: fileName ?? url.lastPathComponent, bytes: data) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return raw
+    }
+}
+
+/// Local preference only: exact hashed stream/episode/track identity, no plaintext metadata or cloud backup.
+@MainActor
+private enum SubtitleOffsetStorage {
+    static func offset(_ key: String) -> Int64 { read().offset(key: key) }
+
+    static func remember(key: String, offset: Int64) {
+        var directory = location().deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var resources = URLResourceValues()
+            resources.isExcludedFromBackup = true
+            try directory.setResourceValues(resources)
+            let records = read()
+            records.remember(key: key, offsetMillis: offset)
+            try Data(records.encode().utf8).write(to: location(), options: .atomic)
+        } catch {
+            // The active session still uses the offset. Storage errors must not interrupt playback.
+        }
+    }
+
+    private static func location() -> URL {
+        URL.applicationSupportDirectory
+            .appendingPathComponent("SubtitleTiming", isDirectory: true)
+            .appendingPathComponent("offsets.txt")
+    }
+
+    private static func read() -> IosSubtitleOffsets {
+        let url = location()
+        guard let count = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, count <= 16_384,
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return IosSubtitleOffsets.companion.decode(text: "")
+        }
+        return IosSubtitleOffsets.companion.decode(text: text)
     }
 }
 

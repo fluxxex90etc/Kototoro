@@ -65,6 +65,11 @@ class AppSettingsNavIndicatorMigrationTest {
 			values[firstArg<String>()] = secondArg<String>()
 			editor
 		}
+		every { editor.putInt(any(), any()) } answers {
+			values[firstArg<String>()] = secondArg<Int>()
+			editor
+		}
+		every { preferences.all } answers { values.toMap() }
 	}
 
 	@AfterEach
@@ -78,7 +83,7 @@ class AppSettingsNavIndicatorMigrationTest {
 	}
 
 	@Test
-	fun `fresh install has no stored flags and gets labels below, full width off`() {
+	fun `install with no stored nav flags and no fresh-install seed keeps full width off`() {
 		val settings = freshSettings()
 
 		settings.navIndicatorStyle shouldBe NavIndicatorStyle.LABELS_BELOW
@@ -137,5 +142,30 @@ class AppSettingsNavIndicatorMigrationTest {
 
 		settings.navIndicatorStyle shouldBe NavIndicatorStyle.LABELS_RIGHT
 		settings.isNavFullWidth shouldBe true
+	}
+
+	@Test
+	fun `fresh install gets labels below with full width on`() {
+		val settings = freshSettings()
+
+		settings.reconcileAfterAppUpgrade(currentVersion = 2)
+
+		values[AppSettings.KEY_NAV_INDICATOR_STYLE] shouldBe NavIndicatorStyle.LABELS_BELOW.name
+		values[AppSettings.KEY_NAV_FULL_WIDTH] shouldBe true
+		settings.navIndicatorStyle shouldBe NavIndicatorStyle.LABELS_BELOW
+		settings.isNavFullWidth shouldBe true
+	}
+
+	@Test
+	fun `upgrade keeps an existing user's full width off`() {
+		val settings = freshSettings()
+		values[AppSettings.KEY_APP_VERSION] = 1
+		values[AppSettings.KEY_NAV_INDICATOR_STYLE] = NavIndicatorStyle.LABELS_BELOW.name
+		values[AppSettings.KEY_NAV_FULL_WIDTH] = false
+
+		settings.reconcileAfterAppUpgrade(currentVersion = 2)
+
+		settings.isNavFullWidth shouldBe false
+		values[AppSettings.KEY_NAV_FULL_WIDTH] shouldBe false
 	}
 }

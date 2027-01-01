@@ -5,14 +5,17 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -21,6 +24,8 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toSize
+import com.kyant.backdrop.CachedGlassShape
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -44,6 +49,19 @@ private const val GlassStaticHighlightAngleDeg = 45f
 /** `vibrancy()`'s saturation, applied by the lens shader when a lens is drawn. */
 private const val GlassLensVibrancySaturation = 1.5f
 
+/**
+ * Wraps [base] so source-over glass surfaces render with [androidx.compose.ui.graphics.CompositingStrategy.Auto]
+ * instead of allocating a surface-sized offscreen FBO.
+ */
+fun autoCompositingBackdrop(base: Backdrop): Backdrop =
+    if (base.prefersAutoCompositing) {
+        base
+    } else {
+        object : Backdrop by base {
+            override val prefersAutoCompositing: Boolean get() = true
+        }
+    }
+
 @Composable
 fun SharedLiquidGlassSurface(
     backdrop: Backdrop,
@@ -58,6 +76,9 @@ fun SharedLiquidGlassSurface(
     exportedBackdrop: LayerBackdrop? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val lensShape = (shape as? CachedGlassShape)?.original ?: shape
+    // Backdrop sets its clip in the placement layer, which only follows a morphing shape through a state read.
+    val currentShape by rememberUpdatedState(shape)
     val tuningScope = GlassTuningScope.fromRole(componentRole)
     val colors = MaterialTheme.colorScheme
     val isDark = colors.onBackground.luminance() > 0.5f
@@ -114,6 +135,13 @@ fun SharedLiquidGlassSurface(
         }
     }
 
+    val hairline = if (tuning.isOn(tuningScope, GlassTuningParam.HAIRLINE_ENABLED)) {
+        (if (isDark) Color.White else colors.outlineVariant).copy(
+            alpha = tuning.value(tuningScope, GlassTuningParam.HAIRLINE_ALPHA),
+        )
+    } else {
+        Color.Unspecified
+    }
     CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
         Box(
             modifier = modifier
@@ -121,14 +149,17 @@ fun SharedLiquidGlassSurface(
                 .drawBackdrop(
                     backdrop = backdrop,
                     exportedBackdrop = exportedBackdrop,
-                    shape = { shape },
+                    shape = { currentShape },
                     effects = {
                         // lens() requires a CornerBasedShape or the kyant
                         // RoundedRectangularShape; guard so callers passing a
                         // plain RectangleShape (edge-to-edge top chrome) degrade
                         // to blur instead of crashing during composition.
                         val press = resolveGlassPressProgress(pressFeedbackEnabled, pressProgress.value)
-                        val lensParams = if (shape is CornerBasedShape || shape is RoundedRectangularShape) {
+                        val lensParams = if (
+                            lensShape is CornerBasedShape || lensShape is RoundedRectangularShape ||
+                            lensShape is LiquidPillsShape
+                        ) {
                             val lensBoost = 1f +
                                 tuning.value(tuningScope, GlassTuningParam.PRESS_LENS_STRENGTH) * press
                             val lensHeightDp = tuning.value(
@@ -147,7 +178,7 @@ fun SharedLiquidGlassSurface(
                                 // arc artifacts and corner discontinuities on small surfaces —
                                 // compact tab rails, pills, group controls.
                                 resolveGlassLensParameters(
-                                    shape = shape,
+                                    shape = lensShape,
                                     size = size,
                                     layoutDirection = layoutDirection,
                                     density = this,
@@ -178,19 +209,33 @@ fun SharedLiquidGlassSurface(
                         }
                         blur(tuning.value(tuningScope, GlassTuningParam.BLUR_RADIUS_DP).dp.toPx())
                         if (lensParams != null) {
-                            lens(
-                                refractionHeight = lensParams.refractionHeight,
-                                refractionAmount = lensParams.refractionAmount,
-                                depthEffect = tuning.isOn(tuningScope, GlassTuningParam.DEPTH_EFFECT),
-                                chromaticAberration = tuning.isOn(
-                                    tuningScope,
-                                    GlassTuningParam.CHROMATIC_ABERRATION,
-                                ) || (press > 0f && tuning.isOn(
-                                    tuningScope,
-                                    GlassTuningParam.PRESS_CHROMATIC_ABERRATION,
-                                )),
-                                saturation = if (vibrancy) GlassLensVibrancySaturation else 1f,
-                            )
+                            val depthEffect = tuning.isOn(tuningScope, GlassTuningParam.DEPTH_EFFECT)
+                            val chromaticAberration = tuning.isOn(
+                                tuningScope,
+                                GlassTuningParam.CHROMATIC_ABERRATION,
+                            ) || (press > 0f && tuning.isOn(
+                                tuningScope,
+                                GlassTuningParam.PRESS_CHROMATIC_ABERRATION,
+                            ))
+                            val lensSaturation = if (vibrancy) GlassLensVibrancySaturation else 1f
+                            if (lensShape is LiquidPillsShape) {
+                                liquidLens(
+                                    shape = lensShape,
+                                    refractionHeight = lensParams.refractionHeight,
+                                    refractionAmount = lensParams.refractionAmount,
+                                    depthEffect = depthEffect,
+                                    chromaticAberration = chromaticAberration,
+                                    saturation = lensSaturation,
+                                )
+                            } else {
+                                lens(
+                                    refractionHeight = lensParams.refractionHeight,
+                                    refractionAmount = lensParams.refractionAmount,
+                                    depthEffect = depthEffect,
+                                    chromaticAberration = chromaticAberration,
+                                    saturation = lensSaturation,
+                                )
+                            }
                         }
                     },
                     highlight = {
@@ -205,7 +250,7 @@ fun SharedLiquidGlassSurface(
                         val edgeStyle = resolveGlassHighlightStyle(
                             tuning.value(tuningScope, GlassTuningParam.HIGHLIGHT_STYLE).toInt(),
                             angle = GlassStaticHighlightAngleDeg,
-                        )
+                        ).let { if (lensShape is LiquidPillsShape) LiquidRimStyle(it, lensShape) else it }
                         when {
                             pressRimOn -> Highlight(
                                 style = edgeStyle,
@@ -279,27 +324,32 @@ fun SharedLiquidGlassSurface(
                 // separator line (same family as the shadow), not the Liquid
                 // Glass specular highlight.
                 .then(
-                    if (tuning.isOn(tuningScope, GlassTuningParam.HAIRLINE_ENABLED)) {
-                        Modifier.border(
-                            width = 1.dp,
-                            color = if (isDark) {
-                                Color.White.copy(alpha = tuning.value(
-                                    tuningScope,
-                                    GlassTuningParam.HAIRLINE_ALPHA,
-                                ))
-                            } else {
-                                colors.outlineVariant.copy(alpha = tuning.value(
-                                    tuningScope,
-                                    GlassTuningParam.HAIRLINE_ALPHA,
-                                ))
-                            },
-                            shape = shape,
-                        )
-                    } else {
-                        Modifier
+                    when {
+                        shape is CachedGlassShape -> shape.foreground(hairline)
+                        hairline != Color.Unspecified -> Modifier.border(1.dp, hairline, shape)
+                        else -> Modifier
                     },
                 ),
             content = content,
         )
+    }
+}
+
+/** Cached masks clip drawing only. Intercept transparent corners before a child handles the down. */
+fun Modifier.dismissOnGlassCornerTap(
+    shape: CachedGlassShape,
+    onDismiss: () -> Unit,
+    visibleHeightPx: (() -> Float)? = null,
+): Modifier = pointerInput(shape, onDismiss, visibleHeightPx) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (!shape.contains(down.position, size.toSize(), this, visibleHeightPx?.invoke())) {
+            down.consume()
+            val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
+            if (up != null) {
+                up.consume()
+                onDismiss()
+            }
+        }
     }
 }

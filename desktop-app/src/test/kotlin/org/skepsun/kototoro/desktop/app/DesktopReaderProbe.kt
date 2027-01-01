@@ -1,10 +1,12 @@
 package org.skepsun.kototoro.desktop.app
 
 import org.skepsun.kototoro.core.db.DATABASE_VERSION
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.Image
 import org.skepsun.kototoro.desktop.runtime.DesktopRuntime
@@ -20,10 +22,14 @@ internal object DesktopReaderProbe {
         val session = runBlocking { DesktopSession.open(root) }
         val controller = DesktopController(session)
         try {
-            if (mode == "reader-write") runBlocking { controller.importJar(Path.of(args[6])).join() }
+            if (mode != "reader-read") runBlocking { controller.importJar(Path.of(args[6])).join() }
             check(session.startupErrors.isEmpty()) { session.startupErrors.joinToString() }
-            runDesktopComposeUiTest(width = if (mode == "reader-read") 920 else 1260,
-                height = if (mode == "reader-read") 620 else 850) {
+            val width = when (mode) {
+                "reader-read" -> 920
+                "reader-adaptive-width-narrow" -> 620
+                else -> 1260
+            }
+            runDesktopComposeUiTest(width = width, height = if (mode == "reader-read") 620 else 850) {
                 setContent { DesktopApp(controller) }
                 fun settled(allowError: Boolean = false) {
                     waitUntil(timeoutMillis = 15_000) { !controller.state.value.busy }
@@ -81,6 +87,110 @@ internal object DesktopReaderProbe {
                 settled()
                 val chapters = requireNotNull(controller.state.value.content?.chapters)
                 check(chapters.size == 2)
+                if (mode.startsWith("reader-adaptive-width-")) {
+                    val settings = controller.state.value.readerSettings.copy(
+                        mode = DesktopReaderMode.CONTINUOUS, readerModeDetection = false,
+                    )
+                    runBlocking { controller.readerSettings(settings).join() }
+                    onNodeWithTag("preview-read").performClick()
+                    waitUntil(timeoutMillis = 15_000) { controller.state.value.readerScrollReady }
+                    settled()
+                    val viewport = onNodeWithTag("reader-viewport").fetchSemanticsNode().boundsInRoot
+                    val available = viewport.width - with(density) { 16.dp.roundToPx() }
+                    val cap = with(density) { AUTO_WEBTOON_MAX_WIDTH_DP.dp.roundToPx() }
+                    if (mode.endsWith("wide")) check(available > cap) else check(available < cap)
+                    fun verifyStrip(expectedWidth: Float) {
+                        val strip = onNodeWithTag("reader-scroll-list").fetchSemanticsNode().boundsInRoot
+                        val expectedLeft = viewport.left + (available - expectedWidth) / 2f
+                        check(kotlin.math.abs(strip.width - expectedWidth) <= 2f) { "Width: $strip vs $expectedWidth" }
+                        check(kotlin.math.abs(strip.left - expectedLeft) <= 2f) { "Position: $strip vs $expectedLeft" }
+                    }
+                    verifyStrip(minOf(available, cap.toFloat()))
+                    snapshot("auto")
+                    runBlocking { controller.readerSettings(settings.copy(webtoonWidthPercent = 100)).join() }
+                    settled()
+                    verifyStrip(available)
+                    return@runDesktopComposeUiTest
+                }
+                if (mode == "reader-scrub" || mode == "reader-strip-scrub") {
+                    val strip = mode == "reader-strip-scrub"
+                    val chapter = chapters.first()
+                    val settings = controller.state.value.readerSettings.copy(
+                        mode = if (strip) DesktopReaderMode.CONTINUOUS else DesktopReaderMode.SINGLE,
+                        readerModeDetection = false, liveSeek = true,
+                    )
+                    runBlocking {
+                        controller.readerSettings(settings).join()
+                        controller.downloadChapter(chapter).join()
+                    }
+                    waitUntil(timeoutMillis = 15_000) {
+                        session.downloadStore.find(content.id, chapter)?.isComplete == true
+                    }
+                    System.setProperty("fixture.reader.offline", "true")
+                    onNodeWithTag("preview-read").performClick()
+                    if (strip) {
+                        waitUntil(timeoutMillis = 15_000) {
+                            controller.state.value.readerScrollReady &&
+                                runBlocking { session.library.progress(content.id) }?.page == 0
+                        }
+                    } else ready(0, 1)
+                    val initial = checkNotNull(runBlocking { session.library.progress(content.id) })
+                    val last = controller.state.value.pages.lastIndex
+                    check(last > 1)
+                    check(session.downloadStore.hasOfflinePages(content.id, chapter, controller.state.value.pages))
+                    if (strip) {
+                        runBlocking { controller.seekPage(last, chapter.id, live = true).join() }
+                        waitUntil(timeoutMillis = 15_000) {
+                            controller.state.value.readerScrollReady && controller.state.value.pageIndex == last
+                        }
+                        // Hold at the end longer than the normal scroll-history debounce.
+                        Thread.sleep(350)
+                        val during = checkNotNull(runBlocking { session.library.progress(content.id) })
+                        check(during.page == initial.page && during.percent == initial.percent &&
+                            during.furthestChapterId == initial.furthestChapterId) {
+                            "Strip preview changed saved progress: before=$initial after=$during"
+                        }
+                        val previewNavigation = controller.state.value.readerNavigation
+                        runBlocking { controller.seekPage(0, chapter.id, live = false).join() }
+                        controller.continuousProgress(chapter.id, previewNavigation, last, 0f, last, true)
+                        waitUntil(timeoutMillis = 15_000) {
+                            controller.state.value.readerScrollReady && controller.state.value.pageIndex == 0
+                        }
+                        Thread.sleep(350)
+                        val returned = checkNotNull(runBlocking { session.library.progress(content.id) })
+                        check(returned.page == initial.page && returned.percent == initial.percent &&
+                            returned.furthestChapterId == initial.furthestChapterId)
+                        runBlocking { controller.seekPage(last, chapter.id, live = false).join() }
+                        waitUntil(timeoutMillis = 15_000) {
+                            controller.state.value.readerScrollReady && controller.state.value.pageIndex == last &&
+                                runBlocking { session.library.progress(content.id) }?.percent != initial.percent
+                        }
+                        return@runDesktopComposeUiTest
+                    }
+                    val slider = onNodeWithTag("reader-page-slider").assertIsDisplayed()
+                    slider.performTouchInput { down(centerLeft + Offset(1f, 0f)); moveTo(centerRight - Offset(1f, 0f)) }
+                    waitUntil(timeoutMillis = 15_000) { controller.state.value.pageIndex == last }
+                    check(runBlocking { session.library.progress(content.id) } == initial) {
+                        "Dragging to the last page changed saved progress before release"
+                    }
+                    slider.performTouchInput { moveTo(centerLeft + Offset(1f, 0f)) }
+                    waitUntil(timeoutMillis = 15_000) { controller.state.value.pageIndex == 0 }
+                    slider.performTouchInput { up() }
+                    settled()
+                    val returned = checkNotNull(runBlocking { session.library.progress(content.id) })
+                    check(returned.page == initial.page && returned.percent == initial.percent &&
+                        returned.furthestChapterId == initial.furthestChapterId) {
+                        "Returning to the first page retained completion from the preview"
+                    }
+                    slider.performTouchInput { down(centerRight - Offset(1f, 0f)) }
+                    waitUntil(timeoutMillis = 15_000) { controller.state.value.pageIndex == last }
+                    check(runBlocking { session.library.progress(content.id) }?.page == 0)
+                    slider.performTouchInput { up() }
+                    waitUntil(timeoutMillis = 15_000) {
+                        runBlocking { session.library.progress(content.id) }?.page == last
+                    }
+                    return@runDesktopComposeUiTest
+                }
                 if (mode == "reader-read") System.setProperty("fixture.reader.offline", "true")
                 // Page 3 (index 14) fails from the start: the reader prefetches it in the background as soon as the chapter
                 // opens, and a failed prefetch must leave the turn to page 3 to report the error.

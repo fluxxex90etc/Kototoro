@@ -33,7 +33,10 @@ internal object DesktopReaderSettingsProbe {
                 check((stored["crop_continuous"] as? SourcePreferenceValue.Toggle)?.value == false)
                 check((stored["animation"] as? SourcePreferenceValue.Text)?.value == "NONE")
                 check((stored["reader_chapter_title_bottom"] as? SourcePreferenceValue.Toggle)?.value == true)
+                check(stored["reader_hide_menu_blur"] == SourcePreferenceValue.Toggle(true))
                 check((stored["page_numbers"] as? SourcePreferenceValue.Toggle)?.value == true)
+                check(stored["webtoon_width_percent"] == SourcePreferenceValue.Integer(60))
+                check(controller.state.value.readerSettings.webtoonWidthPercent == 60)
             } else {
                 runDesktopComposeUiTest(width = 1260, height = 850) {
                     setContent { DesktopApp(controller) }
@@ -68,6 +71,24 @@ internal object DesktopReaderSettingsProbe {
                     }
                     onNodeWithTag("reader-webtoon-settings-content").assertDoesNotExist()
                     changeMode("CONTINUOUS")
+                    val autoWidth = onNodeWithTag("reader-setting-webtoon-auto-width")
+                    val widthSlider = onNodeWithTag("reader-setting-webtoon-width")
+                    val preferences = session.storage.preferences.open("desktop_reader")
+                    autoWidth.performScrollTo().assertIsOn()
+                    widthSlider.assertDoesNotExist()
+                    check("webtoon_width_percent" !in preferences.snapshot())
+                    autoWidth.performClick(); idle()
+                    autoWidth.assertIsOff()
+                    widthSlider.assertExists()
+                    check(preferences.snapshot()["webtoon_width_percent"] == SourcePreferenceValue.Integer(100))
+                    autoWidth.performClick(); idle()
+                    autoWidth.assertIsOn()
+                    widthSlider.assertDoesNotExist()
+                    check("webtoon_width_percent" !in preferences.snapshot())
+                    runBlocking {
+                        controller.readerSettings(controller.state.value.readerSettings.copy(webtoonWidthPercent = 60)).join()
+                    }
+                    autoWidth.assertIsOff()
                     onNodeWithTag("reader-setting-webtoon-gaps").performScrollTo().assertIsOff().performClick(); idle()
                     onNodeWithTag("reader-setting-animation").performScrollTo().assertIsNotEnabled()
                     onNodeWithTag("reader-setting-crop").performScrollTo().assertIsOff().performClick(); idle()
@@ -82,6 +103,8 @@ internal object DesktopReaderSettingsProbe {
                     onNodeWithTag("reader-setting-crop").performScrollTo().assertIsOn()
                     onNodeWithTag("reader-setting-chapter-title-bottom").performScrollTo().assertIsOff().performClick(); idle()
                     onNodeWithTag("reader-setting-page-numbers").performScrollTo().assertIsOff().performClick(); idle()
+                    onNodeWithTag("reader-setting-hide-menu-blur").performScrollTo().assertIsOff().performClick()
+                    idle()
                     onNodeWithTag("reader-setting-reduce-preloading").performScrollTo().assertIsOff().performClick(); idle()
                     onNodeWithTag("reader-setting-speed-slider").performScrollTo()
                         .performSemanticsAction(SemanticsActions.SetProgress) { it(.65f) }; idle()
@@ -112,6 +135,7 @@ internal object DesktopReaderSettingsProbe {
         check(settings.fitMode == ZoomMode.FIT_WIDTH)
         check(settings.animation == ReaderAnimation.NONE)
         check(settings.chapterTitleAtBottom && settings.pageNumbers)
+        check(settings.hideMenuBlur)
         check(settings.webtoonGaps && settings.reducePagePreloading)
         check(kotlin.math.abs(settings.autoScrollSpeed - .65f) < .001f)
         check(settings.cropPaged && !settings.cropContinuous)

@@ -6,7 +6,9 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.unit.Density
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.BackdropQuality
+import com.kyant.backdrop.BottomClippedBackdrop
 import org.skepsun.kototoro.core.ui.glass.GlassSurfaceRoute
+import org.skepsun.kototoro.details.ui.compose.state.CompactDetailsPaneAnchor
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -76,11 +78,75 @@ class DetailsPaneGlassPolicyTest {
     }
 
     @Test
+    fun `compact chapter panel backdrop enables auto compositing and clamps visible height`() {
+        val base = object : Backdrop {
+            override val isCoordinatesDependent: Boolean = true
+            override fun DrawScope.drawBackdrop(
+                density: Density,
+                coordinates: LayoutCoordinates?,
+                layerBlock: (GraphicsLayerScope.() -> Unit)?,
+            ) = Unit
+        }
+        var rawHeight = -12f
+        val wrapped = compactChapterPanelBackdrop(base) { rawHeight }
+        assertTrue(wrapped.prefersAutoCompositing)
+        assertTrue(wrapped is BottomClippedBackdrop)
+        assertEquals(0f, (wrapped as BottomClippedBackdrop).visibleHeightPx)
+        rawHeight = 840f
+        assertEquals(840f, wrapped.visibleHeightPx)
+    }
+
+    @Test
+    fun `compact panel pre-reveal staging never clips once visible`() {
+        assertFalse(shouldPreMeasureCompactChapterPanel(panelExpanding = false, stage = COMPACT_PANEL_STAGE_UNMEASURED))
+        assertFalse(shouldPreMeasureCompactChapterPanel(panelExpanding = false, stage = COMPACT_PANEL_STAGE_SHELL))
+        assertFalse(shouldPreMeasureCompactChapterPanel(panelExpanding = false, stage = COMPACT_PANEL_STAGE_FULL))
+        assertFalse(shouldPreMeasureCompactChapterPanel(panelExpanding = true, stage = COMPACT_PANEL_STAGE_UNMEASURED))
+        assertTrue(shouldPreMeasureCompactChapterPanel(panelExpanding = true, stage = COMPACT_PANEL_STAGE_SHELL))
+        assertTrue(shouldPreMeasureCompactChapterPanel(panelExpanding = true, stage = COMPACT_PANEL_STAGE_INITIAL_ROWS))
+        assertTrue(shouldPreMeasureCompactChapterPanel(panelExpanding = true, stage = COMPACT_PANEL_STAGE_FULL))
+        assertEquals(0f, compactChapterPanelMeasureHeightFraction(COMPACT_PANEL_STAGE_UNMEASURED, panelVisible = false))
+        assertEquals(0f, compactChapterPanelMeasureHeightFraction(COMPACT_PANEL_STAGE_SHELL, panelVisible = false))
+        assertEquals(0.34f, compactChapterPanelMeasureHeightFraction(COMPACT_PANEL_STAGE_INITIAL_ROWS, panelVisible = false))
+        assertEquals(1f, compactChapterPanelMeasureHeightFraction(COMPACT_PANEL_STAGE_FULL, panelVisible = false))
+        for (stage in COMPACT_PANEL_STAGE_UNMEASURED..COMPACT_PANEL_STAGE_FULL) {
+            assertEquals(1f, compactChapterPanelMeasureHeightFraction(stage, panelVisible = true))
+        }
+    }
+
+    @Test
     fun `wide summary offscreen cache runs only when live-glass summary cards are active`() {
         for (route in GlassSurfaceRoute.entries) {
             assertEquals(route == GlassSurfaceRoute.Live, shouldCacheWideSummary(true, true, route))
             assertFalse(shouldCacheWideSummary(hasContentBackdrop = false, showSummaryCards = true, glassRoute = route))
             assertFalse(shouldCacheWideSummary(hasContentBackdrop = true, showSummaryCards = false, glassRoute = route))
         }
+    }
+
+    @Test
+    fun `chapter motion yields to reduced effects e-ink television and disabled animations`() {
+        fun enabled(reduced: Boolean = false, eInk: Boolean = false, scale: Float = 1f, tv: Boolean = false) =
+            chapterPanelMotionEnabled(reducedEffects = reduced, eInk = eInk, animatorScale = scale, isTv = tv)
+
+        assertTrue(enabled())
+        assertTrue(enabled(scale = 0.5f))
+        assertFalse(enabled(reduced = true))
+        assertFalse(enabled(eInk = true))
+        assertFalse(enabled(scale = 0f))
+        assertFalse(enabled(tv = true))
+    }
+
+    @Test
+    fun `chapter entrance tracks expandable sheets without replaying always-open panels`() {
+        // Always-open side pane never resets regardless of expansion progress.
+        for (anchor in CompactDetailsPaneAnchor.entries) {
+            assertTrue(chapterPanelMotionOpen(showCollapsedHandle = false, anchor = anchor, expansionProgress = 0f))
+            assertTrue(chapterPanelMotionOpen(showCollapsedHandle = false, anchor = anchor, expansionProgress = 1f))
+        }
+        // Expandable compact sheet stays closed while collapsed, opens once revealed, and stays open when restored.
+        assertFalse(chapterPanelMotionOpen(showCollapsedHandle = true, anchor = CompactDetailsPaneAnchor.Collapsed, expansionProgress = 0f))
+        assertTrue(chapterPanelMotionOpen(showCollapsedHandle = true, anchor = CompactDetailsPaneAnchor.Collapsed, expansionProgress = 0.5f))
+        assertTrue(chapterPanelMotionOpen(showCollapsedHandle = true, anchor = CompactDetailsPaneAnchor.Hovered, expansionProgress = 0f))
+        assertTrue(chapterPanelMotionOpen(showCollapsedHandle = true, anchor = CompactDetailsPaneAnchor.Full, expansionProgress = 0f))
     }
 }

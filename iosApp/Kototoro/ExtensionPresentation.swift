@@ -2,14 +2,16 @@ import Foundation
 import os
 
 enum ExtensionEcosystem: String, CaseIterable, Identifiable {
-    case mihon = "MIHON", aniyomi = "ANIYOMI", tsundoku = "TSUNDOKU", jar = "JAR"
+    case mihon = "MIHON", aniyomi = "ANIYOMI", tsundoku = "TSUNDOKU", ireader = "IREADER", jar = "JAR", cloudstream = "CLOUDSTREAM"
     var id: String { rawValue }
     var title: String {
         switch self {
         case .mihon: "Mihon"
         case .aniyomi: "Aniyomi"
         case .tsundoku: "Tsundoku"
+        case .ireader: "IReader"
         case .jar: String(localized: "解析器插件")
+        case .cloudstream: "Cloudstream"
         }
     }
     var symbol: String {
@@ -17,15 +19,18 @@ enum ExtensionEcosystem: String, CaseIterable, Identifiable {
         case .mihon: "book.closed"
         case .aniyomi: "play.rectangle"
         case .tsundoku: "text.book.closed"
+        case .ireader: "books.vertical"
         case .jar: "shippingbox"
+        case .cloudstream: "film.stack"
         }
     }
     var description: String {
         switch self {
         case .mihon: String(localized: "漫画来源")
         case .aniyomi: String(localized: "动漫与视频来源")
-        case .tsundoku: String(localized: "小说来源")
+        case .tsundoku, .ireader: String(localized: "小说来源")
         case .jar: String(localized: "漫画、小说与视频解析器")
+        case .cloudstream: String(localized: "影视插件（.cs3）")
         }
     }
 }
@@ -46,6 +51,16 @@ struct InstalledExtension: Decodable, Identifiable {
     var sourceIds: [String]? = nil
     var id: String { Self.identity(ecosystem: ecosystem, package: packageName) }
     static func identity(ecosystem: String, package: String) -> String { ecosystem + ":" + package }
+
+    /// Matches the sources this package provides by wire name, ecosystem and package together: a package of the same
+    /// name in another ecosystem (a parser JAR and a Cloudstream plugin, say) never lists or switches this one's.
+    func providedSourceMatcher() -> (_ name: String, _ ecosystem: String, _ group: String) -> Bool {
+        let ids = Set(sourceIds ?? [])
+        let ecosystem = ecosystem, packageName = packageName
+        return { name, sourceEcosystem, group in
+            ids.contains(name) && sourceEcosystem == ecosystem && group == packageName
+        }
+    }
 }
 
 /// The catalog describes a candidate. Only the active runtime may authorize opening it.
@@ -157,7 +172,8 @@ struct ExtensionSummary: Identifiable {
     let state: State
     var installedVersion: String? {
         guard let installed else { return nil }
-        return installed.versionName?.nilIfBlank ?? String(localized: "构建 \(installed.versionCode)")
+        // A string, not the number: an interpolated integer is formatted with grouping (“构建 1,008”).
+        return installed.versionName?.nilIfBlank ?? String(localized: "构建 \(String(installed.versionCode))")
     }
     var permitsInstallation: Bool {
         available != nil
@@ -165,6 +181,13 @@ struct ExtensionSummary: Identifiable {
     var symbol: String { ExtensionEcosystem(rawValue: ecosystem)?.symbol ?? "shippingbox" }
     var ecosystemTitle: String { ExtensionEcosystem(rawValue: ecosystem)?.title ?? ecosystem }
     var languageDescription: String { languages.map(ExtensionLanguage.title).joined(separator: "、") }
+    /// The row's language line: up to three named, a count beyond that. An unspecified language says nothing, and
+    /// the full list stays in `languageDescription` for search.
+    var languageSummary: String {
+        let named = languages.filter { !$0.isEmpty }
+        if named.count > 3 { return String(localized: "\(named.count) 种语言") }
+        return named.map(ExtensionLanguage.title).joined(separator: "、")
+    }
     var isMultilingual: Bool { languages.count > 1 || languages.contains("all") || languages.contains("multi") }
     var stateTitle: String {
         switch state {
@@ -269,7 +292,7 @@ enum ExtensionIndex {
             return ExtensionSummary(
                 id: id, packageName: package, ecosystem: ecosystem,
                 title: title, version: local?.versionName?.nilIfBlank ?? candidate?.version.nilIfBlank ??
-                    String(localized: "构建 \(local?.versionCode ?? 0)"),
+                    String(localized: "构建 \(String(local?.versionCode ?? 0))"),
                 languages: Array(Set(local?.languages?.nonEmpty ?? candidate?.languages.nonEmpty ??
                                      cached?.languages ?? [])).sorted(),
                 sourceNames: sourceNames, iconURL: candidate?.iconURL ?? cached?.iconURL,
@@ -281,7 +304,7 @@ enum ExtensionIndex {
 
     private static func readableTitle(_ text: String, package: String) -> String? {
         guard var title = text.nilIfBlank, title != package else { return nil }
-        for prefix in ["Tachiyomi: ", "Mihon: ", "Aniyomi: ", "Tsundoku: "] {
+        for prefix in ["Tachiyomi: ", "Mihon: ", "Aniyomi: ", "Tsundoku: ", "IReader: "] {
             if title.hasPrefix(prefix) { title.removeFirst(prefix.count) }
         }
         if title.hasSuffix(".jar") { title.removeLast(4) }
